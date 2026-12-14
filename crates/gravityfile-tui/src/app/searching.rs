@@ -206,4 +206,23 @@ mod tests {
         harness.app.start_search();
         assert!(harness.app.search_state.is_searching());
     }
+
+    #[tokio::test]
+    async fn the_search_list_says_when_it_is_cut_off_and_keeps_long_paths_readable() {
+        let mut harness = Harness::scanned_sized(100, 30).await;
+        harness.press("/e").await;
+        let first = harness.app.search_state.results[0].clone();
+        harness.app.search_state.results = vec![first; 1000];
+        let screen = harness.draw();
+        assert!(screen.contains("/1000+]"), "{screen}");
+
+        // A path longer than the list is wide keeps the end that names the file.
+        let mut long = harness.app.search_state.results[0].clone();
+        long.display = format!("{}/needle.rs", "deep/".repeat(40));
+        long.matched_indices = vec![long.display.chars().count() - 9];
+        harness.app.search_state.results = vec![long];
+        let screen = harness.draw();
+        assert!(screen.contains("…eep/deep/"), "{screen}");
+        assert!(screen.contains("/needle.rs"), "{screen}");
+    }
 }

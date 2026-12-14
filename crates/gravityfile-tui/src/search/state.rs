@@ -16,7 +16,8 @@ use nucleo::{Config, Matcher, Utf32Str};
 
 use super::filter::{Filter, SearchEntry};
 
-const MAX_SEARCH_RESULTS: usize = 1000;
+/// Most results a search keeps; more matches than this are cut off.
+pub const MAX_SEARCH_RESULTS: usize = 1000;
 
 /// Search mode determines how queries are matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +49,21 @@ impl SearchMode {
             Self::Regex => "Regex",
         }
     }
+}
+
+/// Smart case: a pattern with no capital letters ignores case, one with any
+/// capital is exact. In a regex, the letter after a backslash (`\S`, `\W`)
+/// is part of an escape, not something typed in capitals.
+fn smart_case_ignores_case(pattern: &str) -> bool {
+    let mut characters = pattern.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            characters.next();
+        } else if character.is_uppercase() {
+            return false;
+        }
+    }
+    true
 }
 
 /// A search result, in ranked order within the result list.
@@ -168,7 +184,8 @@ impl SearchState {
             error: None,
             results: Vec::new(),
             selected: 0,
-            matcher: Matcher::new(Config::DEFAULT),
+            // The haystacks are paths: let `/` count as a word boundary.
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
             all_paths: Arc::new(Vec::new()),
             background: false,
             index_worker: None,
@@ -461,6 +478,11 @@ impl SearchState {
         }
     }
 
+    /// Whether the results were cut off at the limit, so more matched.
+    pub fn results_capped(&self) -> bool {
+        self.results.len() >= MAX_SEARCH_RESULTS
+    }
+
     /// Get the currently selected result.
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.results.get(self.selected)
@@ -569,23 +591,32 @@ impl SearchState {
     /// Execute the search based on current query and mode.
     fn execute_search(&mut self) {
         self.error.clone_from(&self.index_error);
-        self.results.clear();
-        self.selected = 0;
         if self.index_error.is_some() {
+            self.results.clear();
+            self.selected = 0;
             return;
         }
 
         if self.background {
             self.cancel_search();
             self.queued = !self.query.is_empty();
+            if self.query.is_empty() {
+                self.results.clear();
+                self.selected = 0;
+            }
+            // Otherwise the last results stay up, marked as searching, until
+            // the new ones arrive: clearing them now would blank the list on
+            // every keystroke.
             self.start_worker();
             return;
         }
+        self.results.clear();
+        self.selected = 0;
         if self.query.is_empty() || self.cancelled() {
             return;
         }
 
-        let (filter, text) = Filter::parse(&self.query);
+        let (filter, text) = Filter::parse(&self.query, self.mode != SearchMode::Regex);
         let now = SystemTime::now();
         if text.is_empty() {
             if !filter.is_empty() {
@@ -669,21 +700,33 @@ impl SearchState {
     }
 
     /// Execute glob pattern search.
+    ///
+    /// `?` is one character and `*` any run of characters within a path
+    /// segment; `**` also crosses `/`, and `**/` may match no directory at
+    /// all. A pattern with no `/` is matched against the file name alone, so
+    /// `*.rs` finds Rust files at any depth; one with a `/` is matched
+    /// against the whole path from where the search started. Case follows the
+    /// pattern: all lowercase ignores case, any capital makes it exact.
     fn execute_glob_search(&mut self, text: &str, filter: &Filter, now: SystemTime) {
-        // Simple glob implementation (supports * and ?)
-        let pattern = match Self::compile_glob(&text.to_lowercase()) {
+        let pattern = match Self::compile_glob(text, smart_case_ignores_case(text)) {
             Ok(pattern) => pattern,
             Err(error) => {
                 self.error = Some(format!("Invalid glob: {error}"));
                 return;
             }
         };
+        let by_name = !text.contains('/');
 
         for entry in self.all_paths.iter() {
             if self.cancelled() {
                 return;
             }
-            if filter.matches(entry, now) && pattern.is_match(&entry.display.to_lowercase()) {
+            let target = if by_name {
+                entry.display.rsplit('/').next().unwrap_or(&entry.display)
+            } else {
+                &entry.display
+            };
+            if filter.matches(entry, now) && pattern.is_match(target) {
                 self.results.push(SearchResult::plain(entry));
                 if self.results.len() == MAX_SEARCH_RESULTS {
                     break;
@@ -694,7 +737,12 @@ impl SearchState {
 
     /// Execute regex search.
     fn execute_regex_search(&mut self, text: &str, filter: &Filter, now: SystemTime) {
-        let regex = match regex::Regex::new(text) {
+        // Case follows the pattern, as in the other modes: all lowercase
+        // ignores case, any capital makes it exact.
+        let regex = match regex::RegexBuilder::new(text)
+            .case_insensitive(smart_case_ignores_case(text))
+            .build()
+        {
             Ok(regex) => regex,
             Err(error) => {
                 self.error = Some(format!("Invalid regex: {error}"));
@@ -727,38 +775,41 @@ impl SearchState {
         }
     }
 
-    /// Compile the existing glob language (* and ?) once per query. Regex uses
-    /// bounded automata rather than recursively enumerating wildcard splits.
-    fn compile_glob(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    /// Compile a glob once per query. Regex uses bounded automata rather
+    /// than recursively enumerating wildcard splits.
+    fn compile_glob(pattern: &str, ignore_case: bool) -> Result<regex::Regex, regex::Error> {
         let mut expression = String::from("\\A");
-        let mut star = false;
-        for character in pattern.chars() {
+        let mut characters = pattern.chars().peekable();
+        while let Some(character) = characters.next() {
             match character {
                 '*' => {
-                    if !star {
+                    let mut stars = 1;
+                    while characters.next_if_eq(&'*').is_some() {
+                        stars += 1;
+                    }
+                    if stars == 1 {
+                        expression.push_str("[^/]*");
+                    } else if characters.next_if_eq(&'/').is_some() {
+                        // `a/**/b` also matches `a/b`.
+                        expression.push_str("(?:.*/)?");
+                    } else {
                         expression.push_str(".*");
                     }
-                    star = true;
                 }
-                '?' => {
-                    expression.push('.');
-                    star = false;
-                }
-                character => {
-                    expression.push_str(&regex::escape(&character.to_string()));
-                    star = false;
-                }
+                '?' => expression.push_str("[^/]"),
+                character => expression.push_str(&regex::escape(&character.to_string())),
             }
         }
         expression.push_str("\\z");
         regex::RegexBuilder::new(&expression)
+            .case_insensitive(ignore_case)
             .dot_matches_new_line(true)
             .build()
     }
 
     #[cfg(test)]
     fn matches_glob(pattern: &str, text: &str) -> bool {
-        Self::compile_glob(pattern).unwrap().is_match(text)
+        Self::compile_glob(pattern, false).unwrap().is_match(text)
     }
 }
 
@@ -1166,5 +1217,142 @@ mod tests {
         state.delete_char_before();
         assert_eq!(state.query, "tes");
         assert_eq!(state.cursor, 3);
+    }
+
+    fn state_with(displays: &[&str]) -> SearchState {
+        let mut state = SearchState::new();
+        state.update_paths(
+            displays
+                .iter()
+                .map(|display| {
+                    SearchEntry::named(PathBuf::from(display), display.to_string(), false)
+                })
+                .collect(),
+        );
+        state
+    }
+
+    fn found(state: &SearchState) -> Vec<&str> {
+        state
+            .results
+            .iter()
+            .map(|result| result.display.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn glob_star_stays_within_a_segment_and_double_star_crosses_them() {
+        let mut state = state_with(&[
+            "main.rs",
+            "src/lib.rs",
+            "src/ui/mod.rs",
+            "src/ui/deep/x.rs",
+            "docs/a.md",
+        ]);
+        state.mode = SearchMode::Glob;
+        // No `/` in the pattern: the file name, at any depth.
+        state.set_query("*.rs".into());
+        assert_eq!(
+            found(&state),
+            ["main.rs", "src/lib.rs", "src/ui/mod.rs", "src/ui/deep/x.rs"]
+        );
+        // With a `/`, the whole path; `*` does not cross it.
+        state.set_query("src/*.rs".into());
+        assert_eq!(found(&state), ["src/lib.rs"]);
+        state.set_query("src/**/*.rs".into());
+        assert_eq!(
+            found(&state),
+            ["src/lib.rs", "src/ui/mod.rs", "src/ui/deep/x.rs"]
+        );
+        state.set_query("src/**".into());
+        assert_eq!(found(&state).len(), 3);
+        state.set_query("s*/x.rs".into());
+        assert!(state.results.is_empty(), "`*` crossed a `/`");
+    }
+
+    #[test]
+    fn case_follows_the_pattern_in_every_mode() {
+        for (mode, lower, upper) in [
+            (SearchMode::Fuzzy, "readme", "README"),
+            (SearchMode::Glob, "readme*", "README*"),
+            (SearchMode::Regex, "readme", "README"),
+        ] {
+            let mut state = state_with(&["README.md", "readme.txt"]);
+            state.mode = mode;
+            state.set_query(lower.into());
+            assert_eq!(state.results.len(), 2, "{mode:?} lowercase ignores case");
+            state.set_query(upper.into());
+            assert_eq!(found(&state), ["README.md"], "{mode:?} a capital is exact");
+        }
+        // The `S` of `\S` is an escape, not a capital.
+        let mut state = state_with(&["A B", "a b"]);
+        state.mode = SearchMode::Regex;
+        state.set_query(r"a\sb".into());
+        assert_eq!(state.results.len(), 2);
+        state.set_query(r"a\Sb".into());
+        assert!(state.results.is_empty());
+    }
+
+    #[test]
+    fn regex_highlights_count_characters_not_bytes() {
+        let mut state = state_with(&["日本語/ファイル.rs", "plain.rs"]);
+        state.mode = SearchMode::Regex;
+        state.set_query("ファイル".into());
+        assert_eq!(found(&state), ["日本語/ファイル.rs"]);
+        // Characters 4..8, not byte offsets 12..24.
+        assert_eq!(state.results[0].matched_indices, [4, 5, 6, 7]);
+        state.mode = SearchMode::Fuzzy;
+        state.set_query("日語".into());
+        assert_eq!(state.results[0].matched_indices, [0, 2]);
+        state.mode = SearchMode::Glob;
+        state.set_query("*ファイル*".into());
+        assert_eq!(found(&state), ["日本語/ファイル.rs"]);
+    }
+
+    #[test]
+    fn a_regex_keeps_its_spacing_and_leaves_short_facets_alone() {
+        let mut state = state_with(&["a  b", "a b", "e:x"]);
+        state.mode = SearchMode::Regex;
+        state.set_query("a  b".into());
+        assert_eq!(found(&state), ["a  b"], "two spaces are two spaces");
+        // `e:x` is text to a regex, not an extension filter.
+        state.set_query("e:x".into());
+        assert_eq!(found(&state), ["e:x"]);
+        // The long facets still apply.
+        state.set_query("a size>1".into());
+        assert!(state.results.is_empty());
+    }
+
+    #[test]
+    fn a_search_cut_off_at_the_limit_says_so() {
+        let displays: Vec<String> = (0..MAX_SEARCH_RESULTS + 50)
+            .map(|index| format!("dir/file-{index}.rs"))
+            .collect();
+        let refs: Vec<&str> = displays.iter().map(String::as_str).collect();
+        let mut state = state_with(&refs);
+        state.mode = SearchMode::Glob;
+        state.set_query("*.rs".into());
+        assert_eq!(state.results.len(), MAX_SEARCH_RESULTS);
+        assert!(state.results_capped());
+        state.set_query("file-1.rs".into());
+        assert!(!state.results_capped());
+    }
+
+    #[test]
+    fn results_stay_up_while_the_next_query_is_searched() {
+        let mut state = state_with(&["alpha", "alpine", "beta"]);
+        state.enable_background();
+        state.set_query("al".into());
+        settle(&mut state);
+        assert_eq!(state.results.len(), 2);
+        // Another keystroke: the list is not blanked while the worker runs.
+        state.insert_char('p');
+        assert!(state.is_searching());
+        assert_eq!(state.results.len(), 2, "results flashed empty");
+        settle(&mut state);
+        assert_eq!(found(&state), ["alpha", "alpine"]);
+        // An emptied query does clear them.
+        state.clear_query();
+        assert!(state.results.is_empty());
     }
 }
