@@ -434,8 +434,8 @@ that release.
 ### Security
 
 - **Enforced plugin sandbox permissions** - (Correction: the manifest permissions were parsed but not applied until the release after 0.4.2.) Declared `PluginPermissions` are now bridged into an enforced `SandboxConfig` scoped to the scan root, so a plugin's filesystem/network/env/command grants are actually applied rather than advisory; filesystem access defaults to deny-all via the new `fs_read_roots` configuration
-- **Hardened hook dispatch** - Added a Tower-based middleware pipeline (timeout/util) around hook dispatch to bound plugin execution
-- **WASM runtime removed** - Removed the Extism/WASM plugin runtime because the latest Extism release pins a vulnerable Wasmtime line; Lua and Rhai plugin runtimes remain supported
+- **Hook dispatch timeouts** - Hook dispatch is bounded by a timeout so a slow plugin cannot stall the app (the Tower pipeline mentioned in the original note no longer exists)
+- **WASM runtime removed** - Removed the Extism/WASM plugin runtime because the latest Extism release pins a vulnerable Wasmtime line; the Lua plugin runtime remains supported (Rhai has since been removed)
 
 ### Fixed
 
