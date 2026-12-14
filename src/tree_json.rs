@@ -33,6 +33,7 @@ fn begin_node(writer: &mut dyn Write, node: &FileNode) -> Result<()> {
         blocks,
         timestamps,
         inode,
+        nlink,
         git_status,
         children: _,
     } = node;
@@ -47,6 +48,10 @@ fn begin_node(writer: &mut dyn Write, node: &FileNode) -> Result<()> {
     field(writer, "blocks", blocks)?;
     field(writer, "timestamps", timestamps)?;
     field(writer, "inode", inode)?;
+    // Only for multiply linked files, as `FileNode`'s own encoding does.
+    if *nlink != 0 {
+        field(writer, "nlink", nlink)?;
+    }
     field(writer, "git_status", git_status)?;
     writer.write_all(b",\"children\":[")?;
     Ok(())
@@ -147,6 +152,28 @@ mod tests {
             tree.root.children.push(child);
         }
         compare(&tree);
+    }
+
+    #[test]
+    fn link_counts_are_encoded_only_when_recorded_and_read_back() {
+        let mut tree = fixture();
+        let plain = String::from_utf8(encoded(&tree, write)).unwrap();
+        assert!(!plain.contains("nlink"), "existing exports are unchanged");
+        tree.root.children[0].nlink = 3;
+        compare(&tree);
+        let bytes = encoded(&tree, write);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches("\"nlink\":3")
+                .count(),
+            1
+        );
+        let read = gravityfile_scan::snapshot::read_from(
+            bytes.as_slice(),
+            &gravityfile_scan::snapshot::ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read.root.children[0].nlink, 3);
     }
 
     #[test]

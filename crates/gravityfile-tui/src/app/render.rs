@@ -287,8 +287,14 @@ impl App {
                     -1 => "-",
                     _ => "±",
                 };
-                let since: chrono::DateTime<chrono::Local> = baseline.at.into();
-                format!(", {sign}{amount} since {}", since.format("%Y-%m-%d"))
+                let since = jiff::Timestamp::try_from(baseline.at)
+                    .map(|at| {
+                        at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                            .strftime("%Y-%m-%d")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                format!(", {sign}{amount} since {since}")
             } else {
                 String::new()
             };

@@ -47,7 +47,8 @@ indicatif = "0.18"
 
 # Utilities
 etcetera = "0.11"
-chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+# Local-time display only; system zone from the OS, bundled zones on Windows.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 strum = { version = "0.28", features = ["derive"] }
 derive_builder = "0.20"
 tempfile = "3"
@@ -124,7 +125,7 @@ tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 serde_json.workspace = true
 zstd.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 tracing-subscriber = { workspace = true }
 tracing = { workspace = true }

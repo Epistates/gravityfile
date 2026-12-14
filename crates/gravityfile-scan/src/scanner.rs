@@ -242,6 +242,9 @@ impl Entry {
         let linked = self.nlink > 1 && !self.is_dir();
         let aliased = config.follow_symlinks && !matches!(self.kind, EntryKind::Symlink { .. });
         node.inode = self.identity.filter(|_| linked || aliased);
+        if linked {
+            node.nlink = u32::try_from(self.nlink).unwrap_or(u32::MAX);
+        }
         node
     }
 
@@ -598,7 +601,12 @@ impl JwalkScanner {
                     }
                     return;
                 }
-                let relative_dir = dir.strip_prefix(&filter_root).ok();
+                // The path of each child from the scan root, built in one
+                // buffer per directory rather than one allocation per entry.
+                let mut relative_path = ignore
+                    .as_ref()
+                    .and_then(|_| dir.strip_prefix(&filter_root).ok())
+                    .map(Path::to_path_buf);
                 children.retain_mut(|child| {
                     let entry = match child {
                         Ok(entry) => entry,
@@ -614,13 +622,17 @@ impl JwalkScanner {
                     if !include_hidden && entry.file_name.as_encoded_bytes().starts_with(b".") {
                         return false;
                     }
-                    if let Some(ignore) = &ignore
-                        && (ignore.is_match(&entry.file_name)
-                            || relative_dir.is_some_and(|relative| {
-                                ignore.is_match(relative.join(&entry.file_name))
-                            }))
-                    {
-                        return false;
+                    if let Some(ignore) = &ignore {
+                        let mut ignored = ignore.is_match(&entry.file_name);
+                        if !ignored && let Some(path) = &mut relative_path {
+                            // A file name is one component, so pop undoes push.
+                            path.push(&entry.file_name);
+                            ignored = ignore.is_match(&*path);
+                            path.pop();
+                        }
+                        if ignored {
+                            return false;
+                        }
                     }
                     let metadata = match entry.metadata() {
                         Ok(metadata) => metadata,
