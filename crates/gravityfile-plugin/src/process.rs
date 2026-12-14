@@ -17,11 +17,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::{BoxFuture, HOOK_NAMES};
 use crate::{
-    Hook, HookContext, HookResult, IsolatedContext, PluginConfig, PluginError, PluginHandle,
-    PluginMetadata, PluginResult, PluginRuntime, SandboxConfig, Value,
+    Hook, HookContext, HookResult, IsolatedContext, Notice, PluginConfig, PluginError,
+    PluginHandle, PluginMetadata, PluginResult, PluginRuntime, SandboxConfig, Value,
 };
 
+mod gate;
 mod protocol;
+mod slot;
+use gate::Class;
 use protocol::protocol_error as protocol;
 use protocol::{
     Failure, Reply, Request, Response, WorkerLog, decode, decode_reply, encode, read_frame,
@@ -29,8 +32,11 @@ use protocol::{
 };
 #[cfg(all(test, unix))]
 use protocol::{MAX_LOG_BYTES, WireValue};
+use slot::{Outcome, Slot, Spec};
 
 const STARTUP_TIMEOUT_MS: u64 = 10_000;
+/// Tells a worker which process is its host, so it can notice the host died.
+const PARENT_ENV: &str = "GRAVITYFILE_PLUGIN_PARENT";
 const MAX_WORKERS: usize = 32;
 static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -118,6 +124,7 @@ impl Worker {
         command
             .env_clear()
             .current_dir(std::env::temp_dir())
+            .env(PARENT_ENV, std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -157,6 +164,10 @@ impl Worker {
             busy: AtomicBool::new(false),
             alive: AtomicBool::new(true),
         }))
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     fn terminate(&self) {
@@ -215,6 +226,38 @@ impl Worker {
         result
     }
 
+    /// The error for a request the worker answered with a failure. An ordinary
+    /// error in the plugin's own code leaves the worker healthy and in use; a
+    /// timeout, a cancellation or anything the worker could not explain leaves
+    /// its state unknown, so it is stopped.
+    fn failed(&self, failure: Failure) -> PluginError {
+        if !failure.recoverable {
+            self.terminate();
+        }
+        if let Some(timeout_ms) = failure.timeout_ms {
+            PluginError::Timeout {
+                name: failure.plugin.unwrap_or_else(|| "worker".into()),
+                timeout_ms,
+            }
+        } else if failure.cancelled {
+            PluginError::Cancelled {
+                name: failure.plugin.unwrap_or_else(|| "worker".into()),
+            }
+        } else if failure.load {
+            PluginError::LoadError {
+                name: failure.plugin.unwrap_or_else(|| "worker".into()),
+                message: failure.message,
+            }
+        } else if failure.plugin.is_some() {
+            PluginError::ExecutionError {
+                name: failure.plugin.unwrap_or_default(),
+                message: failure.message,
+            }
+        } else {
+            protocol(failure.message)
+        }
+    }
+
     fn request_reserved(&self, request: Request, timeout_ms: u64) -> PluginResult<Response> {
         self.request_reserved_with_encoding(request, timeout_ms, encode)
     }
@@ -268,21 +311,7 @@ impl Worker {
                     }
                     match reply.result {
                         Ok(response) => Ok(response),
-                        Err(error) => {
-                            self.terminate();
-                            if let Some(timeout_ms) = error.timeout_ms {
-                                Err(PluginError::Timeout {
-                                    name: "worker".into(),
-                                    timeout_ms,
-                                })
-                            } else if error.cancelled {
-                                Err(PluginError::Cancelled {
-                                    name: "worker".into(),
-                                })
-                            } else {
-                                Err(protocol(error.message))
-                            }
-                        }
+                        Err(error) => Err(self.failed(error)),
                     }
                 }
                 Err(error) => {
@@ -344,14 +373,17 @@ impl Drop for Worker {
 }
 
 struct Loaded {
-    worker: Arc<Worker>,
-    remote: usize,
+    slot: Arc<Slot>,
     metadata: PluginMetadata,
     hooks: Vec<String>,
 }
 
 /// Persistent, independently supervised worker process for each loaded plugin.
 /// The executable must implement the hidden `__plugin-worker LANGUAGE` entrypoint.
+///
+/// Each plugin's calls are queued in front of its worker and run one at a time
+/// in arrival order. A worker that times out or breaks is replaced on the next
+/// call, from the plugin's source.
 pub struct ProcessRuntime {
     executable: PathBuf,
     language: &'static str,
@@ -376,12 +408,75 @@ impl ProcessRuntime {
             .get(&handle)
             .ok_or_else(|| protocol("unknown plugin handle"))
     }
+
+    fn spec(&self, id: &str, source: &Path, sandbox: Option<&SandboxConfig>) -> PluginResult<Spec> {
+        Ok(Spec {
+            executable: self.executable.clone(),
+            language: self.language,
+            config: self.config.clone(),
+            name: id.into(),
+            source: dunce::canonicalize(source)?,
+            sandbox: sandbox.cloned(),
+        })
+    }
+
+    fn register(
+        &mut self,
+        slot: Arc<Slot>,
+        metadata: PluginMetadata,
+        hooks: Vec<String>,
+    ) -> PluginResult<PluginHandle> {
+        let handle = PluginHandle::new(self.next);
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| protocol("plugin handle space exhausted"))?;
+        self.plugins.insert(
+            handle,
+            Loaded {
+                slot,
+                metadata,
+                hooks,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn load_with(
+        &mut self,
+        id: &str,
+        source: &Path,
+        sandbox: Option<&SandboxConfig>,
+    ) -> PluginResult<PluginHandle> {
+        let (slot, metadata, hooks) = Slot::start(self.spec(id, source, sandbox)?)?;
+        self.register(slot, metadata, hooks)
+    }
+
+    /// How a hook call is queued, and the request for it.
+    fn hook_call(
+        hook: &Hook,
+        context: &HookContext,
+    ) -> (Class, Option<&'static str>, impl FnOnce(usize) -> Request) {
+        let class = if hook.can_veto() {
+            Class::Guard
+        } else {
+            Class::Observer
+        };
+        let key = hook.supersedable().then(|| hook.name());
+        let (hook, context) = (hook.clone(), context.into());
+        let build = move |handle| Request::Hook {
+            handle,
+            hook,
+            context,
+        };
+        (class, key, build)
+    }
 }
 
 impl Drop for ProcessRuntime {
     fn drop(&mut self) {
         for plugin in self.plugins.values() {
-            plugin.worker.terminate();
+            plugin.slot.stop();
         }
     }
 }
@@ -403,46 +498,41 @@ impl PluginRuntime for ProcessRuntime {
         Ok(())
     }
     fn load_plugin(&mut self, id: &str, source: &Path) -> PluginResult<PluginHandle> {
-        let source = dunce::canonicalize(source)?;
-        let worker = Worker::spawn(&self.executable, self.language)?;
-        worker.request(Request::Init(self.config.clone()), STARTUP_TIMEOUT_MS)?;
-        let response = worker.request(
-            Request::Load {
-                name: id.into(),
-                source,
-            },
-            self.config.default_timeout_ms,
-        )?;
-        let Response::Loaded {
-            handle: remote,
-            metadata,
-            hooks,
-        } = response
-        else {
-            return Err(protocol("unexpected load response"));
-        };
-        let handle = PluginHandle::new(self.next);
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| protocol("plugin handle space exhausted"))?;
-        self.plugins.insert(
-            handle,
-            Loaded {
-                worker,
-                remote,
-                metadata: *metadata,
-                hooks,
-            },
-        );
-        Ok(handle)
+        self.load_with(id, source, None)
+    }
+    fn load_plugin_sandboxed(
+        &mut self,
+        id: &str,
+        source: &Path,
+        sandbox: &SandboxConfig,
+    ) -> PluginResult<PluginHandle> {
+        self.load_with(id, source, Some(sandbox))
+    }
+    fn load_plugin_async<'a>(
+        &'a mut self,
+        id: &'a str,
+        source: &'a Path,
+        sandbox: Option<&'a SandboxConfig>,
+    ) -> BoxFuture<'a, PluginResult<PluginHandle>> {
+        Box::pin(async move {
+            // Starting a worker and running the plugin's top-level code take
+            // up to seconds, so they run off the executor's threads.
+            let spec = self.spec(id, source, sandbox)?;
+            let (slot, metadata, hooks) = tokio::task::spawn_blocking(move || Slot::start(spec))
+                .await
+                .map_err(|error| protocol(error.to_string()))??;
+            self.register(slot, metadata, hooks)
+        })
+    }
+    fn reload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()> {
+        self.loaded(handle)?.slot.reload()
     }
     fn unload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()> {
         let loaded = self
             .plugins
             .remove(&handle)
             .ok_or_else(|| protocol("unknown plugin handle"))?;
-        loaded.worker.terminate();
+        loaded.slot.stop();
         Ok(())
     }
     fn get_metadata(&self, handle: PluginHandle) -> Option<&PluginMetadata> {
@@ -460,19 +550,12 @@ impl PluginRuntime for ProcessRuntime {
         ctx: &HookContext,
     ) -> PluginResult<HookResult> {
         let plugin = self.loaded(handle)?;
-        let timeout = if hook.name() == "on_render" {
-            self.config.default_timeout_ms.min(50)
-        } else {
-            self.config.default_timeout_ms
-        };
-        hook_response(plugin.worker.request(
-            Request::Hook {
-                handle: plugin.remote,
-                hook: hook.clone(),
-                context: ctx.into(),
-            },
-            timeout,
-        )?)
+        let timeout = plugin.slot.timeout_ms();
+        let (class, key, build) = Self::hook_call(hook, ctx);
+        match plugin.slot.call_blocking(class, key, timeout, build)? {
+            Outcome::Response(response) => hook_response(response),
+            Outcome::Skipped => Ok(HookResult::default()),
+        }
     }
     fn call_hook_async<'a>(
         &'a self,
@@ -482,14 +565,13 @@ impl PluginRuntime for ProcessRuntime {
     ) -> BoxFuture<'a, PluginResult<HookResult>> {
         Box::pin(async move {
             let plugin = self.loaded(handle)?;
-            let worker = Arc::clone(&plugin.worker);
-            let request = Request::Hook {
-                handle: plugin.remote,
-                hook: hook.clone(),
-                context: ctx.into(),
-            };
-            let timeout = self.config.default_timeout_ms;
-            hook_response(worker.request_async(request, timeout).await?)
+            let slot = Arc::clone(&plugin.slot);
+            let timeout = slot.timeout_ms();
+            let (class, key, build) = Self::hook_call(hook, ctx);
+            match slot.call(class, key, timeout, build).await? {
+                Outcome::Response(response) => hook_response(response),
+                Outcome::Skipped => Ok(HookResult::default()),
+            }
         })
     }
     fn call_method<'a>(
@@ -500,14 +582,15 @@ impl PluginRuntime for ProcessRuntime {
     ) -> BoxFuture<'a, PluginResult<Value>> {
         Box::pin(async move {
             let plugin = self.loaded(handle)?;
-            let request = Request::Method {
-                handle: plugin.remote,
-                name: method.into(),
-                args: args.into_iter().map(Into::into).collect(),
-            };
-            let worker = Arc::clone(&plugin.worker);
-            let timeout = self.config.default_timeout_ms;
-            value_response(worker.request_async(request, timeout).await?)
+            let slot = Arc::clone(&plugin.slot);
+            let timeout = slot.timeout_ms();
+            let name = method.to_string();
+            let args: Vec<_> = args.into_iter().map(Into::into).collect();
+            let build = move |handle| Request::Method { handle, name, args };
+            match slot.call(Class::Observer, None, timeout, build).await? {
+                Outcome::Response(response) => value_response(response),
+                Outcome::Skipped => Err(protocol("method call was dropped: the plugin is busy")),
+            }
         })
     }
     fn create_isolated_context(
@@ -533,7 +616,7 @@ impl PluginRuntime for ProcessRuntime {
     }
     fn shutdown(&mut self) -> PluginResult<()> {
         for plugin in self.plugins.values() {
-            plugin.worker.terminate();
+            plugin.slot.stop();
         }
         self.plugins.clear();
         Ok(())
@@ -555,7 +638,12 @@ fn hook_response(response: Response) -> PluginResult<HookResult> {
             stop_propagation,
             value: value.map(Into::into),
             error,
-            notices,
+            notices: notices
+                .into_iter()
+                // The worker is not trusted to have applied the limits.
+                .take(Notice::MAX_PER_CALL)
+                .map(|notice| Notice::new(notice.level, &notice.message))
+                .collect(),
             plugin: None,
         }),
         _ => Err(protocol("unexpected hook response")),
@@ -635,6 +723,78 @@ impl IsolatedContext for ProcessContext {
     }
 }
 
+/// The worker's ends of the frame protocol.
+///
+/// On Unix the pipes are moved to private descriptors and descriptors 0 and 1
+/// are pointed at `/dev/null`, so nothing else in the process, a stray write or
+/// a library's output, can put bytes into the frame stream or steal the
+/// host's requests. Elsewhere the standard streams are used directly.
+#[cfg(unix)]
+fn take_channel() -> PluginResult<(std::fs::File, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    fn move_away(fd: libc::c_int) -> io::Result<std::fs::File> {
+        // SAFETY: duplicating a descriptor this process owns; the duplicate is
+        // a new descriptor, above the standard three, owned by the File.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if duplicate < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `duplicate` is valid, open, and not owned elsewhere.
+        Ok(unsafe { std::fs::File::from_raw_fd(duplicate) })
+    }
+    let input = move_away(0)?;
+    let output = move_away(1)?;
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    for fd in [0, 1] {
+        // SAFETY: both descriptors are open; dup2 atomically replaces `fd`.
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok((input, output))
+}
+
+#[cfg(not(unix))]
+fn take_channel() -> PluginResult<(io::Stdin, io::Stdout)> {
+    Ok((io::stdin(), io::stdout()))
+}
+
+/// End the worker if its host dies.
+///
+/// Normally the worker sees end-of-file on its input and stops. A worker stuck
+/// in a plugin's loop never reads again, and would run forever once its host
+/// was killed without cleaning up. This thread watches for the host to go away.
+/// It polls the parent process ID; it does not use `PR_SET_PDEATHSIG`, which
+/// reports the death of the host *thread* that spawned the worker, and those
+/// are short-lived.
+#[cfg(unix)]
+fn watch_parent() {
+    let expected = std::env::var(PARENT_ENV)
+        .ok()
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        // SAFETY: getppid has no preconditions.
+        .unwrap_or_else(|| unsafe { libc::getppid() });
+    let _ = std::thread::Builder::new()
+        .name("gravityfile-plugin-parent".into())
+        .spawn(move || {
+            loop {
+                // SAFETY: getppid has no preconditions.
+                if unsafe { libc::getppid() } != expected {
+                    // SAFETY: ends the process without running destructors or
+                    // touching the lock the stuck main thread may hold.
+                    unsafe { libc::_exit(1) };
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+}
+
+#[cfg(not(unix))]
+fn watch_parent() {}
+
 /// Serve the private framed protocol. Call before initializing CLI logging or
 /// printing anything to stdout. Not an authenticated external service.
 pub fn run_worker(language: &str) -> PluginResult<()> {
@@ -657,8 +817,8 @@ pub fn run_worker(language: &str) -> PluginResult<()> {
         .enable_all()
         .build()?;
     let mut isolated: Option<Box<dyn IsolatedContext>> = None;
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    let (mut input, mut output) = take_channel()?;
+    watch_parent();
     loop {
         let bytes = match read_frame(&mut input) {
             Ok(bytes) => bytes,
@@ -702,8 +862,15 @@ fn execute_request(
             runtime.init(&config)?;
             Ok(Response::Unit)
         }
-        Request::Load { name, source } => {
-            let handle = runtime.load_plugin(&name, &source)?;
+        Request::Load {
+            name,
+            source,
+            sandbox,
+        } => {
+            let handle = match &sandbox {
+                Some(sandbox) => runtime.load_plugin_sandboxed(&name, &source, sandbox)?,
+                None => runtime.load_plugin(&name, &source)?,
+            };
             let metadata = runtime
                 .get_metadata(handle)
                 .ok_or_else(|| protocol("missing plugin metadata"))?
@@ -779,6 +946,36 @@ fn execute_request(
                 _ => Err(protocol("invalid isolated request")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn notices_from_a_worker_are_held_to_the_limits_again() {
+        let forged = |count: usize| Response::Hook {
+            handled: true,
+            prevent_default: false,
+            stop_propagation: false,
+            value: None,
+            error: None,
+            notices: (0..count)
+                .map(|_| Notice {
+                    level: crate::NoticeLevel::Error,
+                    message: "x".repeat(10_000),
+                })
+                .collect(),
+        };
+        let result = hook_response(forged(200)).unwrap();
+        assert_eq!(result.notices.len(), Notice::MAX_PER_CALL);
+        assert!(
+            result
+                .notices
+                .iter()
+                .all(|n| n.message.len() == Notice::MAX_BYTES)
+        );
     }
 }
 
@@ -1082,6 +1279,7 @@ mod tests {
                 Request::Load {
                     name: "example".into(),
                     source: "example.lua".into(),
+                    sandbox: None,
                 },
                 Response::Unit,
             ),
