@@ -497,6 +497,15 @@ impl App {
     /// Keep the scroll offsets the last frame actually used.
     pub(super) fn adopt_rendered_offsets(&mut self) {
         (self.nav.tree_state.offset, self.nav.miller_state.offset) = self.rendered_offsets.get();
+        // A resize changes how many treemap tiles fit; keep the selection on one.
+        if self.view == View::Treemap && self.treemap_area.get() != self.treemap_len_area {
+            self.update_cached_treemap_len();
+            self.nav.treemap_state.selected = self
+                .nav
+                .treemap_state
+                .selected
+                .min(self.cached_treemap_len.saturating_sub(1));
+        }
     }
 
     /// Paths the UI never operates on destructively: the scan root, the

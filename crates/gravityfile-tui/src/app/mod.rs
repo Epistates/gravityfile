@@ -130,6 +130,10 @@ pub struct App {
     /// is `&self`, so these are adopted into the view states after each frame;
     /// mouse hit-testing depends on them matching what is on screen.
     rendered_offsets: std::cell::Cell<(usize, usize)>,
+    /// The treemap's drawing area at the last render. Rendering is `&self`.
+    treemap_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The area `cached_treemap_len` was counted for.
+    treemap_len_area: ratatui::layout::Rect,
     /// How far the help is scrolled.
     help_scroll: usize,
     /// The help's largest useful scroll, recorded when it is drawn.
@@ -392,6 +396,8 @@ impl App {
             preview_area: std::cell::Cell::new(ratatui::layout::Rect::new(0, 0, 40, 20)),
             rendered_offsets: std::cell::Cell::new((0, 0)),
             help_scroll: 0,
+            treemap_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
+            treemap_len_area: ratatui::layout::Rect::default(),
             help_max_scroll: std::cell::Cell::new(0),
             clicks: crate::event::ClickTracker::default(),
             tree: quick_tree.map(Arc::new),

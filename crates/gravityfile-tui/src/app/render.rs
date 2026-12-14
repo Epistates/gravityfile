@@ -1337,6 +1337,7 @@ impl App {
             ))
             .title_style(self.theme.title);
 
+        self.treemap_area.set(block.inner(area));
         TreemapView::new(
             view_node,
             &view_path,
