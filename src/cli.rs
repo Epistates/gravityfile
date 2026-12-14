@@ -10,7 +10,7 @@ const AFTER_HELP: &str = "\
 Run `grav` with no command to open the explorer.
 
 Exit status: 0 success, 1 error, 2 usage error, 3 incomplete results with
---strict, 130 interrupted.";
+--strict, 128 plus the signal number when interrupted (130 for Ctrl-C).";
 
 /// The shell wrappers pass the directory handoff file through this variable. A
 /// flag would make clap read a subcommand as the explorer's directory.

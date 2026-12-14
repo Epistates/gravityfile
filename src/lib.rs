@@ -5,13 +5,16 @@
 //! grav scan [PATH]         Largest entries, as a bounded tree
 //! grav duplicates [PATH]   Files with identical contents
 //! grav age [PATH]          File ages and stale directories
+//! grav diff OLD [NEW]      What changed between two scans
+//! grav history [PATH]      How a directory's size changed across scans
 //! grav export [PATH]       Complete scan as a JSON snapshot
 //! grav init <SHELL>        Shell integration (cd on exit)
 //! grav completions <SHELL> Shell completions
 //! ```
 //!
 //! Exit status: 0 success, 1 error, 2 usage error, 3 incomplete results with
-//! `--strict`, 128 + signal number when interrupted.
+//! `--strict`, 128 + signal number when interrupted (130 for SIGINT, 143 for
+//! SIGTERM).
 
 mod atomic_export;
 mod bounded_log;
