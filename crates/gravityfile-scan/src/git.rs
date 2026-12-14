@@ -8,8 +8,118 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gravityfile_core::GitStatus;
+#[cfg(feature = "git")]
+use globset::GlobSet;
+use gravityfile_core::{GitStatus, ScanConfig};
 use tokio_util::sync::CancellationToken;
+
+/// The scan's own filters, applied to what git reports.
+///
+/// A scan leaves out hidden entries, entries matching an ignore glob and
+/// everything below `max_depth`. Git status must not be loaded for those: the
+/// tree has no node to carry it, and a cache that held it would disagree with
+/// the tree about what exists.
+#[cfg(feature = "git")]
+#[derive(Debug, Clone, Default)]
+struct EntryFilter {
+    ignore: Option<GlobSet>,
+    include_hidden: bool,
+    max_depth: Option<usize>,
+}
+
+#[cfg(feature = "git")]
+impl EntryFilter {
+    /// Keep everything, as an unfiltered cache does.
+    fn all() -> Self {
+        Self {
+            ignore: None,
+            include_hidden: true,
+            max_depth: None,
+        }
+    }
+
+    fn from_config(config: &ScanConfig) -> Self {
+        Self {
+            // A bad pattern set fails the scan itself; nothing to filter by here.
+            ignore: config.effective_ignore_globset().ok().flatten(),
+            include_hidden: config.include_hidden,
+            max_depth: config.max_depth.map(|depth| depth as usize),
+        }
+    }
+
+    fn is_all(&self) -> bool {
+        self.ignore.is_none() && self.include_hidden && self.max_depth.is_none()
+    }
+
+    /// Whether the scan would have kept the entry at `relative`, a path
+    /// below the scan root. Mirrors the walker: the hidden test is on the
+    /// name's bytes, an ignore glob may match the name or the path from the
+    /// root, and an excluded directory takes everything below it.
+    fn keeps(&self, relative: &Path) -> bool {
+        if self.is_all() {
+            return true;
+        }
+        let mut prefix = PathBuf::new();
+        for (index, name) in relative.components().enumerate() {
+            let name = name.as_os_str();
+            if self.max_depth.is_some_and(|max| index + 1 > max) {
+                return false;
+            }
+            if !self.include_hidden && name.as_encoded_bytes().starts_with(b".") {
+                return false;
+            }
+            if let Some(ignore) = &self.ignore {
+                prefix.push(name);
+                if ignore.is_match(name) || ignore.is_match(&prefix) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Without the `git` feature nothing is queried, so there is nothing to filter.
+#[cfg(not(feature = "git"))]
+#[derive(Debug, Clone, Default)]
+struct EntryFilter;
+
+#[cfg(not(feature = "git"))]
+impl EntryFilter {
+    #[cfg(test)]
+    fn all() -> Self {
+        Self
+    }
+
+    fn from_config(_config: &ScanConfig) -> Self {
+        Self
+    }
+}
+
+/// The form in which a path is compared with the repository's own.
+///
+/// macOS file systems keep a name in whatever Unicode form it was created
+/// with, while git (`core.precomposeunicode`, on by default there) reports
+/// the composed form. Both sides are therefore compared composed; everywhere
+/// else, and for any ASCII path, the path is used as it is.
+#[cfg(target_os = "macos")]
+fn comparable(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::borrow::Cow;
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_ascii() {
+        return Cow::Borrowed(path);
+    }
+    match path.to_str() {
+        Some(text) if !is_nfc(text) => Cow::Owned(PathBuf::from(text.nfc().collect::<String>())),
+        _ => Cow::Borrowed(path),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn comparable(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
+}
 
 /// Git status cache for efficient lookups.
 #[derive(Debug, Default)]
@@ -25,6 +135,33 @@ pub struct GitStatusCache {
     repo_root: Option<PathBuf>,
     /// Most recent initialization failure, distinct from no repository/clean state.
     initialization_error: Option<String>,
+}
+
+/// The status a libgit2 entry stands for; `None` for a clean one.
+#[cfg(feature = "git")]
+fn classify(status: git2::Status) -> Option<GitStatus> {
+    if status.is_conflicted() {
+        Some(GitStatus::Conflict)
+    } else if status.is_index_new()
+        || status.is_index_modified()
+        || status.is_index_deleted()
+        || status.is_index_renamed()
+        || status.is_index_typechange()
+    {
+        Some(GitStatus::Staged)
+    } else if status.is_wt_new() {
+        Some(GitStatus::Untracked)
+    } else if status.is_wt_modified()
+        || status.is_wt_deleted()
+        || status.is_wt_renamed()
+        || status.is_wt_typechange()
+    {
+        Some(GitStatus::Modified)
+    } else if status.is_ignored() {
+        Some(GitStatus::Ignored)
+    } else {
+        None
+    }
 }
 
 impl GitStatusCache {
@@ -44,11 +181,28 @@ impl GitStatusCache {
     /// Inspect [`initialization_error`](Self::initialization_error) for failures.
     #[cfg(feature = "git")]
     pub fn initialize(&mut self, start_path: &Path) -> bool {
-        self.initialize_cancellable(start_path, &CancellationToken::new())
+        self.initialize_cancellable(start_path, &CancellationToken::new(), &EntryFilter::all())
+    }
+
+    /// Like [`initialize`](Self::initialize), but only for what a scan with
+    /// `config` keeps: entries it leaves out (hidden, ignore globs, below
+    /// `max_depth`) are not loaded, so the cache agrees with the scanned tree.
+    #[cfg(feature = "git")]
+    pub fn initialize_filtered(&mut self, start_path: &Path, config: &ScanConfig) -> bool {
+        self.initialize_cancellable(
+            start_path,
+            &CancellationToken::new(),
+            &EntryFilter::from_config(config),
+        )
     }
 
     #[cfg(feature = "git")]
-    fn initialize_cancellable(&mut self, start_path: &Path, token: &CancellationToken) -> bool {
+    fn initialize_cancellable(
+        &mut self,
+        start_path: &Path,
+        token: &CancellationToken,
+        filter: &EntryFilter,
+    ) -> bool {
         use git2::{Repository, StatusOptions};
 
         // A cache may be reused for a different directory. Never leak stale
@@ -102,7 +256,7 @@ impl GitStatusCache {
             }
         };
         self.repo_root = Some(workdir.clone());
-        self.scope_root = Some(normalized_start.clone());
+        self.scope_root = Some(comparable(&normalized_start).into_owned());
 
         // Treat subtree names literally (including brackets and wildcard bytes).
         // An empty pathspec list selects the repository root; failed path
@@ -131,57 +285,92 @@ impl GitStatusCache {
             }
         };
 
-        // Build the status map
+        // Build the status map. Clean tracked files only matter beneath an
+        // ignored directory, and which directories are ignored is known once
+        // every entry has been seen, so they are visited in a second pass
+        // rather than all being held until then.
         for entry in statuses.iter() {
             if token.is_cancelled() {
-                self.statuses = HashMap::new();
-                self.ignored_directories = HashSet::new();
-                self.clean_tracked = HashSet::new();
+                self.discard();
                 return false;
             }
-            let status = entry.status();
-            #[cfg(unix)]
-            let path = {
-                use std::os::unix::ffi::OsStrExt;
-                workdir.join(std::ffi::OsStr::from_bytes(entry.path_bytes()))
+            let Some(git_status) = classify(entry.status()) else {
+                continue;
             };
-            #[cfg(not(unix))]
-            let path = match self.utf8_status_path(&workdir, entry.path_bytes()) {
-                Some(path) => path,
-                None => return true, // Worktree found, but enrichment is incomplete.
+            let Some(path) = self.status_path(&workdir, entry.path_bytes()) else {
+                return true; // Worktree found, but enrichment is incomplete.
             };
-
-            let git_status = if status.is_conflicted() {
-                GitStatus::Conflict
-            } else if status.is_index_new()
-                || status.is_index_modified()
-                || status.is_index_deleted()
-                || status.is_index_renamed()
-                || status.is_index_typechange()
-            {
-                GitStatus::Staged
-            } else if status.is_wt_new() {
-                GitStatus::Untracked
-            } else if status.is_wt_modified()
-                || status.is_wt_deleted()
-                || status.is_wt_renamed()
-                || status.is_wt_typechange()
-            {
-                GitStatus::Modified
-            } else if status.is_ignored() {
-                GitStatus::Ignored
-            } else {
-                self.clean_tracked.insert(path);
-                continue; // Skip clean files
-            };
-
+            if !self.in_scope(&path, filter) {
+                continue;
+            }
             if git_status == GitStatus::Ignored && entry.path_bytes().last() == Some(&b'/') {
                 self.ignored_directories.insert(path.clone());
             }
             self.statuses.insert(path, git_status);
         }
+        if !self.ignored_directories.is_empty() {
+            for entry in statuses.iter() {
+                if token.is_cancelled() {
+                    self.discard();
+                    return false;
+                }
+                if classify(entry.status()).is_some() {
+                    continue;
+                }
+                let Some(path) = self.status_path(&workdir, entry.path_bytes()) else {
+                    return true;
+                };
+                if self.below_ignored_directory(&path) && self.in_scope(&path, filter) {
+                    self.clean_tracked.insert(path);
+                }
+            }
+        }
 
         self.compact_clean_tracked(&|| token.is_cancelled())
+    }
+
+    /// Drop everything collected so far, capacity included.
+    #[cfg(any(feature = "git", test))]
+    fn discard(&mut self) {
+        self.statuses = HashMap::new();
+        self.ignored_directories = HashSet::new();
+        self.clean_tracked = HashSet::new();
+    }
+
+    /// Whether the scan keeps `path` (an absolute, comparable path).
+    #[cfg(feature = "git")]
+    fn in_scope(&self, path: &Path, filter: &EntryFilter) -> bool {
+        if filter.is_all() {
+            return true;
+        }
+        match self
+            .scope_root
+            .as_deref()
+            .map(|scope| path.strip_prefix(scope))
+        {
+            Some(Ok(relative)) => filter.keeps(relative),
+            // Outside the scope the pathspec already excludes it.
+            _ => true,
+        }
+    }
+
+    fn below_ignored_directory(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .any(|ancestor| self.ignored_directories.contains(ancestor))
+    }
+
+    /// Absolute, comparable path for a repository-relative status entry.
+    #[cfg(all(feature = "git", unix))]
+    fn status_path(&mut self, workdir: &Path, bytes: &[u8]) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = workdir.join(std::ffi::OsStr::from_bytes(bytes));
+        Some(comparable(&path).into_owned())
+    }
+
+    #[cfg(all(feature = "git", not(unix)))]
+    fn status_path(&mut self, workdir: &Path, bytes: &[u8]) -> Option<PathBuf> {
+        self.utf8_status_path(workdir, bytes)
     }
 
     #[cfg(any(feature = "git", test))]
@@ -192,9 +381,7 @@ impl GitStatusCache {
         let candidates = std::mem::take(&mut self.clean_tracked);
         for path in candidates {
             if cancelled() {
-                self.statuses = HashMap::new();
-                self.ignored_directories = HashSet::new();
-                self.clean_tracked = HashSet::new();
+                self.discard();
                 return false;
             }
             if path
@@ -207,9 +394,7 @@ impl GitStatusCache {
         }
         // Includes empty caches and cancellation while processing the last path.
         if cancelled() {
-            self.statuses = HashMap::new();
-            self.ignored_directories = HashSet::new();
-            self.clean_tracked = HashSet::new();
+            self.discard();
             return false;
         }
         true
@@ -222,7 +407,18 @@ impl GitStatusCache {
     }
 
     #[cfg(not(feature = "git"))]
-    fn initialize_cancellable(&mut self, _start_path: &Path, _token: &CancellationToken) -> bool {
+    fn initialize_cancellable(
+        &mut self,
+        _start_path: &Path,
+        _token: &CancellationToken,
+        _filter: &EntryFilter,
+    ) -> bool {
+        false
+    }
+
+    /// Initialize without git feature (no-op).
+    #[cfg(not(feature = "git"))]
+    pub fn initialize_filtered(&mut self, _start_path: &Path, _config: &ScanConfig) -> bool {
         false
     }
 
@@ -263,6 +459,8 @@ impl GitStatusCache {
     /// the map, and the canonicalizing fallback would then cost one syscall per
     /// node across the entire scan.
     pub fn get_status_canonical(&self, path: &Path) -> Option<GitStatus> {
+        let path = comparable(path);
+        let path = path.as_ref();
         if self
             .scope_root
             .as_ref()
@@ -280,6 +478,30 @@ impl GitStatusCache {
             .skip(1)
             .any(|ancestor| self.ignored_directories.contains(ancestor))
             .then_some(GitStatus::Ignored)
+    }
+
+    /// Status of `path` while walking down a tree, where `inherited` says
+    /// whether a parent directory is ignored; also whether `path`'s own
+    /// descendants inherit that. Answers as
+    /// [`get_status_canonical`](Self::get_status_canonical) would, without
+    /// asking about every ancestor of every path.
+    fn status_below(&self, path: &Path, inherited: bool) -> (Option<GitStatus>, bool) {
+        let path = comparable(path);
+        let path = path.as_ref();
+        if self
+            .scope_root
+            .as_ref()
+            .is_some_and(|scope| !path.starts_with(scope))
+        {
+            return (None, false);
+        }
+        let below = inherited || self.ignored_directories.contains(path);
+        let status = match self.statuses.get(path) {
+            Some(status) => Some(*status),
+            None if self.clean_tracked.contains(path) => None,
+            None => inherited.then_some(GitStatus::Ignored),
+        };
+        (status, below)
     }
 
     /// Check if the path is within a git repository.
@@ -330,16 +552,58 @@ pub(crate) fn apply_git_status_cancellable(
     annotate_git_status(tree, token, false);
 }
 
+/// Query the repository on a thread of its own, so that cancelling stops
+/// the wait at once. libgit2 cannot be interrupted inside a status call; the
+/// thread then finishes that call in the background and drops its result.
+/// `None` when cancelled.
+fn query_status(
+    root: &Path,
+    token: &CancellationToken,
+    filter: &EntryFilter,
+) -> Option<GitStatusCache> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    let (sender, receiver) = channel();
+    let start = root.to_path_buf();
+    let worker_token = token.clone();
+    let worker_filter = filter.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gravityfile-git-status".into())
+        .spawn(move || {
+            let mut cache = GitStatusCache::new();
+            cache.initialize_cancellable(&start, &worker_token, &worker_filter);
+            let _ = sender.send(cache);
+        });
+    if spawned.is_err() {
+        let mut cache = GitStatusCache::new();
+        cache.initialize_cancellable(root, token, filter);
+        return (!token.is_cancelled()).then_some(cache);
+    }
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(20)) {
+            Ok(cache) => return (!token.is_cancelled()).then_some(cache),
+            Err(RecvTimeoutError::Timeout) if token.is_cancelled() => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                // The query thread died without an answer.
+                let mut cache = GitStatusCache::new();
+                cache.initialization_error = Some("the status query failed".into());
+                return Some(cache);
+            }
+        }
+    }
+}
+
 fn annotate_git_status(
     tree: &mut gravityfile_core::FileTree,
     token: &CancellationToken,
     clear_stale: bool,
 ) {
-    let mut cache = GitStatusCache::new();
-    cache.initialize_cancellable(&tree.root_path, token);
-    if token.is_cancelled() {
+    let filter = EntryFilter::from_config(&tree.config);
+    let Some(cache) = query_status(&tree.root_path, token, &filter) else {
         return;
-    }
+    };
     if let Some(error) = cache.initialization_error() {
         let warning = gravityfile_core::ScanWarning::new(
             tree.root_path.clone(),
@@ -370,12 +634,17 @@ fn apply_status_iterative(
     if cancelled() {
         return false;
     }
-    node.git_status = cache.get_status_canonical(current_path);
+    // Whether a directory above the root is ignored is asked once; below it
+    // the answer is carried down.
+    let above = cache.below_ignored_directory(&comparable(current_path));
+    let (status, below) = cache.status_below(current_path, above);
+    node.git_status = status;
     let mut path = current_path.to_path_buf();
-    let mut stack = vec![(node.children.iter_mut(), None::<PathBuf>)];
-    while let Some((children, _)) = stack.last_mut() {
+    let mut stack = vec![(node.children.iter_mut(), None::<PathBuf>, below)];
+    while let Some((children, _, inherited)) = stack.last_mut() {
+        let inherited = *inherited;
         let Some(child) = children.next() else {
-            let (_, previous) = stack.pop().expect("active annotation frame");
+            let (_, previous, _) = stack.pop().expect("active annotation frame");
             if stack.is_empty() {
                 break;
             }
@@ -398,8 +667,9 @@ fn apply_status_iterative(
             && components.next().is_none();
         let previous = (!single_component).then(|| path.clone());
         path.push(name);
-        child.git_status = cache.get_status_canonical(&path);
-        stack.push((child.children.iter_mut(), previous));
+        let (status, below) = cache.status_below(&path, inherited);
+        child.git_status = status;
+        stack.push((child.children.iter_mut(), previous, below));
     }
     true
 }
@@ -605,10 +875,19 @@ mod tests {
         cache.repo_root = Some(PathBuf::from("old"));
         let token = CancellationToken::new();
         token.cancel();
-        assert!(!cache.initialize_cancellable(Path::new("unused"), &token));
+        assert!(!cache.initialize_cancellable(Path::new("unused"), &token, &EntryFilter::all()));
         assert!(cache.is_empty());
         assert_eq!(cache.statuses.capacity(), 0);
         assert!(cache.repo_root().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_status_query_returns_at_once_and_an_open_one_answers() {
+        let token = CancellationToken::new();
+        let directory = std::env::temp_dir();
+        assert!(query_status(&directory, &token, &EntryFilter::all()).is_some());
+        token.cancel();
+        assert!(query_status(&directory, &token, &EntryFilter::all()).is_none());
     }
 
     #[test]

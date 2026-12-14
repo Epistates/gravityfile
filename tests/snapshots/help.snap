@@ -27,7 +27,8 @@ Arguments:
 Options:
   -s, --scan             Start a full scan as soon as the explorer opens
   -A, --apparent-size    Show file lengths instead of disk usage (toggle with `b`)
-      --cwd-file <FILE>  Write the explorer's directory at exit to FILE (see `grav init`)
+      --cwd-file <FILE>  Write the explorer's directory at exit to FILE (see `grav init`) [env:
+                         GRAVITYFILE_CWD_FILE]
       --print-cwd        Print the explorer's directory at exit
   -h, --help             Print help
   -V, --version          Print version
@@ -41,5 +42,5 @@ Global options:
 Run `grav` with no command to open the explorer.
 
 Exit status: 0 success, 1 error, 2 usage error, 3 incomplete results with
---strict, 130 interrupted.
+--strict, 128 plus the signal number when interrupted (130 for Ctrl-C).
 --- stderr

@@ -142,11 +142,17 @@ sys.exit(int(os.environ['GRAVITYFILE_EDITOR_STATUS']))
 
 
 def probe_initialization_failure(binary):
-    """Force EPIPE after raw mode starts, before alternate-screen setup succeeds."""
+    """Fail output after raw mode starts, before alternate-screen setup succeeds.
+
+    Standard output is a terminal whose other end is closed, so writes fail with
+    EIO. Where the system then also stops calling it a terminal (Linux hangs it
+    up), the explorer refuses to start instead; both outcomes must exit 1 with a
+    diagnostic and leave the input terminal as it was.
+    """
     with tempfile.TemporaryDirectory(prefix='gravityfile-terminal-failure-') as temporary:
         master, slave = pty.openpty()
-        reader, writer = os.pipe()
-        os.close(reader)
+        output_master, output_slave = pty.openpty()
+        os.close(output_master)
         process = None
         try:
             before = termios.tcgetattr(master)
@@ -156,7 +162,7 @@ def probe_initialization_failure(binary):
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
             process = subprocess.Popen(
-                [str(binary), temporary], stdin=slave, stdout=writer,
+                [str(binary), temporary], stdin=slave, stdout=output_slave,
                 stderr=subprocess.PIPE, preexec_fn=setup,
                 env=dict(os.environ, TERM='xterm-256color'),
             )
@@ -176,7 +182,7 @@ def probe_initialization_failure(binary):
             if process is not None and process.poll() is None:
                 process.kill()
                 process.communicate()
-            os.close(writer)
+            os.close(output_slave)
             os.close(master)
             os.close(slave)
 

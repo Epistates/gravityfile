@@ -21,7 +21,18 @@ impl App {
     pub(super) fn update_search_paths(&mut self) {
         let tree = self.tree.clone();
         let view_root = self.nav.view_root.clone();
-        self.search_state.build_paths(move |cancelled| {
+        let key = tree
+            .as_ref()
+            .map(|tree| crate::search::IndexKey::new(tree, &view_root));
+        // The index of this tree and directory is still good: opening search
+        // again must not walk millions of nodes to rebuild what it has.
+        if key
+            .as_ref()
+            .is_some_and(|key| self.search_state.has_index_for(key))
+        {
+            return;
+        }
+        self.search_state.build_paths_for(key, move |cancelled| {
             tree.as_ref().map_or_else(Vec::new, |tree| {
                 Self::collect_search_paths(tree, &view_root, cancelled)
             })
@@ -148,5 +159,70 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::harness::Harness;
+    use crate::search::IndexKey;
+
+    #[tokio::test]
+    async fn reopening_search_reuses_the_index_until_the_tree_changes() {
+        let mut harness = Harness::scanned().await;
+        harness.press("/").await;
+        harness.press("<esc>").await;
+        let key = |harness: &Harness| {
+            IndexKey::new(
+                harness.app.tree.as_ref().unwrap(),
+                &harness.app.nav.view_root,
+            )
+        };
+        assert!(harness.app.search_state.has_index_for(&key(&harness)));
+
+        // Opening again finds the index ready: nothing is rebuilt.
+        harness.app.start_search();
+        assert!(!harness.app.search_state.is_searching());
+        harness.app.search_state.deactivate();
+
+        // Any change to the tree, even in place, makes the index stale.
+        Arc::make_mut(harness.app.tree.as_mut().unwrap()).root.size += 1;
+        assert!(!harness.app.search_state.has_index_for(&key(&harness)));
+        harness.app.start_search();
+        assert!(harness.app.search_state.is_searching());
+        harness.settle().await;
+        assert!(harness.app.search_state.has_index_for(&key(&harness)));
+    }
+
+    #[tokio::test]
+    async fn another_directory_is_another_index() {
+        let mut harness = Harness::scanned().await;
+        harness.press("/").await;
+        harness.press("<esc>").await;
+        harness.select("src").await;
+        harness.press("<enter>").await;
+        harness.app.start_search();
+        assert!(harness.app.search_state.is_searching());
+    }
+
+    #[tokio::test]
+    async fn the_search_list_says_when_it_is_cut_off_and_keeps_long_paths_readable() {
+        let mut harness = Harness::scanned_sized(100, 30).await;
+        harness.press("/e").await;
+        let first = harness.app.search_state.results[0].clone();
+        harness.app.search_state.results = vec![first; 1000];
+        let screen = harness.draw();
+        assert!(screen.contains("/1000+]"), "{screen}");
+
+        // A path longer than the list is wide keeps the end that names the file.
+        let mut long = harness.app.search_state.results[0].clone();
+        long.display = format!("{}/needle.rs", "deep/".repeat(40));
+        long.matched_indices = vec![long.display.chars().count() - 9];
+        harness.app.search_state.results = vec![long];
+        let screen = harness.draw();
+        assert!(screen.contains("…eep/deep/"), "{screen}");
+        assert!(screen.contains("/needle.rs"), "{screen}");
     }
 }

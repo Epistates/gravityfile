@@ -4,8 +4,8 @@
 
 grav() {
     local tmp
-    tmp="$(mktemp -t "gravityfile-cwd.XXXXXX")" || return $?
-    command grav --cwd-file="$tmp" "$@"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/gravityfile-cwd.XXXXXX")" || return $?
+    GRAVITYFILE_CWD_FILE="$tmp" command grav "$@"
     local exit_code=$?
     if [[ $exit_code -eq 0 && -f "$tmp" ]]; then
         # A sentinel prevents command substitution from stripping path newlines.

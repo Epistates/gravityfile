@@ -301,6 +301,101 @@ async fn copy_overwrite_failure_preserves_existing_destination() {
 }
 
 #[tokio::test]
+async fn move_overwrite_failure_preserves_existing_destination() {
+    let tmp = TempDir::new().unwrap();
+    let destination = tmp.path().join("destination");
+    fs::create_dir_all(destination.join("ghost")).unwrap();
+    fs::write(destination.join("ghost/precious.txt"), "precious").unwrap();
+
+    let (complete, _, _) = wait_for_transfer(start_move(
+        vec![tmp.path().join("missing/ghost")],
+        destination.clone(),
+        resolving(ConflictResolution::Overwrite),
+        CancellationToken::new(),
+    ))
+    .await;
+
+    assert_eq!((complete.succeeded, complete.failed), (0, 1));
+    assert_eq!(
+        fs::read_to_string(destination.join("ghost/precious.txt")).unwrap(),
+        "precious"
+    );
+    assert!(staging_leftovers(&destination).is_empty());
+}
+
+#[tokio::test]
+async fn overwriting_an_ancestor_of_the_source_is_refused_without_data_loss() {
+    for moving in [false, true] {
+        for directory_source in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let parent = tmp.path().join("a");
+            let source = parent.join("foo/foo");
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(parent.join("foo/sibling.txt"), "sibling").unwrap();
+            if directory_source {
+                fs::create_dir_all(&source).unwrap();
+                fs::write(source.join("inside.txt"), "inside").unwrap();
+            } else {
+                fs::write(&source, "inside").unwrap();
+            }
+            let start = if moving { start_move } else { start_copy };
+
+            let (complete, completed, _) = wait_for_transfer(start(
+                vec![source.clone()],
+                parent.clone(),
+                resolving(ConflictResolution::Overwrite),
+                CancellationToken::new(),
+            ))
+            .await;
+
+            assert_eq!(
+                (complete.succeeded, complete.failed, complete.skipped),
+                (0, 1, 0),
+                "moving={moving} directory={directory_source}"
+            );
+            assert!(completed.is_empty());
+            assert!(complete.errors[0].message.contains("inside it"));
+            let kept = if directory_source {
+                source.join("inside.txt")
+            } else {
+                source.clone()
+            };
+            assert_eq!(fs::read_to_string(kept).unwrap(), "inside");
+            assert_eq!(
+                fs::read_to_string(parent.join("foo/sibling.txt")).unwrap(),
+                "sibling"
+            );
+            assert!(staging_leftovers(&parent).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn overwrite_may_not_destroy_a_later_source_in_the_same_batch() {
+    let tmp = TempDir::new().unwrap();
+    let destination = tmp.path().join("dest");
+    fs::create_dir_all(destination.join("foo")).unwrap();
+    fs::write(destination.join("foo/later.txt"), "later").unwrap();
+    let first = tmp.path().join("src/foo");
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join("new.txt"), "new").unwrap();
+
+    let (complete, _, _) = wait_for_transfer(start_copy(
+        vec![first, destination.join("foo/later.txt")],
+        destination.clone(),
+        resolving(ConflictResolution::Overwrite),
+        CancellationToken::new(),
+    ))
+    .await;
+
+    assert_eq!(complete.failed, 1);
+    assert_eq!(
+        fs::read_to_string(destination.join("foo/later.txt")).unwrap(),
+        "later"
+    );
+}
+
+#[tokio::test]
 async fn copy_or_move_into_own_descendant_is_rejected_before_mutation() {
     for moving in [false, true] {
         let tmp = TempDir::new().unwrap();

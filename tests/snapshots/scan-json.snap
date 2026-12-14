@@ -1,0 +1,92 @@
+---
+source: tests/snapshots.rs
+description: grav scan -f json before.json
+expression: run(args)
+---
+exit: 0
+--- stdout
+{
+  "schema_version": 2,
+  "tool_version": "[VERSION]",
+  "kind": "scan",
+  "root": "/srv/data",
+  "scope": {
+    "root": "/srv/data",
+    "follow_symlinks": false,
+    "cross_filesystems": false,
+    "apparent_size": false,
+    "count_hard_links": false,
+    "max_depth": null,
+    "max_entries": null,
+    "ignore_patterns": [],
+    "threads": 0,
+    "include_hidden": true,
+    "git_status": false
+  },
+  "parameters": {
+    "depth": 1,
+    "limit": 20
+  },
+  "status": {
+    "state": "complete",
+    "scan_warning_count": 0,
+    "issue_count": 0,
+    "issues": [],
+    "issues_omitted": 0
+  },
+  "data": {
+    "total": {
+      "size": 20254720,
+      "files": 7,
+      "directories": 2,
+      "symlinks": 0
+    },
+    "entries": [
+      {
+        "path": "backup.tar.gz",
+        "depth": 1,
+        "kind": "file",
+        "size": 12001280,
+        "modified": {
+          "secs_since_epoch": 1400000000,
+          "nanos_since_epoch": 0
+        }
+      },
+      {
+        "path": "photos",
+        "depth": 1,
+        "kind": "directory",
+        "size": 7311360,
+        "files": 3,
+        "directories": 0,
+        "modified": {
+          "secs_since_epoch": 1600000000,
+          "nanos_since_epoch": 0
+        }
+      },
+      {
+        "path": "code",
+        "depth": 1,
+        "kind": "directory",
+        "size": 933888,
+        "files": 2,
+        "directories": 0,
+        "modified": {
+          "secs_since_epoch": 1690000000,
+          "nanos_since_epoch": 0
+        }
+      },
+      {
+        "path": "README",
+        "depth": 1,
+        "kind": "file",
+        "size": 4096,
+        "modified": {
+          "secs_since_epoch": 1690000000,
+          "nanos_since_epoch": 0
+        }
+      }
+    ]
+  }
+}
+--- stderr

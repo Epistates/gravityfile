@@ -13,6 +13,9 @@ use crate::cli::{AgeCommand, Format};
 use crate::report::{Completeness, ReportEnvelope, ReportWriter, completeness, write_json_report};
 use crate::style::paint;
 
+/// Label of the row for files whose modification time was not recorded.
+const UNKNOWN_AGE: &str = "Unknown age";
+
 pub fn run(command: &AgeCommand, context: &Context) -> Result<Completeness> {
     let tree = super::scan_tree(&command.scan, context)?;
     // Ages as of the scan, so a snapshot reads as it did when it was taken.
@@ -30,7 +33,7 @@ pub fn run(command: &AgeCommand, context: &Context) -> Result<Completeness> {
     let report = AgeAnalyzer::with_config(config)
         .map_err(|error| eyre!(error))?
         .analyze(&tree, context.cancel.clone());
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     match command.output.format {
         Format::Json => {
             let mut envelope = ReportEnvelope::new("age", &tree, &report.status, &report);
@@ -68,18 +71,19 @@ pub(crate) fn write_text(
         paint(styles.heading, escape_filename(root.as_os_str())),
         paint(styles.size, context.size(report.total_size))
     )?;
-    writeln!(
-        out,
-        "{}",
-        paint(
-            styles.dim,
-            format!(
-                "{}, average age {}",
-                counted(report.total_files, "file", "files"),
-                format_age(report.average_age)
-            )
+    let files = counted(report.total_files, "file", "files");
+    let summary = if report.undated_files == 0 {
+        format!("{files}, average age {}", format_age(report.average_age))
+    } else if report.undated_files >= report.total_files {
+        format!("{files}, none with a recorded modification time")
+    } else {
+        format!(
+            "{files} ({} with no recorded age), average age {}",
+            report.undated_files,
+            format_age(report.average_age)
         )
-    )?;
+    };
+    writeln!(out, "{}", paint(styles.dim, summary))?;
     writeln!(out)?;
     const BAR: usize = 20;
     let label_width = report
@@ -87,7 +91,12 @@ pub(crate) fn write_text(
         .iter()
         .map(|bucket| bucket.name.chars().count())
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(if report.undated_files > 0 {
+            UNKNOWN_AGE.len()
+        } else {
+            0
+        });
     for bucket in &report.buckets {
         let filled = if report.total_files > 0 {
             (bucket.file_count as f64 / report.total_files as f64 * BAR as f64).round() as usize
@@ -105,6 +114,15 @@ pub(crate) fn write_text(
             crate::terminal::escape(&bucket.name),
             context.size(bucket.total_size),
             counted(bucket.file_count, "file", "files"),
+        )?;
+    }
+    if report.undated_files > 0 {
+        writeln!(
+            out,
+            "{:<label_width$}  {:>9}  {:>12}",
+            UNKNOWN_AGE,
+            context.size(report.undated_size),
+            counted(report.undated_files, "file", "files"),
         )?;
     }
     if report.stale_directory_status != StaleDirectoryStatus::Evaluated {

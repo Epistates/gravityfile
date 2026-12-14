@@ -5,13 +5,16 @@
 //! grav scan [PATH]         Largest entries, as a bounded tree
 //! grav duplicates [PATH]   Files with identical contents
 //! grav age [PATH]          File ages and stale directories
+//! grav diff OLD [NEW]      What changed between two scans
+//! grav history [PATH]      How a directory's size changed across scans
 //! grav export [PATH]       Complete scan as a JSON snapshot
 //! grav init <SHELL>        Shell integration (cd on exit)
 //! grav completions <SHELL> Shell completions
 //! ```
 //!
 //! Exit status: 0 success, 1 error, 2 usage error, 3 incomplete results with
-//! `--strict`, 128 + signal number when interrupted.
+//! `--strict`, 128 + signal number when interrupted (130 for SIGINT, 143 for
+//! SIGTERM).
 
 mod atomic_export;
 mod bounded_log;
@@ -27,7 +30,7 @@ mod terminal;
 mod tree_json;
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -50,6 +53,17 @@ const EXIT_INCOMPLETE: u8 = 3;
 /// isolated plugin worker. Not part of the command-line interface.
 const PLUGIN_WORKER: &str = "__plugin-worker";
 
+/// Encode `tree` as `grav export` does. Not part of the interface: the fuzz
+/// targets exercise the encoder through it.
+#[doc(hidden)]
+pub fn export_json(tree: &gravityfile_core::FileTree, writer: &mut dyn Write) -> Result<()> {
+    let status = report::scan_status(tree);
+    tree_json::write(
+        writer,
+        &report::ReportEnvelope::new("scan", tree, &status, tree),
+    )
+}
+
 /// Process entry point: parse arguments, run, and map the outcome to an exit
 /// status.
 pub fn main_entry() -> ExitCode {
@@ -61,6 +75,13 @@ pub fn main_entry() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return parse_failure(&error),
     };
+    // Only this process was meant to see the file the shell wrapper named;
+    // programs it starts must not write the wrapper's directory handoff.
+    if std::env::var_os(cli::CWD_FILE_ENV).is_some() {
+        // SAFETY: nothing else is running yet, so no other thread can read or
+        // write the environment while it changes.
+        unsafe { std::env::remove_var(cli::CWD_FILE_ENV) };
+    }
     let (out, err) = Styles::for_streams(cli.global.color);
     match run(cli, out, err) {
         Ok(status) => status,
@@ -94,10 +115,10 @@ fn run(cli: Cli, out: Styles, err: Styles) -> Result<ExitCode> {
         );
     };
     let mut stdout = std::io::stdout().lock();
-    match command {
-        Command::Init { shell } => commands::shell::init(shell, &mut stdout)?,
-        Command::Completions { shell } => commands::shell::completions(shell, &mut stdout)?,
-        Command::Man => commands::shell::man(&mut stdout)?,
+    let printed = match command {
+        Command::Init { shell } => commands::shell::init(shell, &mut stdout),
+        Command::Completions { shell } => commands::shell::completions(shell, &mut stdout),
+        Command::Man => commands::shell::man(&mut stdout),
         Command::Scan(_)
         | Command::Duplicates(_)
         | Command::Age(_)
@@ -107,8 +128,13 @@ fn run(cli: Cli, out: Styles, err: Styles) -> Result<ExitCode> {
             drop(stdout);
             return report(&command, &global, out, err);
         }
+    };
+    match printed {
+        // A reader that stops early (`grav completions fish | head`) is not a
+        // failure, as with the report commands.
+        Err(error) if !is_broken_pipe(&error) => Err(error),
+        _ => Ok(ExitCode::SUCCESS),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// Serve one plugin runtime over stdin/stdout for the plugin host.
@@ -228,6 +254,11 @@ fn explore(
         dunce::canonicalize(&requested)
             .wrap_err_with(|| format!("cannot open {}", escape_filename(requested.as_os_str())))?
     };
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(eyre!(
+            "the explorer needs a terminal; try `grav scan` for a report"
+        ));
+    }
     // Without --scan, the saved setting decides.
     if scan {
         config = config.with_scan_on_startup(true);
@@ -261,7 +292,7 @@ fn parse_failure(error: &clap::Error) -> ExitCode {
 
 /// `error: ...` on stderr, with the cause chain on one escaped line.
 fn report_error(error: &color_eyre::Report, styles: &Styles) {
-    let _ = write_error(error, styles, &mut std::io::stderr().lock());
+    let _ = write_error(error, styles, &mut anstream::stderr().lock());
 }
 
 fn write_error(
@@ -283,7 +314,7 @@ fn write_error(
 /// not replace the command's outcome.
 pub(crate) fn warn(styles: &Styles, message: &str) {
     let _ = writeln!(
-        std::io::stderr().lock(),
+        anstream::stderr().lock(),
         "{} {}",
         paint(styles.warning, "warning:"),
         terminal::escape(message)
@@ -293,7 +324,7 @@ pub(crate) fn warn(styles: &Styles, message: &str) {
 /// An indented note on stderr, following a warning or reporting progress.
 pub(crate) fn note(styles: &Styles, message: &str) {
     let _ = writeln!(
-        std::io::stderr().lock(),
+        anstream::stderr().lock(),
         "  {}",
         paint(styles.dim, terminal::escape(message))
     );

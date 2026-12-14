@@ -116,103 +116,60 @@ impl App {
                     }
                 }
             }
-            MouseAction::Click { y, .. } if self.view == View::Explorer => {
-                // For now, simple click-to-select functionality
-                // Calculate which item was clicked based on the Y position
-                // This is a simplified implementation - a more complete version would
-                // track rendered areas from the last frame
-
-                let list_top = self.estimated_list_top_row();
-                let _footer_height: u16 = 1; // Reserved for future use in click calculation
-
-                if y >= list_top {
-                    let relative_y = (y - list_top) as usize;
-
+            MouseAction::Click { x, y } if self.view == View::Explorer => {
+                if let Some(index) = self.row_at(x, y) {
                     match self.layout_mode {
-                        LayoutMode::Tree => {
-                            let new_selected = self.nav.tree_state.offset + relative_y;
-                            if new_selected < self.cached_tree_len {
-                                self.nav.tree_state.selected = new_selected;
-                            }
-                        }
+                        LayoutMode::Tree => self.nav.tree_state.selected = index,
                         LayoutMode::Miller => {
-                            // In Miller mode, the middle column starts after the left column
-                            // This is a simplified version - we just select by row
-                            let new_selected = self.nav.miller_state.offset + relative_y;
-                            if new_selected < self.cached_miller_len {
-                                self.nav.miller_state.selected = new_selected;
-                                self.update_preview();
-                            }
+                            self.nav.miller_state.selected = index;
+                            self.update_preview();
                         }
                     }
                 }
             }
-            MouseAction::DoubleClick { y, .. } if self.view == View::Explorer => {
+            MouseAction::DoubleClick { x, y } if self.view == View::Explorer => {
                 // Double-click to enter directory
-                let list_top = self.estimated_list_top_row();
-
-                if y >= list_top {
-                    let relative_y = (y - list_top) as usize;
-
+                if let Some(index) = self.row_at(x, y) {
                     match self.layout_mode {
-                        LayoutMode::Tree => {
-                            let new_selected = self.nav.tree_state.offset + relative_y;
-                            if new_selected < self.cached_tree_len {
-                                self.nav.tree_state.selected = new_selected;
-                                self.enter_selected();
-                            }
-                        }
-                        LayoutMode::Miller => {
-                            let new_selected = self.nav.miller_state.offset + relative_y;
-                            if new_selected < self.cached_miller_len {
-                                self.nav.miller_state.selected = new_selected;
-                                self.enter_selected();
-                            }
-                        }
+                        LayoutMode::Tree => self.nav.tree_state.selected = index,
+                        LayoutMode::Miller => self.nav.miller_state.selected = index,
                     }
+                    self.enter_selected();
                 }
             }
-            MouseAction::RightClick { y, .. } if self.view == View::Explorer => {
+            MouseAction::RightClick { x, y } if self.view == View::Explorer => {
                 // Right-click to toggle mark
-                let list_top = self.estimated_list_top_row();
-
-                if y >= list_top {
-                    let relative_y = (y - list_top) as usize;
-
+                if let Some(index) = self.row_at(x, y) {
                     match self.layout_mode {
-                        LayoutMode::Tree => {
-                            let new_selected = self.nav.tree_state.offset + relative_y;
-                            if new_selected < self.cached_tree_len {
-                                self.nav.tree_state.selected = new_selected;
-                                self.toggle_mark();
-                            }
-                        }
-                        LayoutMode::Miller => {
-                            let new_selected = self.nav.miller_state.offset + relative_y;
-                            if new_selected < self.cached_miller_len {
-                                self.nav.miller_state.selected = new_selected;
-                                self.toggle_mark();
-                            }
-                        }
+                        LayoutMode::Tree => self.nav.tree_state.selected = index,
+                        LayoutMode::Miller => self.nav.miller_state.selected = index,
                     }
+                    self.toggle_mark();
                 }
             }
             _ => {}
         }
     }
 
-    /// Absolute row of the first list item, for click hit testing.
-    ///
-    /// Mirrors the renderer's vertical stack: the header row, an optional
-    /// directory-tab row, the view-tab row, an optional scan/analysis/quick-list
-    /// banner row, then the list block's top border (both the Tree and Miller
-    /// widgets draw inside a bordered block). Hit testing is lightweight, but this
-    /// must match the layout exactly or clicks land on the wrong row.
+    /// The row of the explorer's list under a screen position, if it is on a
+    /// row that exists. Borders, the details panel, other columns and the
+    /// footer are not rows.
+    fn row_at(&self, x: u16, y: u16) -> Option<usize> {
+        let rows = self.list_rows.get();
+        if !rows.contains(ratatui::layout::Position::new(x, y)) {
+            return None;
+        }
+        let (offset, len) = match self.layout_mode {
+            LayoutMode::Tree => (self.nav.tree_state.offset, self.cached_tree_len),
+            LayoutMode::Miller => (self.nav.miller_state.offset, self.cached_miller_len),
+        };
+        let index = offset + usize::from(y - rows.y);
+        (index < len).then_some(index)
+    }
+
+    /// Absolute screen row of the first list item, as last drawn.
+    #[cfg(test)]
     pub(super) fn estimated_list_top_row(&self) -> u16 {
-        let chrome_rows = if self.tab_manager.len() > 1 { 3 } else { 2 };
-        let banner_rows =
-            u16::from(self.scan_progress.is_some() || self.analyzing || !self.has_full_scan);
-        let border_row = 1;
-        chrome_rows + banner_rows + border_row
+        self.list_rows.get().y
     }
 }

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gravityfile-*"]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -16,6 +16,8 @@ categories = ["command-line-utilities", "filesystem"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_stacker = "0.1"
+unicode-normalization = "0.1"
+stacker = "0.1"
 thiserror = "2"
 color-eyre = "0.6"
 compact_str = { version = "0.10", features = ["serde"] }
@@ -45,7 +47,8 @@ indicatif = "0.18"
 
 # Utilities
 etcetera = "0.11"
-chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+# Local-time display only; system zone from the OS, bundled zones on Windows.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 strum = { version = "0.28", features = ["derive"] }
 derive_builder = "0.20"
 tempfile = "3"
@@ -55,12 +58,12 @@ insta ={ version = "1.49", features = ["filters"] }
 libc = "0.2"
 
 # Internal crates
-gravityfile-core = { version = "0.4.2", path = "crates/gravityfile-core" }
-gravityfile-scan = { version = "0.4.2", path = "crates/gravityfile-scan" }
-gravityfile-analyze = { version = "0.4.2", path = "crates/gravityfile-analyze" }
-gravityfile-ops = { version = "0.4.2", path = "crates/gravityfile-ops" }
-gravityfile-plugin = { version = "0.4.2", path = "crates/gravityfile-plugin" }
-gravityfile-tui = { version = "0.4.2", path = "crates/gravityfile-tui" }
+gravityfile-core = { version = "0.5.0", path = "crates/gravityfile-core" }
+gravityfile-scan = { version = "0.5.0", path = "crates/gravityfile-scan" }
+gravityfile-analyze = { version = "0.5.0", path = "crates/gravityfile-analyze" }
+gravityfile-ops = { version = "0.5.0", path = "crates/gravityfile-ops" }
+gravityfile-plugin = { version = "0.5.0", path = "crates/gravityfile-plugin" }
+gravityfile-tui = { version = "0.5.0", path = "crates/gravityfile-tui" }
 
 # Logging
 tracing = "0.1"
@@ -122,7 +125,7 @@ tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 serde_json.workspace = true
 zstd.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 tracing-subscriber = { workspace = true }
 tracing = { workspace = true }

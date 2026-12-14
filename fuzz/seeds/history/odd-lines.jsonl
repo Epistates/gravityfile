@@ -1,0 +1,4 @@
+{"at":{"secs_since_epoch":1,"nanos_since_epoch":0},"root":{"platform":"unix","bytes":[47,255]},"apparent":false,"size":18446744073709551615,"files":0,"directories":0,"top":[{"name":{"platform":"unix","bytes":[255]},"size":1}]}
+not json
+
+{"at":1}

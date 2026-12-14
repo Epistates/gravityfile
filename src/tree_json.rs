@@ -33,6 +33,7 @@ fn begin_node(writer: &mut dyn Write, node: &FileNode) -> Result<()> {
         blocks,
         timestamps,
         inode,
+        nlink,
         git_status,
         children: _,
     } = node;
@@ -47,6 +48,10 @@ fn begin_node(writer: &mut dyn Write, node: &FileNode) -> Result<()> {
     field(writer, "blocks", blocks)?;
     field(writer, "timestamps", timestamps)?;
     field(writer, "inode", inode)?;
+    // Only for multiply linked files, as `FileNode`'s own encoding does.
+    if *nlink != 0 {
+        field(writer, "nlink", nlink)?;
+    }
     field(writer, "git_status", git_status)?;
     writer.write_all(b",\"children\":[")?;
     Ok(())
@@ -70,7 +75,11 @@ fn tree(writer: &mut dyn Write, tree: &FileTree) -> Result<()> {
         }
     }
     field(writer, "root_path", &NativePath(&tree.root_path))?;
-    field(writer, "scanned_at", &tree.scanned_at)?;
+    field(
+        writer,
+        "scanned_at",
+        &gravityfile_core::time_serde::Signed(&tree.scanned_at),
+    )?;
     field(writer, "scan_duration", &tree.scan_duration)?;
     field(writer, "config", &tree.config)?;
     field(writer, "stats", &tree.stats)?;
@@ -143,6 +152,49 @@ mod tests {
             tree.root.children.push(child);
         }
         compare(&tree);
+    }
+
+    #[test]
+    fn link_counts_are_encoded_only_when_recorded_and_read_back() {
+        let mut tree = fixture();
+        let plain = String::from_utf8(encoded(&tree, write)).unwrap();
+        assert!(!plain.contains("nlink"), "existing exports are unchanged");
+        tree.root.children[0].nlink = 3;
+        compare(&tree);
+        let bytes = encoded(&tree, write);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches("\"nlink\":3")
+                .count(),
+            1
+        );
+        let read = gravityfile_scan::snapshot::read_from(
+            bytes.as_slice(),
+            &gravityfile_scan::snapshot::ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read.root.children[0].nlink, 3);
+    }
+
+    #[test]
+    fn times_before_1970_encode_and_read_back() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut tree = fixture();
+        let before = UNIX_EPOCH - Duration::new(378_691_200, 500);
+        tree.root.children[0].timestamps = Timestamps::with_modified(before);
+        tree.scanned_at = UNIX_EPOCH - Duration::from_secs(5);
+        tree.recount();
+        assert_eq!(tree.stats.oldest_file.as_ref().unwrap().1, before);
+        compare(&tree);
+        let bytes = encoded(&tree, write);
+        let read = gravityfile_scan::snapshot::read_from(
+            bytes.as_slice(),
+            &gravityfile_scan::snapshot::ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read.root.children[0].timestamps.modified, before);
+        assert_eq!(read.scanned_at, tree.scanned_at);
+        assert_eq!(read.stats.oldest_file, tree.stats.oldest_file);
     }
 
     #[cfg(unix)]

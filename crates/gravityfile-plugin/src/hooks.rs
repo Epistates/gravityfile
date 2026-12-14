@@ -20,8 +20,10 @@ pub enum Hook {
     /// The explorer moved to another directory.
     OnNavigate {
         /// Previous directory path.
+        #[serde(with = "crate::pathwire")]
         from: PathBuf,
         /// New directory path.
+        #[serde(with = "crate::pathwire")]
         to: PathBuf,
     },
 
@@ -29,12 +31,14 @@ pub enum Hook {
     /// A full scan started.
     OnScanStart {
         /// Root path being scanned.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
     },
 
     /// A full scan finished.
     OnScanComplete {
         /// Root path that was scanned.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
         /// Total files found.
         total_files: u64,
@@ -47,6 +51,7 @@ pub enum Hook {
     /// A full scan failed.
     OnScanError {
         /// Root path that failed.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
         /// Error message.
         error: String,
@@ -55,7 +60,9 @@ pub enum Hook {
     // ==================== File Operation Events ====================
     /// A delete is about to start. Awaited; a plugin can veto it.
     OnDeleteStart {
-        /// Items to be deleted.
+        /// Items to be deleted. Paths that are not valid UTF-8 are carried
+        /// losslessly and reach the plugin as the raw bytes.
+        #[serde(with = "crate::pathwire::vec")]
         items: Vec<PathBuf>,
         /// Whether using trash (recoverable).
         use_trash: bool,
@@ -92,8 +99,10 @@ pub enum Hook {
     /// A rename finished.
     OnRenameComplete {
         /// Original path.
+        #[serde(with = "crate::pathwire")]
         source: PathBuf,
         /// New path after rename.
+        #[serde(with = "crate::pathwire")]
         new_path: PathBuf,
     },
 
@@ -141,6 +150,100 @@ impl Hook {
             Self::OnAgeAnalysisComplete { .. } => "on_age_analysis_complete",
             Self::OnStartup => "on_startup",
             Self::OnShutdown => "on_shutdown",
+        }
+    }
+}
+
+/// One field of a hook, as it reaches a plugin.
+pub(crate) enum Field<'a> {
+    Path(&'a std::path::Path),
+    Paths(&'a [PathBuf]),
+    Text(&'a str),
+    Unsigned(u64),
+    Flag(bool),
+}
+
+impl Hook {
+    /// Whether a plugin can veto the action this hook announces, by returning
+    /// `prevent_default`. A host that acts on the answer must treat a plugin
+    /// that failed to answer as a veto too (see [`GuardVerdict`](crate::GuardVerdict)),
+    /// and every plugin must be asked: `stop_propagation` does not skip a guard.
+    pub fn can_veto(&self) -> bool {
+        matches!(self, Self::OnDeleteStart { .. })
+    }
+
+    /// Whether a queued call of this hook is dropped when a newer one of the
+    /// same kind is queued behind it. Only navigation: the plugin has no use
+    /// for a position the explorer has already left.
+    pub(crate) fn supersedable(&self) -> bool {
+        matches!(self, Self::OnNavigate { .. })
+    }
+
+    /// The fields the plugin receives, besides `type` (the hook's name).
+    pub(crate) fn fields(&self) -> Vec<(&'static str, Field<'_>)> {
+        use Field::{Flag, Path, Paths, Text, Unsigned};
+        match self {
+            Self::OnNavigate { from, to } => vec![("from", Path(from)), ("to", Path(to))],
+            Self::OnScanStart { path } => vec![("path", Path(path))],
+            Self::OnScanComplete {
+                path,
+                total_files,
+                total_dirs,
+                total_size,
+            } => vec![
+                ("path", Path(path)),
+                ("total_files", Unsigned(*total_files)),
+                ("total_dirs", Unsigned(*total_dirs)),
+                ("total_size", Unsigned(*total_size)),
+            ],
+            Self::OnScanError { path, error } => {
+                vec![("path", Path(path)), ("error", Text(error))]
+            }
+            Self::OnDeleteStart { items, use_trash } => {
+                vec![("items", Paths(items)), ("use_trash", Flag(*use_trash))]
+            }
+            Self::OnDeleteComplete {
+                deleted,
+                failed,
+                bytes_freed,
+            } => vec![
+                ("deleted", Unsigned(*deleted as u64)),
+                ("failed", Unsigned(*failed as u64)),
+                ("bytes_freed", Unsigned(*bytes_freed)),
+            ],
+            Self::OnCopyComplete {
+                succeeded,
+                failed,
+                bytes_copied,
+            } => vec![
+                ("succeeded", Unsigned(*succeeded as u64)),
+                ("failed", Unsigned(*failed as u64)),
+                ("bytes_copied", Unsigned(*bytes_copied)),
+            ],
+            Self::OnMoveComplete { succeeded, failed } => vec![
+                ("succeeded", Unsigned(*succeeded as u64)),
+                ("failed", Unsigned(*failed as u64)),
+            ],
+            Self::OnRenameComplete { source, new_path } => {
+                vec![("source", Path(source)), ("new_path", Path(new_path))]
+            }
+            Self::OnDuplicatesFound {
+                group_count,
+                wasted_bytes,
+            } => vec![
+                ("group_count", Unsigned(*group_count as u64)),
+                ("wasted_bytes", Unsigned(*wasted_bytes)),
+            ],
+            Self::OnAgeAnalysisComplete {
+                stale_dirs,
+                files,
+                average_age_secs,
+            } => vec![
+                ("stale_dirs", Unsigned(*stale_dirs as u64)),
+                ("files", Unsigned(*files)),
+                ("average_age_secs", Unsigned(*average_age_secs)),
+            ],
+            Self::OnStartup | Self::OnShutdown => Vec::new(),
         }
     }
 }
@@ -269,6 +372,66 @@ pub struct HookResult {
     /// The plugin that produced this result, filled in by the manager.
     #[serde(default)]
     pub plugin: Option<String>,
+}
+
+/// What the plugins asked of the host, for a hook that can veto an action
+/// ([`Hook::can_veto`]).
+///
+/// A veto that fails open is no veto: a plugin that errors, times out, is
+/// stopped or is not asked at all has not agreed to the action. Hosts that
+/// gate an action on plugins use this instead of reading `prevent_default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// Every plugin consulted answered, and none objected.
+    Allowed,
+    /// A plugin returned `prevent_default`.
+    Vetoed {
+        /// The plugin that did.
+        plugin: Option<String>,
+    },
+    /// A plugin could not give an answer.
+    Failed {
+        /// The plugin that failed.
+        plugin: Option<String>,
+        /// Why, for the person who must decide what to do.
+        reason: String,
+    },
+}
+
+impl GuardVerdict {
+    /// The verdict on `results` from [`PluginManager::dispatch_hook`](crate::PluginManager::dispatch_hook).
+    /// An explicit veto wins over a failure; otherwise the first failure does.
+    pub fn of(results: &[HookResult]) -> Self {
+        if let Some(vetoed) = results.iter().find(|result| result.prevent_default) {
+            return Self::Vetoed {
+                plugin: vetoed.plugin.clone(),
+            };
+        }
+        match results.iter().find(|result| result.error.is_some()) {
+            Some(failed) => Self::Failed {
+                plugin: failed.plugin.clone(),
+                reason: failed.error.clone().unwrap_or_default(),
+            },
+            None => Self::Allowed,
+        }
+    }
+
+    /// Whether the host must not go ahead without asking the person.
+    pub fn is_blocked(&self) -> bool {
+        !matches!(self, Self::Allowed)
+    }
+
+    /// A sentence saying why the action is blocked, or `None` if it is not.
+    pub fn explanation(&self) -> Option<String> {
+        let name = |plugin: &Option<String>| plugin.clone().unwrap_or_else(|| "a plugin".into());
+        match self {
+            Self::Allowed => None,
+            Self::Vetoed { plugin } => Some(format!("{} refused", name(plugin))),
+            Self::Failed { plugin, reason } => {
+                Some(format!("{} could not be asked: {reason}", name(plugin)))
+            }
+        }
+    }
 }
 
 impl HookResult {
@@ -413,5 +576,41 @@ mod tests {
         assert!(notice.message.chars().all(|c| c == 'é'));
         assert_eq!(NoticeLevel::parse("warning"), NoticeLevel::Warn);
         assert_eq!(NoticeLevel::parse("loud"), NoticeLevel::Info);
+    }
+
+    #[test]
+    fn the_fields_a_plugin_sees_match_the_serialised_hook() {
+        for hook in every_hook() {
+            let json = serde_json::to_value(&hook).unwrap();
+            let mut serialised: Vec<&str> = json
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|key| *key != "type")
+                .collect();
+            let mut fields: Vec<&str> = hook.fields().iter().map(|(key, _)| *key).collect();
+            serialised.sort_unstable();
+            fields.sort_unstable();
+            assert_eq!(fields, serialised, "{}", hook.name());
+            assert_eq!(json["type"], hook.name());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_with_paths_that_are_not_utf8_survive_serialisation() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/data/\xff\xfe".to_vec()));
+        let hook = Hook::OnDeleteStart {
+            items: vec![odd.clone(), PathBuf::from("/plain")],
+            use_trash: true,
+        };
+        let json = serde_json::to_string(&hook).unwrap();
+        let Hook::OnDeleteStart { items, use_trash } = serde_json::from_str(&json).unwrap() else {
+            panic!("wrong hook");
+        };
+        assert_eq!(items, [odd, PathBuf::from("/plain")]);
+        assert!(use_trash);
     }
 }

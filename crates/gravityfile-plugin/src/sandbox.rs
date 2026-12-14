@@ -41,9 +41,11 @@ pub enum Permission {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     /// Paths the plugin is allowed to read from.
+    #[serde(with = "crate::pathwire::vec")]
     pub allowed_read_paths: Vec<PathBuf>,
 
     /// Paths the plugin is allowed to write to.
+    #[serde(with = "crate::pathwire::vec")]
     pub allowed_write_paths: Vec<PathBuf>,
 
     /// Commands the plugin is allowed to execute.

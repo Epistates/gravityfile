@@ -19,6 +19,10 @@ mod ui;
 use app::App;
 pub use app::AppResult;
 
+/// Entry points for the fuzz targets; not part of the public API.
+#[doc(hidden)]
+pub use keymap::fuzzing;
+
 /// Configuration for the TUI application.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -123,9 +127,6 @@ pub fn run(path: std::path::PathBuf) -> AppResult<()> {
 
 /// Run the TUI application with custom configuration.
 pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult<()> {
-    use crossterm::event::EnableMouseCapture;
-    use crossterm::execute;
-
     ui::set_units(config.units);
 
     // Create tokio runtime for async operations - setup services BEFORE terminal
@@ -135,20 +136,25 @@ pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult
     let cwd_file = config.cwd_file.clone();
     let print_cwd = config.print_cwd;
 
-    // Initialize terminal with Ratatui's high-level API
-    // This automatically installs a panic hook that restores the terminal.
-    let mut session = terminal_session::TerminalSession::new();
-    let terminal = ratatui::try_init()?;
+    // The release profile aborts on panic, which skips the guard below, and a
+    // SIGTERM or SIGHUP would end the process in raw mode. Restore the
+    // terminal in both cases before anything is drawn.
+    terminal_session::install_panic_hook();
+    {
+        let _runtime = rt.enter();
+        terminal_session::restore_on_termination_signals()?;
+    }
 
     // The guard also restores partially initialized state on this error path.
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    let mut session = terminal_session::TerminalSession::new();
+    let terminal = terminal_session::init_terminal()?;
 
     // Detect the terminal's graphics protocol and font size.
     //
     // This writes control sequences and reads the reply, so it has to happen
     // after raw mode is enabled and before the event loop takes ownership of
-    // stdin. Unix probing reads synchronously with a 250 ms deadline and an
-    // 8 KiB reply budget; no reader survives a timeout. Other platforms use
+    // stdin. Unix probing reads synchronously with a 250 ms deadline (2 s over
+    // SSH) and an 8 KiB reply budget; no reader survives a timeout. Other platforms use
     // half-block previews without a stdio query. `image_previews` opts out.
     //
     // Failed detection is not an error: image files simply fall back to the

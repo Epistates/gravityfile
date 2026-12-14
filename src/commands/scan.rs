@@ -28,7 +28,7 @@ pub fn run(command: &ScanCommand, context: &Context) -> Result<Completeness> {
         super::history::record(&tree)?;
     }
     let status = scan_status(&tree);
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     let interrupted = || eyre!("operation interrupted");
     if let Some(count) = command.top {
         let files = gravityfile_analyze::largest_files(&tree, count, &context.cancel)
@@ -151,6 +151,8 @@ pub struct Entry<'a> {
     pub directories: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<&'a str>,
+    /// Modification time; the Unix epoch when it is not known.
+    #[serde(with = "gravityfile_core::time_serde")]
     pub modified: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitStatus>,
@@ -289,8 +291,8 @@ fn write_heading(
         paint(styles.size, context.size(tree.root.size))
     )?;
     let when = if snapshot {
-        let saved: chrono::DateTime<chrono::Local> = tree.scanned_at.into();
-        format!("from a snapshot taken {}", saved.format("%Y-%m-%d %H:%M"))
+        let saved = super::local_time(tree.scanned_at, "%Y-%m-%d %H:%M");
+        format!("from a snapshot taken {saved}")
     } else {
         format!("scanned in {:.2}s", tree.scan_duration.as_secs_f64())
     };

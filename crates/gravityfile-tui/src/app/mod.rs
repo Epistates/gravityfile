@@ -30,8 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::EnableMouseCapture;
-use crossterm::execute;
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -93,9 +91,18 @@ enum Background {
     Archive(Option<ArchiveCompletion>),
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
+    Resolved(Option<state::Resolved>),
+    /// A settings write finished, with the error if it failed.
+    Saved(Option<Result<(), String>>),
+    /// A scan for a tree that is not shown, by its root.
+    Parked(PathBuf, Option<ScanResult>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
+    PluginsLoaded(Option<plugins::PluginsLoad>),
 }
+
+/// Writes a settings snapshot to its file.
+type SettingsWriter = Arc<dyn Fn(&UserSettings) -> std::io::Result<()> + Send + Sync>;
 
 /// Main application state.
 pub struct App {
@@ -126,10 +133,21 @@ pub struct App {
     /// Images are encoded to fit this, so it is captured during draw and used
     /// by the next preview load. `Cell` because rendering takes `&self`.
     preview_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The rows of the explorer's list as drawn by the last render: inside
+    /// its border, and for Miller only the current column. Empty when no list
+    /// was drawn. Mouse hit testing uses this rather than guessing the layout.
+    list_rows: std::cell::Cell<ratatui::layout::Rect>,
     /// Scroll offsets computed by the last render (tree, miller). Rendering
     /// is `&self`, so these are adopted into the view states after each frame;
     /// mouse hit-testing depends on them matching what is on screen.
     rendered_offsets: std::cell::Cell<(usize, usize)>,
+    /// The treemap's drawing area at the last render. Rendering is `&self`.
+    treemap_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The deletion dialog's contents, worked out once for the marked paths it
+    /// was made for (keyed by `marked_fingerprint`) rather than on every frame.
+    delete_summary: std::cell::RefCell<Option<(u64, crate::ui::modals::DeleteSummary)>>,
+    /// The area `cached_treemap_len` was counted for.
+    treemap_len_area: ratatui::layout::Rect,
     /// How far the help is scrolled.
     help_scroll: usize,
     /// The help's largest useful scroll, recorded when it is drawn.
@@ -245,6 +263,27 @@ pub struct App {
     listing_rx: mpsc::UnboundedReceiver<state::Listed>,
     /// Listings in flight, so one directory is not listed twice at once.
     listings: HashSet<(state::ListingFor, PathBuf)>,
+    /// Paths being resolved off the UI thread report here.
+    resolve_tx: mpsc::UnboundedSender<state::Resolved>,
+    resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
+    /// Resolutions started and not yet reported, answered or not.
+    resolves_in_flight: usize,
+    /// Writes the settings file off the UI thread, one snapshot at a time in
+    /// the order they were queued. Started on first use.
+    settings_queue: Option<mpsc::UnboundedSender<UserSettings>>,
+    settings_saved_tx: mpsc::UnboundedSender<Result<(), String>>,
+    settings_saved_rx: mpsc::UnboundedReceiver<Result<(), String>>,
+    /// What each snapshot queued and not yet reported as written was for,
+    /// oldest first: the reply to a write answers the front of the queue.
+    saves_queued: std::collections::VecDeque<&'static str>,
+    /// How a snapshot reaches the disk; replaced in tests.
+    settings_writer: SettingsWriter,
+    /// Scans carrying on for trees that are not shown.
+    parked_scans: Vec<state::ParkedScan>,
+    /// The navigation waiting on the filesystem, if any.
+    pending_reach: Option<state::PendingReach>,
+    /// The id of the latest navigation request.
+    reach_seq: u64,
     /// The scan history to add full scans to; None when not recording.
     history_file: Option<PathBuf>,
     history_rx: Option<oneshot::Receiver<Option<gravityfile_core::history::Record>>>,
@@ -273,11 +312,28 @@ pub struct App {
     plugin_manager: Option<Arc<RwLock<gravityfile_plugin::PluginManager>>>,
     /// Whether any plugin is loaded; hooks are not fired otherwise.
     plugins_loaded: bool,
+    /// Plugins are being loaded in the background; hooks wait for them.
+    plugins_loading: bool,
+    plugins_tx: mpsc::UnboundedSender<plugins::PluginsLoad>,
+    plugins_rx: mpsc::UnboundedReceiver<plugins::PluginsLoad>,
+    /// Observer hooks fired while plugins were still loading, replayed once
+    /// they are.
+    pending_hooks: Vec<gravityfile_plugin::Hook>,
     /// Fired hooks report their results here.
     hook_tx: mpsc::UnboundedSender<Vec<gravityfile_plugin::HookResult>>,
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
     /// Hooks fired and not yet reported back.
     hooks_in_flight: usize,
+    /// The clipboard of the move in progress, to restore what it leaves behind.
+    active_cut: Option<ClipboardState>,
+    /// A file the person was asked to confirm opening, because opening it
+    /// would run or install it.
+    armed_open: Option<PathBuf>,
+    /// Entries renamed since the last refresh, so a cursor on one follows it.
+    renamed: Vec<(PathBuf, PathBuf)>,
+    /// Quitting was asked for while work was still stopping; the app exits
+    /// once that work has reported back, or at the next request to quit.
+    pending_quit: bool,
     /// Last known terminal content-area height (rows available for the file list).
     /// Updated on every render; used for scroll/ensure_visible calculations.
     viewport_height: usize,
@@ -347,8 +403,9 @@ impl App {
         // Initialize plugin manager and register runtimes. Scope the plugin
         // filesystem API to the scan root so hook plugins can read scanned files
         // without being granted access to the whole filesystem.
-        let plugin_config =
-            gravityfile_plugin::PluginConfig::default().with_fs_read_roots(vec![path.clone()]);
+        let plugin_config = gravityfile_plugin::PluginConfig::default()
+            .with_fs_read_roots(vec![path.clone()])
+            .with_settings(&user_settings.plugins);
         let mut pm_inner = gravityfile_plugin::PluginManager::new(plugin_config);
         if let Some(executable) = &config.plugin_worker_executable
             && let Err(error) = gravityfile_plugin::ProcessRuntime::new(executable.clone())
@@ -359,7 +416,10 @@ impl App {
 
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
+        let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
+        let (settings_saved_tx, settings_saved_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
+        let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
         // Unit tests must never write to the user's real history.
         let history_file = (!cfg!(test) && !is_snapshot && user_settings.record_history)
             .then(gravityfile_core::paths::Dirs::discover)
@@ -390,8 +450,12 @@ impl App {
             theme,
             image_picker: None,
             preview_area: std::cell::Cell::new(ratatui::layout::Rect::new(0, 0, 40, 20)),
+            list_rows: std::cell::Cell::new(ratatui::layout::Rect::default()),
             rendered_offsets: std::cell::Cell::new((0, 0)),
             help_scroll: 0,
+            treemap_area: std::cell::Cell::new(ratatui::layout::Rect::default()),
+            treemap_len_area: ratatui::layout::Rect::default(),
+            delete_summary: std::cell::RefCell::new(None),
             help_max_scroll: std::cell::Cell::new(0),
             clicks: crate::event::ClickTracker::default(),
             tree: quick_tree.map(Arc::new),
@@ -454,6 +518,22 @@ impl App {
             listing_tx,
             listing_rx,
             listings: HashSet::new(),
+            resolve_tx,
+            resolve_rx,
+            resolves_in_flight: 0,
+            settings_queue: None,
+            settings_saved_tx,
+            settings_saved_rx,
+            saves_queued: std::collections::VecDeque::new(),
+            // Tests change settings all the time; none may write the real file.
+            settings_writer: if cfg!(test) {
+                Arc::new(|_| Ok(()))
+            } else {
+                Arc::new(UserSettings::save)
+            },
+            parked_scans: Vec::new(),
+            pending_reach: None,
+            reach_seq: 0,
             cached_parent_tree: None,
             pending_suspend_command: None,
             pending_deletion: None,
@@ -464,9 +544,17 @@ impl App {
             visual_state: None,
             plugin_manager: Some(plugin_manager),
             plugins_loaded: false,
+            plugins_loading: false,
+            plugins_tx,
+            plugins_rx,
+            pending_hooks: Vec::new(),
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
+            active_cut: None,
+            armed_open: None,
+            renamed: Vec::new(),
+            pending_quit: false,
             viewport_height: 40, // reasonable default before first render
         };
 
@@ -534,6 +622,7 @@ impl App {
                 event = events.next() => {
                     let event = event
                         .ok_or_else(|| color_eyre::eyre::eyre!("terminal event stream closed"))??;
+                    let mut changed = Self::event_may_change_view(&event);
                     self.handle_terminal_event(event);
 
                     // Drain a bounded batch. An unbounded drain can starve scan,
@@ -543,7 +632,10 @@ impl App {
                             break;
                         }
                         match events.try_next() {
-                            Ok(Ok(event)) => self.handle_terminal_event(event),
+                            Ok(Ok(event)) => {
+                                changed |= Self::event_may_change_view(&event);
+                                self.handle_terminal_event(event);
+                            }
                             Ok(Err(error)) => return Err(error.into()),
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                 return Err(color_eyre::eyre::eyre!(
@@ -553,14 +645,16 @@ impl App {
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                         }
                     }
-                    self.needs_redraw = true;
+                    // A pointer merely moving over the window, which the
+                    // terminal reports continuously, changes nothing to draw.
+                    self.needs_redraw |= changed;
                 }
 
                 background = self.next_background(), if self.has_background() => {
                     self.handle_background(background);
                 }
 
-                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.search_state.has_background_work() => {
+                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.operation_progress.is_some() || self.search_state.has_background_work() => {
                     // Poll search completions without blocking input or accumulating queries.
                     self.search_state.poll_background();
                     self.needs_redraw = true;
@@ -589,8 +683,7 @@ impl App {
                 let command_result = cmd.status();
 
                 // Reinitialize terminal
-                terminal = ratatui::try_init()?;
-                execute!(std::io::stdout(), EnableMouseCapture)?;
+                terminal = crate::terminal_session::init_terminal()?;
                 events = crate::event_source::EventSource::new()?;
 
                 let command_succeeded =
@@ -620,8 +713,12 @@ impl App {
 
         self.dispatch_and_wait(gravityfile_plugin::Hook::OnShutdown)
             .await;
+        self.flush_settings_saves().await;
 
         self.scan_token.cancel();
+        for parked in &self.parked_scans {
+            parked.token.cancel();
+        }
         self.op_token.cancel();
         self.cancel_archive_operation();
 
@@ -693,9 +790,16 @@ impl App {
         let openers = &self.user_settings.openers;
         let editor_config = &self.user_settings.editor;
 
-        match crate::opener::open_file(&path, openers, editor_config) {
+        // Asked once already about this file, and asked again to go ahead.
+        let confirmed = self.armed_open.as_deref() == Some(path.as_path());
+        self.armed_open = None;
+        match crate::opener::open_file(&path, openers, editor_config, confirmed) {
             crate::opener::OpenResult::Opened => {
                 // File opened with system command (non-blocking)
+            }
+            crate::opener::OpenResult::Confirm(message) => {
+                self.armed_open = Some(path);
+                self.operation_message = Some((false, message));
             }
             crate::opener::OpenResult::NeedsSuspend(cmd) => {
                 // Need to suspend terminal and run command
@@ -720,21 +824,23 @@ impl App {
         self.marked.contains(path)
     }
 
-    /// Commit edited settings only after persistence succeeds; retain edits for retry.
-    fn save_settings_with(&mut self, persist: impl FnOnce(&UserSettings) -> std::io::Result<()>) {
+    /// Apply the edited settings and queue them for writing with the other
+    /// settings writes, so the file is written in order, off the UI thread,
+    /// and ends with the latest state. The bookmarks are the current ones,
+    /// not those the modal opened with. A failed write shows as an error when
+    /// it is reported; the edits stay applied, and the next write retries.
+    fn save_settings(&mut self) {
         if let Some(state) = &self.settings_state
             && state.dirty
         {
-            if let Err(error) = persist(&state.settings) {
-                self.error = Some(format!("Failed to save settings: {error}"));
-                self.needs_redraw = true;
-                return;
-            }
+            let bookmarks = std::mem::take(&mut self.user_settings.bookmarks);
             self.user_settings = state.settings.clone();
+            self.user_settings.bookmarks = bookmarks;
             self.scan_on_startup = self.user_settings.scan_on_startup;
             if let Some(theme) = Theme::named(&self.user_settings.theme) {
                 self.theme = theme;
             }
+            self.queue_settings_save("settings");
         }
         self.settings_state = None;
         self.mode = AppMode::Normal;
@@ -1207,7 +1313,14 @@ mod tests {
             touched: Vec::new(),
         });
         assert_eq!(app.undo_log.peek().unwrap().id, 7);
-        assert!(app.error.as_deref().unwrap().contains("press u to retry"));
+        let error = app.error.as_deref().unwrap();
+        let key = app.keymap.hint(&[KeyAction::Undo]);
+        assert!(!key.is_empty(), "undo has a default key");
+        assert!(
+            error.contains(&format!("press {key} or run :undo to retry")),
+            "{error}"
+        );
+        assert!(!error.contains("press u "), "{error}");
         let (success, message) = app.operation_message.clone().unwrap();
         assert!(!success && message.contains("undo incomplete"));
     }
@@ -1342,9 +1455,11 @@ mod tests {
             let origin = app.path.clone();
             app.user_settings.bookmarks.set('d', destination);
             app.jump_to_bookmark('d');
+            finish_navigation(&mut app).await;
             let current = app.nav.view_root.clone();
             let token = app.scan_token.clone();
             app.go_back();
+            finish_navigation(&mut app).await;
             assert!(token.is_cancelled());
             assert_eq!(app.nav.view_root, origin);
             assert_eq!(app.tree.as_ref().unwrap().root_path, origin);
@@ -1359,11 +1474,13 @@ mod tests {
             assert!(app.nav.back.is_empty());
             assert_eq!(app.nav.forward.last().unwrap().dir, current);
             app.jump_to_bookmark('d');
+            finish_navigation(&mut app).await;
             let before = Arc::clone(app.tree.as_ref().unwrap());
             let history = app.nav.back.clone();
             let forward = app.nav.forward.clone();
             std::fs::rename(&origin, fixture.path().join("moved-origin")).unwrap();
             app.go_back();
+            finish_navigation(&mut app).await;
             assert_eq!(app.nav.view_root, current);
             assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &before));
             assert_eq!(app.nav.back, history);
@@ -1817,49 +1934,70 @@ mod tests {
         assert!(app.image_previews_enabled());
     }
 
-    #[test]
-    fn settings_save_failure_retains_edits_and_successful_retry_applies_them() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
-        let original_startup = app.user_settings.scan_on_startup;
-        let original_runtime_startup = app.scan_on_startup;
-        let mut edited = SettingsState::new(app.user_settings.clone());
-        edited.settings.scan_on_startup = !original_startup;
-        edited.dirty = true;
-        app.settings_state = Some(edited);
+    /// A modal with `scan_on_startup` flipped, ready to save.
+    fn edit_settings(app: &mut App) -> bool {
+        let edited = !app.user_settings.scan_on_startup;
+        let mut state = SettingsState::new(app.user_settings.clone());
+        state.settings.scan_on_startup = edited;
+        state.dirty = true;
+        app.settings_state = Some(state);
         app.mode = AppMode::Settings;
         app.needs_redraw = false;
+        edited
+    }
 
-        app.save_settings_with(|_| Err(std::io::Error::other("injected storage failure")));
-        assert_eq!(app.user_settings.scan_on_startup, original_startup);
-        assert_eq!(app.scan_on_startup, original_runtime_startup);
-        assert_eq!(app.mode, AppMode::Settings);
-        assert!(app.settings_state.as_ref().unwrap().dirty);
+    #[test]
+    fn a_failed_settings_save_is_reported_and_the_edits_stay_applied() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        app.settings_writer = Arc::new(|_| Err(std::io::Error::other("injected storage failure")));
+        let edited = edit_settings(&mut app);
+
+        app.save_settings();
+        assert_eq!(app.user_settings.scan_on_startup, edited);
+        assert_eq!(app.scan_on_startup, edited);
+        assert!(app.settings_state.is_none());
+        assert_eq!(app.mode, AppMode::Normal);
         assert!(
             app.error
                 .as_ref()
                 .unwrap()
-                .contains("injected storage failure")
+                .contains("Failed to save settings: injected storage failure")
         );
         assert!(app.needs_redraw);
+    }
 
-        app.save_settings_with(|settings| {
-            assert_eq!(settings.scan_on_startup, !original_startup);
+    #[test]
+    fn saved_settings_keep_the_current_bookmarks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        let written: Arc<std::sync::Mutex<Vec<UserSettings>>> = Arc::default();
+        let log = Arc::clone(&written);
+        app.settings_writer = Arc::new(move |settings| {
+            log.lock().unwrap().push(settings.clone());
             Ok(())
         });
-        assert_eq!(app.user_settings.scan_on_startup, !original_startup);
-        assert_eq!(app.scan_on_startup, !original_startup);
-        assert!(app.settings_state.is_none());
-        assert_eq!(app.mode, AppMode::Normal);
+        let edited = edit_settings(&mut app);
+        // A bookmark made after the modal opened is not lost by saving it.
+        app.user_settings
+            .bookmarks
+            .set('q', directory.path().to_path_buf());
+        app.save_settings();
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].scan_on_startup, edited);
+        assert!(written[0].bookmarks.get('q').is_some());
+        assert!(app.error.is_none());
     }
 
     #[test]
     fn unchanged_settings_close_without_writing() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        app.settings_writer = Arc::new(|_| panic!("unchanged settings must not write"));
         app.settings_state = Some(SettingsState::new(app.user_settings.clone()));
         app.mode = AppMode::Settings;
-        app.save_settings_with(|_| panic!("unchanged settings must not write"));
+        app.save_settings();
         assert!(app.settings_state.is_none());
         assert_eq!(app.mode, AppMode::Normal);
     }
@@ -2665,6 +2803,7 @@ mod tests {
             .to_path_buf();
 
         app.go_back();
+        finish_navigation(&mut app).await;
         assert_eq!(app.nav.view_root, parent);
     }
 
@@ -2698,6 +2837,7 @@ mod tests {
         let mut rx = deletion::start_deletion(
             vec![(missing.clone(), 0), (removed.clone(), 9)],
             gravityfile_ops::DeleteMode::Permanent,
+            CancellationToken::new(),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -2739,6 +2879,7 @@ mod tests {
             failed: 0,
             bytes_freed: 9,
             errors: Vec::new(),
+            started_at: std::time::SystemTime::now(),
         });
         assert!(app.operation_warnings.is_empty());
         assert!(app.deletion_message.as_ref().unwrap().0);
@@ -3452,6 +3593,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
+                finish_navigation(&mut app).await;
                 assert_eq!(app.nav.view_root, destination, "{action}");
                 assert!(app.nav.forward.is_empty(), "{action}");
                 let origin = app.nav.back.last().unwrap();
@@ -3881,6 +4023,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hooks_fired_while_plugins_load_wait_and_are_replayed() {
+        let (_dir, mut app) = scanned_app();
+        app.plugins_loading = true;
+        app.fire(gravityfile_plugin::Hook::OnStartup);
+        assert_eq!(app.hooks_in_flight, 0);
+        assert_eq!(app.pending_hooks.len(), 1);
+
+        app.finish_plugin_load(plugins::PluginsLoad {
+            any: false,
+            problems: vec!["broken: no plugin.toml".into()],
+        });
+        assert!(!app.plugins_loading);
+        assert!(app.pending_hooks.is_empty());
+        let (ok, message) = app.operation_message.clone().expect("a load report");
+        assert!(!ok);
+        assert!(message.contains("broken: no plugin.toml"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_vetoes_or_fails_blocks_the_deletion() {
+        use gravityfile_plugin::HookResult;
+        let (_dir, mut app) = scanned_app();
+
+        let mut vetoed = HookResult::ok();
+        vetoed.plugin = Some("keep".into());
+        vetoed.prevent_default = true;
+        let mut failed = HookResult::ok();
+        failed.plugin = Some("guard".into());
+        failed.error = Some("timed out".into());
+
+        assert!(!app.guards_block_deletion(&[HookResult::ok()]));
+        assert!(app.guards_block_deletion(&[vetoed]));
+        assert!(app.deletion_message.as_ref().unwrap().1.contains("keep"));
+        assert!(app.guards_block_deletion(&[failed]));
+        let (ok, message) = app.deletion_message.clone().unwrap();
+        assert!(!ok);
+        assert!(
+            message.contains("guard") && message.contains("timed out"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
     async fn plugin_notices_and_failures_reach_the_status_line() {
         use gravityfile_plugin::{HookResult, Notice, NoticeLevel};
         let (_dir, mut app) = scanned_app();
@@ -4304,6 +4489,20 @@ mod tests {
             if done {
                 return;
             }
+        }
+    }
+
+    /// Deliver results until the navigation waiting on the filesystem, if
+    /// any, and the listings it started have finished. Unlike [`pump`], it
+    /// does not wait for unrelated work such as plugin hooks.
+    async fn finish_navigation(app: &mut App) {
+        while app.pending_reach.is_some() || app.resolves_in_flight > 0 || !app.listings.is_empty()
+        {
+            let background =
+                tokio::time::timeout(std::time::Duration::from_secs(10), app.next_background())
+                    .await
+                    .expect("the navigation stopped making progress");
+            app.handle_background(background);
         }
     }
 

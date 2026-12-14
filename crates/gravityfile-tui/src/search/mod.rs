@@ -7,4 +7,4 @@ mod filter;
 mod state;
 
 pub use filter::{EntryKind, SearchEntry};
-pub use state::SearchState;
+pub use state::{IndexKey, SearchState};

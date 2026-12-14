@@ -141,7 +141,7 @@ pub struct AgeBucketStats {
     /// Total size of files in this bucket.
     pub total_size: u64,
     /// Largest files in this bucket.
-    #[serde(with = "gravityfile_core::path_serde::triples")]
+    #[serde(with = "gravityfile_core::time_serde::triples")]
     pub largest_files: Vec<(PathBuf, u64, SystemTime)>,
 }
 
@@ -202,9 +202,19 @@ pub struct AgeReport {
     pub total_files: u64,
     /// Total size analyzed.
     pub total_size: u64,
-    /// Average file age.
+    /// Files whose modification time is unknown (an ncdu dump exported without
+    /// `-e`, or an unreadable time). They are counted in `total_files` but are
+    /// in no bucket, in no average, and keep their directories from being
+    /// called stale.
+    #[serde(default)]
+    pub undated_files: u64,
+    /// Size of the files counted in `undated_files`.
+    #[serde(default)]
+    pub undated_size: u64,
+    /// Average age of the files with a known modification time.
     pub average_age: Duration,
-    /// Median file age bucket name. None when the tree has no files.
+    /// Median file age bucket name among files with a known modification
+    /// time. None when there are none.
     pub median_age_bucket: Option<String>,
 }
 
@@ -267,6 +277,8 @@ impl AgeAnalyzer {
         let mut stale_candidates = StaleCollector::new(self.config.max_stale_dirs);
         let mut total_files: u64 = 0;
         let mut total_size: u64 = 0;
+        let mut undated_files: u64 = 0;
+        let mut undated_size: u64 = 0;
         let mut total_age = AgeSum::default();
 
         // Single DFS pass: collect bucket stats and stale directory candidates together
@@ -277,14 +289,17 @@ impl AgeAnalyzer {
             &mut stale_candidates,
             &mut total_files,
             &mut total_size,
+            &mut undated_files,
+            &mut undated_size,
             &mut total_age,
             &token,
         );
 
         let mut stale_candidates = stale_candidates.finish();
 
-        // Calculate average age
-        let average_age = total_age.mean(total_files);
+        // Ages are those of the dated files; the others have no age.
+        let dated_files = total_files - undated_files;
+        let average_age = total_age.mean(dated_files);
 
         // Find median bucket (bucket containing the cumulative 50th-percentile file).
         //
@@ -299,7 +314,7 @@ impl AgeAnalyzer {
                 .iter()
                 .map(|c| (c.bucket.name.as_str(), c.file_count))
                 .collect();
-            median_bucket_name(&counts, total_files).map(str::to_owned)
+            median_bucket_name(&counts, dated_files).map(str::to_owned)
         };
 
         // Convert collectors to stats
@@ -352,6 +367,8 @@ impl AgeAnalyzer {
             stale_directories: stale_candidates,
             total_files,
             total_size,
+            undated_files,
+            undated_size,
             average_age,
             median_age_bucket,
         }
@@ -372,6 +389,8 @@ impl AgeAnalyzer {
         stale_dirs: &mut StaleCollector,
         total_files: &mut u64,
         total_size: &mut u64,
+        undated_files: &mut u64,
+        undated_size: &mut u64,
         total_age: &mut AgeSum,
         token: &CancellationToken,
     ) -> Option<SystemTime> {
@@ -385,35 +404,45 @@ impl AgeAnalyzer {
             0usize,
             None::<SystemTime>,
             Vec::<StaleCandidate>::new(),
+            false,
         )];
-        while let Some((node, path, next_child, newest, stale_below)) = stack.last_mut() {
+        while let Some((node, path, next_child, newest, stale_below, undated)) = stack.last_mut() {
             if token.is_cancelled() {
                 return None;
             }
             let mut stale_up = Vec::new();
-            let completed = match &node.kind {
+            let (completed, completed_undated) = match &node.kind {
                 NodeKind::File { .. } => {
-                    let modified = node.timestamps.modified;
-                    let age = self
-                        .config
-                        .reference_time
-                        .duration_since(modified)
-                        .unwrap_or(Duration::ZERO);
                     *total_files += 1;
                     *total_size = total_size.saturating_add(node.size);
-                    total_age.add(age);
-                    // Config validation guarantees sorted, unique boundaries and
-                    // a Duration::MAX catch-all. Find the first inclusive bound.
-                    let bucket = bucket_collectors
-                        .partition_point(|collector| collector.bucket.max_age < age);
-                    bucket_collectors[bucket].add_file(&*path, node.size, modified);
-                    Some(modified)
+                    match node.timestamps.known_modified() {
+                        Some(modified) => {
+                            let age = self
+                                .config
+                                .reference_time
+                                .duration_since(modified)
+                                .unwrap_or(Duration::ZERO);
+                            total_age.add(age);
+                            // Config validation guarantees sorted, unique boundaries and
+                            // a Duration::MAX catch-all. Find the first inclusive bound.
+                            let bucket = bucket_collectors
+                                .partition_point(|collector| collector.bucket.max_age < age);
+                            bucket_collectors[bucket].add_file(&*path, node.size, modified);
+                            (Some(modified), false)
+                        }
+                        // No time is no age: not "56 years" since the epoch.
+                        None => {
+                            *undated_files += 1;
+                            *undated_size = undated_size.saturating_add(node.size);
+                            (None, true)
+                        }
+                    }
                 }
                 NodeKind::Directory { file_count, .. } => {
                     if let Some(child) = node.children.get(*next_child) {
                         *next_child += 1;
                         let child_path = path.join(child.file_name());
-                        stack.push((child, child_path, 0, None, Vec::new()));
+                        stack.push((child, child_path, 0, None, Vec::new(), false));
                         continue;
                     }
                     let below = std::mem::take(stale_below);
@@ -424,6 +453,13 @@ impl AgeAnalyzer {
                             .unwrap_or(Duration::ZERO)
                     });
                     match age {
+                        // A file of unknown age may be recent, so this directory
+                        // cannot be called stale; those below it still can.
+                        Some(_) if *undated => {
+                            for (path, size, age, files) in below {
+                                stale_dirs.add(&path, size, age, files);
+                            }
+                        }
                         Some(age) if age >= self.config.stale_threshold => {
                             if node.size >= self.config.min_stale_size {
                                 // This directory subsumes every stale one below it.
@@ -441,13 +477,14 @@ impl AgeAnalyzer {
                         }
                         None => stale_up = below,
                     }
-                    *newest
+                    (*newest, *undated)
                 }
-                _ => None,
+                _ => (None, false),
             };
             stack.pop();
-            if let Some((_, _, _, parent_newest, parent_stale)) = stack.last_mut() {
+            if let Some((_, _, _, parent_newest, parent_stale, parent_undated)) = stack.last_mut() {
                 *parent_newest = (*parent_newest).max(completed);
+                *parent_undated |= completed_undated;
                 parent_stale.append(&mut stale_up);
             } else {
                 for (path, size, age, files) in stale_up {

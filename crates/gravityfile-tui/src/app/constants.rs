@@ -13,6 +13,10 @@ pub const SCAN_CHANNEL_SIZE: usize = 100;
 /// Channel buffer size for analysis results.
 pub const ANALYSIS_CHANNEL_SIZE: usize = 10;
 
+/// Scans that may run on for trees that are not shown, one per tab at most.
+/// Past this, the oldest is stopped.
+pub const MAX_PARKED_SCANS: usize = 8;
+
 /// Event loop tick interval in milliseconds.
 pub const TICK_INTERVAL_MS: u64 = 50;
 

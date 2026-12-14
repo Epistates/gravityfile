@@ -102,6 +102,9 @@ pub struct VisualState {
     pub anchor: usize,
     /// Current cursor index (selection extends from anchor to cursor).
     pub cursor: usize,
+    /// The entry the selection started on. The indices above are rows, which
+    /// move when the listing changes underneath; this finds the anchor again.
+    pub anchor_path: Option<PathBuf>,
 }
 
 impl VisualState {
@@ -110,7 +113,14 @@ impl VisualState {
         Self {
             anchor: start_index,
             cursor: start_index,
+            anchor_path: None,
         }
+    }
+
+    /// Remember the entry the selection started on.
+    pub fn anchored_at(mut self, path: Option<PathBuf>) -> Self {
+        self.anchor_path = path;
+        self
     }
 
     /// Get the selection range as (start, end) inclusive.
@@ -367,6 +377,8 @@ pub enum ScanResult {
         failed: usize,
         bytes_freed: u64,
         errors: Vec<gravityfile_ops::OperationError>,
+        /// When the deletion began; trash undo needs it to find a long batch.
+        started_at: std::time::SystemTime,
     },
     /// Progress update during file operations (copy/move/etc).
     OperationProgress(OperationProgress),
@@ -411,6 +423,9 @@ pub enum ListingFor {
     Children,
     /// The Miller parent column at the scan root.
     Parent,
+    /// A destination outside the tree, for the navigation request with this
+    /// id; see [`PendingReach`].
+    Reach(u64),
 }
 
 /// A directory listed off the UI thread.
@@ -419,6 +434,61 @@ pub struct Listed {
     pub purpose: ListingFor,
     /// Boxed for the same reason as [`ScanResult::ScanComplete`].
     pub result: Result<Box<FileTree>, String>,
+    /// Set when `result` is a finished scan's copy of the directory, already
+    /// ordered by this mode, to replace the directory's node whole rather
+    /// than fill in its entries.
+    pub scanned: Option<SortMode>,
+    /// The size measure `result` was built with. Toggling the measure while
+    /// the listing runs leaves it in the old one, which is fixed on arrival.
+    pub apparent: bool,
+}
+
+/// A full scan still running for a tree that is no longer shown, such as
+/// another tab's directory. It carries on, and its result is kept for when
+/// that directory is shown again.
+pub struct ParkedScan {
+    pub root: PathBuf,
+    pub rx: tokio::sync::mpsc::Receiver<ScanResult>,
+    pub token: tokio_util::sync::CancellationToken,
+}
+
+/// A path resolved off the UI thread, for the navigation request `id`.
+pub struct Resolved {
+    pub id: u64,
+    /// The directory to go to, or what is wrong with the path.
+    pub result: Result<PathBuf, String>,
+}
+
+/// What to do once a destination outside the loaded tree is ready.
+#[derive(Debug, Clone)]
+pub enum Arrival {
+    /// Go there from `origin`, a typed path, bookmark or search result.
+    GoTo { origin: Visit },
+    /// Return to `visit`, the last place in the back history.
+    Back { visit: Visit, current: Visit },
+    /// Go up past the scan root, having left `left`.
+    Up { left: PathBuf, current: Visit },
+    /// Show the tab that was just activated.
+    Tab,
+}
+
+/// How far a navigation to a place that is not loaded has got.
+#[derive(Debug, Clone)]
+pub enum ReachStage {
+    /// The path is being resolved and checked on the blocking pool.
+    Resolving,
+    /// The directory is being listed on the blocking pool.
+    Listing { scan: bool, then: Box<Arrival> },
+}
+
+/// A navigation waiting on the filesystem, the only one at a time: a newer
+/// navigation replaces it, so a slow answer to the older request is ignored.
+#[derive(Debug, Clone)]
+pub struct PendingReach {
+    pub id: u64,
+    /// The place being opened, as the user asked for it.
+    pub dir: PathBuf,
+    pub stage: ReachStage,
 }
 
 /// Information about the currently selected item.
@@ -443,6 +513,9 @@ pub struct DuplicatesViewState {
     /// When a group is expanded, the selected file index within that group (0 = group header).
     /// Key is group index, value is selected item (0 = header, 1..=n = files).
     pub selected_in_group: std::collections::HashMap<usize, usize>,
+    /// The directory whose groups these indices refer to. Another directory,
+    /// or a new analysis, lists different groups, so the indices start over.
+    pub scope: Option<PathBuf>,
 }
 
 impl DuplicatesViewState {
@@ -885,6 +958,9 @@ pub struct UserSettings {
     /// Directory bookmarks.
     #[serde(default = "Bookmarks::with_defaults")]
     pub bookmarks: Bookmarks,
+    /// Plugin switches: turn plugins off, or tune their limits.
+    #[serde(default)]
+    pub plugins: gravityfile_plugin::PluginSettings,
     /// Render image files in the preview pane using the terminal's graphics
     /// protocol.
     ///
@@ -920,6 +996,7 @@ impl Default for UserSettings {
             openers: FileOpeners::default(),
             editor: opensesame::EditorConfig::default(),
             bookmarks: Bookmarks::with_defaults(),
+            plugins: gravityfile_plugin::PluginSettings::default(),
             image_previews: true,
             theme: default_theme(),
             record_history: true,
@@ -1057,6 +1134,8 @@ pub struct SettingsState {
     pub settings: UserSettings,
     /// Whether settings have been modified.
     pub dirty: bool,
+    /// Closing was asked for once with unsaved edits; asking again discards them.
+    pub discard_armed: bool,
 }
 
 impl SettingsState {
@@ -1066,6 +1145,7 @@ impl SettingsState {
             selected: 0,
             settings,
             dirty: false,
+            discard_armed: false,
         }
     }
 

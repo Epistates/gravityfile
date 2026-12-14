@@ -36,7 +36,7 @@ pub fn run(command: &HistoryCommand, context: &Context) -> Result<Completeness> 
         state: gravityfile_analyze::AnalysisState::Complete,
         ..AnalysisStatus::default()
     };
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     if command.all {
         let records = history::read(&file, None)
             .wrap_err_with(|| format!("cannot read {}", file.display()))?;
@@ -123,7 +123,9 @@ struct RootSummary<'a> {
     #[serde(serialize_with = "gravityfile_core::path_serde::serialize")]
     root: &'a Path,
     scans: usize,
+    #[serde(with = "gravityfile_core::time_serde")]
     first: SystemTime,
+    #[serde(with = "gravityfile_core::time_serde")]
     last: SystemTime,
     /// The size at the latest scan.
     size: u64,
@@ -152,8 +154,7 @@ fn summarize(records: &[Record]) -> Vec<RootSummary<'_>> {
 }
 
 fn date(at: SystemTime) -> String {
-    let at: chrono::DateTime<chrono::Local> = at.into();
-    at.format("%Y-%m-%d %H:%M").to_string()
+    super::local_time(at, "%Y-%m-%d %H:%M")
 }
 
 fn signed(change: i128, context: &Context) -> String {

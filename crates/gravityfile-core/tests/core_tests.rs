@@ -340,6 +340,7 @@ fn test_update_counts_includes_symlinks_and_other() {
         blocks: 0,
         timestamps: Timestamps::with_modified(now),
         inode: None,
+        nlink: 0,
 
         git_status: None,
         children: Vec::new(),
@@ -353,6 +354,7 @@ fn test_update_counts_includes_symlinks_and_other() {
         blocks: 0,
         timestamps: Timestamps::with_modified(now),
         inode: None,
+        nlink: 0,
 
         git_status: None,
         children: Vec::new(),
@@ -499,6 +501,7 @@ fn test_symlink_node() {
         blocks: 0,
         timestamps: Timestamps::with_modified(now),
         inode: None,
+        nlink: 0,
 
         git_status: None,
         children: Vec::new(),
@@ -525,6 +528,7 @@ fn test_symlink_node() {
         blocks: 0,
         timestamps: Timestamps::with_modified(now),
         inode: None,
+        nlink: 0,
 
         git_status: None,
         children: Vec::new(),

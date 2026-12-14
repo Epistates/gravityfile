@@ -12,15 +12,18 @@ use crate::preview::{ImageContext, PreviewContent, PreviewLoader};
 impl App {
     /// Scroll the file preview by `delta` rows.
     pub(super) fn scroll_preview(&mut self, delta: isize) {
-        // The preview pane's rows, less its header line.
-        let visible = self.preview_area.get().height.saturating_sub(1);
-        self.preview_state.scroll_by(delta, usize::from(visible));
+        // `preview_area` is the pane inside its border, less the header line.
+        let inner_height = usize::from(self.preview_area.get().height) + 1;
+        let visible = self.preview_state.visible_rows(inner_height);
+        self.preview_state.scroll_by(delta, visible);
     }
 
     /// Update the file preview for the currently selected item in Miller mode.
     pub(super) fn update_preview(&mut self) {
-        // Only update preview in Miller mode for non-directory items
-        if self.layout_mode != LayoutMode::Miller {
+        // Only update preview in Miller mode for non-directory items. A
+        // snapshot's paths belong to another machine, or another time, so the
+        // file at one is not the file that was scanned.
+        if self.layout_mode != LayoutMode::Miller || self.snapshot.is_some() {
             self.clear_preview();
             return;
         }
@@ -52,7 +55,25 @@ impl App {
         if !self.preview_state.begin_update(&path, force) {
             return;
         }
+        self.request_preview(path);
+    }
 
+    /// Load the preview again, without clearing what is shown, when an image
+    /// was encoded for a pane of another size: after a resize, or when the
+    /// details panel or layout changed the pane's width.
+    pub(super) fn refit_image_preview(&mut self) {
+        let area = self.preview_area.get().as_size();
+        if self.layout_mode != LayoutMode::Miller || !self.preview_state.image_needs_refit(area) {
+            return;
+        }
+        let Some(path) = self.preview_state.path.clone() else {
+            return;
+        };
+        self.preview_state.loading = true;
+        self.request_preview(path);
+    }
+
+    fn request_preview(&mut self, path: PathBuf) {
         let mode = self.preview_state.mode;
         // Decoding and protocol encoding run in the background task with the
         // rest of the preview work, never inside `terminal.draw`.
@@ -107,5 +128,66 @@ impl App {
         // second worker while the first is still reading or decoding.
         self.pending_preview = None;
         self.preview_state.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui_image::picker::Picker;
+
+    use super::super::harness::Harness;
+    use crate::preview::PreviewContent;
+
+    fn encoded_area(harness: &Harness) -> Option<ratatui::layout::Size> {
+        match &harness.app.preview_state.content {
+            PreviewContent::Image { area, .. } => Some(*area),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_is_encoded_again_when_the_preview_pane_changes_size() {
+        let mut harness = Harness::scanned_sized(120, 40).await;
+        let picture = harness.path("pic.png");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 30, 30, 255]))
+            .save(&picture)
+            .unwrap();
+        harness.app.image_picker = Some(Picker::halfblocks());
+        harness.press("R").await;
+        harness.press("v").await;
+        harness.select("pic.png").await;
+        harness.settle().await;
+        let first = encoded_area(&harness).expect("the image preview loaded");
+        assert_eq!(first, harness.app.preview_area.get().as_size());
+
+        // A smaller terminal: the old encode no longer fits the pane.
+        harness.terminal.backend_mut().resize(70, 24);
+        harness.draw();
+        harness.settle().await;
+        let shrunk = encoded_area(&harness).expect("still an image after the resize");
+        assert_ne!(shrunk, first);
+        assert_eq!(shrunk, harness.app.preview_area.get().as_size());
+
+        // Opening the details panel narrows the pane again.
+        harness.app.show_details = !harness.app.show_details;
+        harness.draw();
+        harness.settle().await;
+        assert_eq!(
+            encoded_area(&harness),
+            Some(harness.app.preview_area.get().as_size())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_never_previews_files_from_the_local_filesystem() {
+        let mut harness = Harness::snapshot().await;
+        harness.press("v").await;
+        harness.select("copy-a.bin").await;
+        harness.settle().await;
+        assert!(harness.app.preview_state.path.is_none());
+        assert!(matches!(
+            harness.app.preview_state.content,
+            PreviewContent::Empty
+        ));
     }
 }

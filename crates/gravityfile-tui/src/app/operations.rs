@@ -23,6 +23,44 @@ impl App {
         self.op_token = CancellationToken::new();
     }
 
+    /// Whether a filesystem operation is still running or about to start.
+    fn operation_running(&self) -> bool {
+        self.op_rx.is_some()
+            || self.archive_rx.is_some()
+            || self.take_rx.is_some()
+            || self.pending_deletion.is_some()
+    }
+
+    /// Quit from any mode. Running work is cancelled first; if it needs a
+    /// moment to stop (an operation finishing its current item, an archive
+    /// withdrawing what it wrote), the app exits as soon as it has, so exit
+    /// does not cut it off mid-step. Asking again quits at once.
+    pub(super) fn force_quit(&mut self) {
+        self.op_token.cancel();
+        self.scan_token.cancel();
+        if let Some(conflict) = self.pending_conflict.take() {
+            conflict.resolve(gravityfile_ops::ConflictResolution::Abort);
+        }
+        self.cancel_archive_operation();
+        if self.pending_quit || !self.operation_running() {
+            self.mode = AppMode::Quit;
+            return;
+        }
+        self.pending_quit = true;
+        self.operation_message = Some((
+            false,
+            "Stopping the running operation, then quitting; quit again to exit now".into(),
+        ));
+        self.needs_redraw = true;
+    }
+
+    /// Complete a quit that waited for work to stop.
+    pub(super) fn finish_pending_quit(&mut self) {
+        if self.pending_quit && !self.operation_running() {
+            self.mode = AppMode::Quit;
+        }
+    }
+
     /// Release dead worker state without interpreting missing completion as success.
     pub(super) fn handle_operation_channel_closed(&mut self) {
         self.op_token.cancel();
@@ -33,6 +71,10 @@ impl App {
         self.operation_message = None;
         self.deletion_message = None;
         self.active_paste_mode = ClipboardMode::Empty;
+        // Whether the move happened is unknown; keep the items cut to look again.
+        if let Some(cut) = self.active_cut.take() {
+            self.clipboard = cut;
+        }
         if matches!(
             self.mode,
             AppMode::Copying
@@ -111,6 +153,14 @@ impl App {
 
     /// Execute deletion of all marked items asynchronously.
     pub(super) fn execute_deletion(&mut self) {
+        // Every way to reach a deletion ends here, so a snapshot's recorded
+        // paths can never be trashed from a machine that happens to have them.
+        if self.refuse_in_snapshot() {
+            self.marked.clear();
+            self.delete_auto_marked = false;
+            self.mode = AppMode::Normal;
+            return;
+        }
         self.delete_auto_marked = false;
         let paths_with_sizes: Vec<(PathBuf, u64)> = self
             .marked
@@ -139,9 +189,35 @@ impl App {
         self.pending_deletion = Some(paths_with_sizes);
     }
 
+    /// Fail closed: a guard plugin that vetoes, errors, times out or is gone
+    /// blocks the deletion, and the reason is shown. Returns whether it did.
+    pub(super) fn guards_block_deletion(
+        &mut self,
+        results: &[gravityfile_plugin::HookResult],
+    ) -> bool {
+        let verdict = gravityfile_plugin::GuardVerdict::of(results);
+        if !verdict.is_blocked() {
+            return false;
+        }
+        self.deletion_progress = None;
+        self.mode = AppMode::Normal;
+        let reason = verdict
+            .explanation()
+            .unwrap_or_else(|| "a plugin blocked it".to_string());
+        self.deletion_message = Some((false, format!("Deletion cancelled: {reason}")));
+        self.needs_redraw = true;
+        true
+    }
+
     /// Run the `on_delete_start` plugin veto check for staged items, then either
     /// start the background deletion or abort it if a plugin prevented the default.
     pub(super) async fn finalize_deletion(&mut self, items: Vec<(PathBuf, u64)>) {
+        if self.snapshot.is_some() {
+            self.deletion_progress = None;
+            self.mode = AppMode::Normal;
+            self.refuse_in_snapshot();
+            return;
+        }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let results = self
             .dispatch_and_wait(gravityfile_plugin::Hook::OnDeleteStart {
@@ -150,17 +226,16 @@ impl App {
             })
             .await;
 
-        if gravityfile_plugin::PluginManager::any_prevent_default(&results) {
-            // A plugin vetoed the deletion — roll back the optimistic UI state.
-            self.deletion_progress = None;
-            self.mode = AppMode::Normal;
-            self.deletion_message = Some((false, "Deletion cancelled by plugin".to_string()));
-            self.needs_redraw = true;
+        if self.guards_block_deletion(&results) {
             return;
         }
 
         self.prepare_operation();
-        self.op_rx = Some(deletion::start_deletion(items, self.delete_mode));
+        self.op_rx = Some(deletion::start_deletion(
+            items,
+            self.delete_mode,
+            self.op_token.clone(),
+        ));
     }
 
     /// Yank (copy) selected items to clipboard.
@@ -179,6 +254,9 @@ impl App {
 
     /// Cut (move) selected items to clipboard.
     pub(super) fn cut_selection(&mut self) {
+        if self.refuse_in_snapshot() {
+            return;
+        }
         let paths: Vec<PathBuf> = if self.marked.is_empty() {
             self.get_selected_path().into_iter().collect()
         } else {
@@ -204,7 +282,7 @@ impl App {
         &mut self,
         resolution: Option<gravityfile_ops::ConflictResolution>,
     ) {
-        if self.clipboard.is_empty() {
+        if self.clipboard.is_empty() || self.refuse_in_snapshot() {
             return;
         }
 
@@ -241,7 +319,9 @@ impl App {
                     self.op_token.clone(),
                 );
                 self.op_rx = Some(Self::adapt_transfer_rx(rx));
-                self.clipboard.clear();
+                // Emptied while the move runs; whatever it did not move is put
+                // back when it ends, so a failed or cancelled move can be retried.
+                self.active_cut = Some(std::mem::take(&mut self.clipboard));
             }
             ClipboardMode::Empty => {}
         }
@@ -254,14 +334,19 @@ impl App {
     pub(super) fn get_paste_destination(&self) -> PathBuf {
         // Try to get the currently selected item
         if let Some(selected_path) = self.get_selected_path() {
-            // Check if the selected item is a directory
-            if selected_path.is_dir() {
+            // The tree knows what is a directory; asking the filesystem would
+            // block the explorer on a slow mount.
+            let is_dir = self
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.find(&selected_path))
+                .is_some_and(gravityfile_core::FileNode::is_dir);
+            if is_dir {
                 return selected_path;
-            } else {
-                // It's a file, use its parent directory
-                if let Some(parent) = selected_path.parent() {
-                    return parent.to_path_buf();
-                }
+            }
+            // It's a file, use its parent directory
+            if let Some(parent) = selected_path.parent() {
+                return parent.to_path_buf();
             }
         }
         // Default to view_root if nothing selected
@@ -432,7 +517,7 @@ impl App {
 
     /// Execute undo of the last operation.
     pub(super) fn execute_undo(&mut self) {
-        if self.mode == AppMode::Undoing {
+        if self.mode == AppMode::Undoing || self.refuse_in_snapshot() {
             return;
         }
         let Some(entry) = self.undo_log.pop() else {
@@ -492,7 +577,7 @@ impl App {
     pub(super) fn execute_rename(&mut self, source: std::path::PathBuf, new_name: String) {
         use gravityfile_ops::start_rename;
 
-        if !self.accept_name(&new_name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&new_name) {
             return;
         }
 
@@ -576,7 +661,7 @@ impl App {
     pub(super) fn execute_create_file(&mut self, parent: std::path::PathBuf, name: String) {
         use gravityfile_ops::start_create_file;
 
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
 
@@ -595,7 +680,7 @@ impl App {
     pub(super) fn execute_create_directory(&mut self, parent: std::path::PathBuf, name: String) {
         use gravityfile_ops::start_create_directory;
 
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
 
@@ -616,7 +701,7 @@ impl App {
             self.operation_message = Some((false, "Create-and-enter is still in progress".into()));
             return;
         }
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
         let path = parent.join(&name);
@@ -710,6 +795,9 @@ impl App {
 
     /// Start bulk rename by opening editor with marked file names.
     pub(super) fn start_bulk_rename(&mut self) {
+        if self.refuse_in_snapshot() {
+            return;
+        }
         // Collect paths to rename
         let paths: Vec<PathBuf> = if self.marked.is_empty() {
             // If nothing marked, use current selection

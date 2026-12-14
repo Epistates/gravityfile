@@ -7,20 +7,230 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A hardening release: an end-to-end audit of correctness, safety and
+performance, with a regression test for every fix. Read **Changed** for the
+behaviour changes before upgrading.
+
+### Security
+
+- `serde_json` is updated to 1.0.157, past RUSTSEC-2026-0650 (stack overflow
+  when parsing untrusted input), RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+- Archive extraction can no longer chmod, create directories or write outside
+  the destination through chained or retargeted symlinks. Symlinks that climb
+  above the extraction root are rejected, and so are archives that list the
+  same entry twice.
+- TAR extraction watches the decompressed stream for its ratio, total size and
+  the free space left, and the zstd decoder window is capped at 128 MiB.
+- Snapshot imports are bounded: 50 million entries by default, a cap on the
+  decompressed size, and entry names that are empty, contain `/` or NUL, or are
+  `.` or `..` are rejected as damaged.
+- A plugin that fails, times out or is gone during `on_delete_start` now blocks
+  the delete, and says why. Before, the delete went ahead.
+- Plugin sandboxing is stricter: Lua deadlines also stop `pcall` and coroutine
+  loops, plugin return values are bounded, `print` can no longer corrupt the
+  worker's pipe, and a worker exits when the explorer dies.
+- Permanent delete refuses to cross into a mounted volume.
+
+### Fixed
+
+- On Windows the scan history was written with no lock. Its lock file was
+  opened for append alone, which Windows refuses to lock, so a trim could
+  lose a record appended meanwhile. The lock file is now opened for reading
+  too, and a test holds the lock.
+- Switching between disk usage and apparent sizes (`b`) while a directory listing or
+  cached-scan copy was loading could show that directory in the old measure.
+  The listing is now brought to the current measure when it arrives.
+- The shell wrapper from `grav init` broke every subcommand (`grav scan --top
+  2 DIR` exited 2). It now passes the directory file in the
+  `GRAVITYFILE_CWD_FILE` environment variable. Rerun `eval "$(command grav init
+  ...)"` or restart the shell to pick up the new function; `--cwd-file` still
+  works on the binary.
+- A file dated before 1970 no longer makes JSON reports, `export` and snapshots
+  fail. Such times are written as signed seconds; ordinary times and old files
+  are unchanged.
+- Snapshots stay read-only from Visual mode (`V`, `d`, `x`) and from every
+  other file-changing entry point. Before, Visual `d` in a snapshot could trash
+  local files that exist at the snapshot's paths.
+- Moving or copying with Overwrite no longer destroys the source when it sits
+  inside the item being replaced, and a replaced item is kept until its
+  replacement is in place.
+- A cross-filesystem move keeps its source if any entry or extended attribute
+  fails to copy, and reports a partial move as failed instead of undoable.
+  macOS now carries ACLs, resource forks, hidden and nodump flags and the
+  creation time.
+- TAR creation writes exactly the declared length of each file and fails if a
+  file changes while it is archived; special files inside a tree are skipped in
+  both TAR and ZIP. Staging directories holding read-only folders are removed
+  on failure.
+- Trash undo works for batches that take longer than two seconds.
+- Treemap: the selection always lands on a drawn tile, items that do not fit go
+  in a "+N more" tile, unmeasured and empty items show in a strip instead of
+  vanishing, tiles leave no gaps, and wide and combining characters render
+  correctly.
+- The cursor and a Visual selection stay on the same entry when a scan
+  finishes, a refresh lands, a rename happens or the sort changes, and lists
+  are clamped after rows are deleted.
+- Going to a directory outside the scanned tree (a typed path, a bookmark,
+  going up past the scan root, or switching to a tab there) no longer freezes
+  the interface on a slow or hung mount. The path is resolved and the directory
+  listed in the background, the header shows "opening ..." and Esc cancels it,
+  and a newer navigation replaces an older one still waiting.
+- Switching to a tab that is outside the scanned tree no longer cancels the
+  scan running for another tab. It carries on in the background, its result is
+  kept and shown when you go back, and going back while it still runs picks it
+  up again.
+- Saving or deleting a bookmark no longer writes the settings file on the UI
+  thread. Writes are queued in order, so a quick second change cannot be
+  overwritten by an older one, a failure shows as an error, and quitting waits
+  briefly for them. Showing a directory above the scan root also copies the
+  finished scans of its subdirectories off the UI thread now.
+- Saving the settings (`s` in the settings modal) goes through the same
+  ordered write queue, so it no longer waits on the disk and a bookmark made at
+  the same moment cannot overwrite it with older settings; the last write holds
+  the latest state. A failed save shows "Failed to save settings" and the edits
+  stay applied for the session (the modal no longer stays open to retry; the
+  next successful write saves them).
+- Entering a directory whose finished scan is kept copies that scan in off the
+  UI thread, as it already did for a listing: the directory shows "(loading...)"
+  for a moment. A result that arrives after the tree moved on, or after a newer
+  scan filled the directory in, is dropped.
+- A scan that finishes in the background after you switched away is now added
+  to the scan history, as one that finishes on screen is. The growth shown for
+  the displayed tree is unaffected.
+- Esc and `q` cancel a running delete, and Ctrl-C quits from every mode after
+  stopping the work. A panic, SIGTERM or SIGHUP no longer leaves the shell in
+  raw mode with mouse reporting on.
+- Large scans no longer redraw on every progress report, and mouse movement no
+  longer redraws. Refreshes no longer count or sort the whole tree.
+- The Duplicates and Age views are analysed again after a file operation.
+- Mouse clicks only act inside the drawn list rows.
+- Image previews re-encode after a resize, honour EXIF orientation and are
+  refused cleanly when they have too many pixels. Text files that are not UTF-8
+  preview instead of failing, and the archive preview can scroll to its last
+  entry. Syntax highlighting no longer bleeds a comment onto the lines after it.
+- Plugins: calls to one plugin queue in order instead of failing with "plugin
+  already has an active request"; a Lua error no longer kills the plugin, and a
+  timed-out worker restarts on the next call; plugins load in the background;
+  `fs.read` accepts a small `limit` on large files and no longer hangs on a
+  FIFO.
+- Trees scanned with a depth limit keep their sizes and counts through size
+  mode toggles, recounts and snapshot reads.
+- Scans that follow symlinks no longer loop on links back to an ancestor, and
+  remeasure to the same totals as the scan. Scanning an unreadable root is an
+  error, and a root named like an ignore pattern is no longer dropped.
+- A snapshot of a truncated or oversized zstd stream fails cleanly. The version
+  and kind checks run before the data is parsed.
+- ncdu export and import keep symlinks and executable bits in a round trip.
+- `grav age` reports files with no recorded modification time (an ncdu dump
+  made without `-e`) as "Unknown age" instead of calling them brand new, and
+  never reports a directory holding one as stale.
+- Duplicate detection works through symlinks on trees scanned with `-L`, skips
+  files outside the size range before reading them, and honours excluded
+  directories.
+- `parse_size` and `format_size` round correctly at unit boundaries,
+  concurrent history appends no longer corrupt the file, and diffs and
+  serialization of very deep trees no longer overflow the stack.
+- On macOS, git status matches decomposed Unicode file names, and it can be
+  cancelled promptly.
+- `grav completions | head` no longer aborts; `init`, `completions` and `man`
+  exit 0 when the reader closes the pipe.
+- `grav` without a terminal exits 1 with a message instead of writing escape
+  codes into the pipe.
+- `gravityfile-ops` no longer lists `serde_json` as a normal dependency. Only
+  its tests use it.
+- Git status is loaded only for entries the scan keeps. Before, the status
+  query ignored `--no-hidden`, ignore patterns and `max_depth`, so it did work
+  and held memory for entries the tree never contained. The tree is unchanged.
+- Scanning with ignore patterns allocates less: each directory builds the
+  paths it matches in one buffer instead of one allocation per entry (about
+  27% fewer allocations on a large tree with a pattern set). Results are the
+  same.
+- `grav scan`, `diff` and `history` no longer panic on a snapshot whose time is
+  outside the calendar range (a hostile or corrupt file); they show
+  "an unknown time".
+
 ### Changed
 
+- On Windows, `gravityfile-ops` uses `windows-sys` 0.101 (was 0.61). On Unix the
+  no-replace rename goes through `rustix` and the macOS metadata copy through
+  `libc`'s own `copyfile`, instead of hand-written system calls and
+  declarations. Behaviour is unchanged.
 - Building gravityfile from source, or depending on its crates, now needs
   Rust 1.99 or newer (previously 1.90). Run `rustup update` if your
   toolchain is older. Prebuilt binaries are unaffected.
 - Copies preserve file, directory and symlink times through the standard
   library, and `gravityfile-ops` no longer depends on `filetime`.
-- Every dependency is updated to its latest release, including `zip` 9.8,
-  `mlua` 0.12.3 and `clap` 4.6.9.
+- `chrono`, which is unmaintained (RUSTSEC-2026-0543), is replaced by `jiff`.
+  Local dates print as before; no file format changes. The advisory exception
+  for it is gone from `deny.toml`. The exception for `bincode` (RUSTSEC-2025-0141,
+  reached through `syntect`) stays: syntect 5.3.0 is its latest release and
+  every parsing feature of it needs bincode.
+- Every dependency is updated to its latest release, including `zip` 9.9,
+  `mlua` 0.12.3, `clap` 4.6.9 and `ratatui-image` 12.
+- Search: smart case now applies to glob and regex (regex was always
+  case-sensitive, glob always insensitive); a glob `*` no longer crosses `/`,
+  a glob without a `/` matches file names only, and `**` crosses directories;
+  `t:` and `e:` are not facets in regex mode; `age>` and `age<` are strict while
+  `>=` and `<=` are inclusive; repeated size or age bounds intersect;
+  `ext:tar.gz` works; and fuzzy search treats `/` as a word boundary.
+- Bookmarks bound to `d`, `j`, `k` or `q` now jump to the bookmark; remove one
+  with Delete or Ctrl-D. Settings save with `s` or Ctrl-S, and Esc with unsaved
+  edits asks first. A cancelled or failed move leaves its remaining items cut.
+  Enter on a program, installer or shortcut (`.command`, `.app`, `.dmg` and
+  similar) asks for a second Enter. `$EDITOR` and `$VISUAL` may carry arguments
+  such as `code -w`.
+- Going to a directory whose finished scan was kept, because you left it by
+  going up past the scan root or by switching tab, shows that scan at once
+  instead of listing the directory again and rescanning it. Press `R` to
+  rescan.
+- Snapshots no longer preview local files, and `x` and `:cut` are refused in
+  one.
+- `grav duplicates SNAPSHOT` warns that it compares the live files at the
+  snapshot's paths; its JSON `parameters` gain `input` and, for snapshots,
+  `contents`. `grav export -o FILE` keeps the permissions of the file it
+  replaces. `--cwd-file` shows its environment variable in `--help`, and the
+  exit status help says 128 plus the signal number.
+- Plugins: manifest `permissions`, `hooks`, `min_version` and `dependencies`
+  are now enforced (`filesystem = "none"` removes `fs`; an omitted key still
+  means read access to the scan directory), a plugin may be a single `.lua`
+  file, plugins that fail to load are listed, plugins no longer share globals,
+  a hook with no `value` returns `None`, and the in-process deadline error is
+  `Timeout`. The worker protocol is version 3. The `[plugins]` settings table
+  can disable plugins or set their timeout and memory.
+- The age report gains `undated_files` and `undated_size` (0 when absent). ncdu
+  dumps written by grav carry `grav_target`, `grav_broken` and `mode`; other
+  readers ignore them. Dumps also carry `nlink` on hard-linked files, and grav
+  reads it back (see Added). A theme's `muted` colour is adjusted in Latte,
+  Nord and Dracula for contrast, and text on filled cells picks the better-reading ink.
+- The release workflow runs with a read-only token except where it publishes,
+  and only builds tags that are plain version strings on `main` with a passing
+  CI run. Release archives include `THIRD-PARTY-NOTICES.html`, and every crate
+  ships its licence files.
 
-### Fixed
+### Added
 
-- `gravityfile-ops` no longer lists `serde_json` as a normal dependency.
-  Only its tests use it.
+- Hard-link counts: a multiply linked file now keeps its link count in the
+  tree (`FileNode::nlink`, 0 when it has a single link or the count was not
+  recorded). `grav export -f ncdu` writes it as `nlink`, as ncdu 1.16 and later
+  do, and imports of ncdu and grav dumps restore it. JSON snapshots carry an
+  `nlink` field on hard-linked files only, so exports of trees without hard
+  links are byte for byte what they were, and older snapshots still load.
+  `FileNode` gains a public field, so code that builds one with a struct
+  literal needs `nlink: 0`.
+- `GitStatusCache::initialize_filtered`, which loads git status only for what
+  a scan with a given `ScanConfig` keeps.
+- A fuzz target for key notation and `keymap.toml`.
+- Public API: `gravityfile_core::time_serde`, `Timestamps::unknown` and
+  `known_modified`, `FileNode::is_truncated`, `FileTree::{remove_all,
+  is_truncated}`, `NodeBudget`, `FileTree::deserialize_with_budget`;
+  `DeleteComplete::started_at` and `UndoLog::record_trash_at` in
+  `gravityfile-ops`; `GuardVerdict`, `Discovery`, `LoadFailure`,
+  `LoadedPlugin`, `PluginSettings`, `Hook::can_veto` and
+  `PluginManager::{discover, load_plugin_async, reload_plugin, load_failures}`
+  in `gravityfile-plugin`. No existing signature changed.
+- Fuzz targets for the history reader, glob compilation, JSON tree output and
+  plugin manifests, and CI jobs for `cargo publish --dry-run`, the fuzz crate,
+  the notices generator and `cargo deny` on `fuzz/`.
 
 ## [0.4.2] - 2026-11-18
 
@@ -292,9 +502,9 @@ that release.
 
 ### Security
 
-- **Enforced plugin sandbox permissions** - Declared `PluginPermissions` are now bridged into an enforced `SandboxConfig` scoped to the scan root, so a plugin's filesystem/network/env/command grants are actually applied rather than advisory; filesystem access defaults to deny-all via the new `fs_read_roots` configuration
-- **Hardened hook dispatch** - Added a Tower-based middleware pipeline (timeout/util) around hook dispatch to bound plugin execution
-- **WASM runtime removed** - Removed the Extism/WASM plugin runtime because the latest Extism release pins a vulnerable Wasmtime line; Lua and Rhai plugin runtimes remain supported
+- **Enforced plugin sandbox permissions** - (Correction: the manifest permissions were parsed but not applied until the release after 0.4.2.) Declared `PluginPermissions` are now bridged into an enforced `SandboxConfig` scoped to the scan root, so a plugin's filesystem/network/env/command grants are actually applied rather than advisory; filesystem access defaults to deny-all via the new `fs_read_roots` configuration
+- **Hook dispatch timeouts** - Hook dispatch is bounded by a timeout so a slow plugin cannot stall the app (the Tower pipeline mentioned in the original note no longer exists)
+- **WASM runtime removed** - Removed the Extism/WASM plugin runtime because the latest Extism release pins a vulnerable Wasmtime line; the Lua plugin runtime remains supported (Rhai has since been removed)
 
 ### Fixed
 

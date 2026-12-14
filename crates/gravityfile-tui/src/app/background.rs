@@ -2,15 +2,17 @@
 //! partial refreshes and the channels the loop selects over.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use gravityfile_scan::ScanProgress;
 
-use super::state::{AppMode, ScanResult, View};
+use super::constants::MAX_PARKED_SCANS;
+use super::state::{AppMode, ParkedScan, ScanResult, UserSettings, View};
 use super::{App, Background, deletion, scanning, state};
 use crate::ui::TreeState;
 
@@ -24,6 +26,9 @@ impl App {
             || self.archive_rx.is_some()
             || self.refresh_rx.is_some()
             || !self.listings.is_empty()
+            || self.resolves_in_flight > 0
+            || !self.parked_scans.is_empty()
+            || !self.saves_queued.is_empty()
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -51,15 +56,30 @@ impl App {
                 self.refresh_rx.as_mut().expect("guarded refresh receiver").await.ok()
             }, if self.refresh_rx.is_some() => Background::Refresh(refreshed),
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
+            resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
+            (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
+            saved = self.settings_saved_rx.recv(), if !self.saves_queued.is_empty() => Background::Saved(saved),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
             results = self.hook_rx.recv(), if self.hooks_in_flight > 0 => Background::Hooks(results),
+            loaded = self.plugins_rx.recv(), if self.plugins_loading => Background::PluginsLoaded(loaded),
             else => std::future::pending().await,
         }
     }
 
     pub(super) fn handle_background(&mut self, background: Background) {
+        // Progress arrives far faster than it can be read: a scan reports every
+        // thousand entries. Keep the latest and let the tick draw it, so a
+        // large scan does not turn into hundreds of full redraws a second.
+        let progress_only = matches!(
+            &background,
+            Background::Scan(Some(ScanResult::Progress(_)))
+                | Background::Operation(Some(
+                    ScanResult::OperationProgress(_) | ScanResult::DeletionProgress(_)
+                ))
+                | Background::Parked(_, Some(ScanResult::Progress(_)))
+        );
         match background {
             Background::Scan(Some(result)) | Background::Operation(Some(result)) => {
                 self.handle_scan_result(result)
@@ -82,11 +102,20 @@ impl App {
                 self.apply_refresh(refreshed.unwrap_or_default());
             }
             Background::Hooks(results) => self.finish_hook(results.unwrap_or_default()),
+            Background::PluginsLoaded(load) => self.finish_plugin_load(load.unwrap_or_default()),
             Background::History(previous) => {
                 self.history_rx = None;
                 self.history_baseline = previous.flatten();
             }
             // The App holds a sender, so the channel never closes.
+            Background::Saved(saved) => self.finish_settings_save(saved),
+            Background::Parked(root, result) => self.handle_parked_scan(&root, result),
+            Background::Resolved(resolved) => {
+                self.resolves_in_flight = self.resolves_in_flight.saturating_sub(1);
+                if let Some(resolved) = resolved {
+                    self.finish_resolve(resolved);
+                }
+            }
             Background::Listed(listed) => {
                 if let Some(listed) = listed {
                     self.finish_listing(listed);
@@ -97,7 +126,84 @@ impl App {
         if !self.queued_refresh.is_empty() {
             self.refresh_paths(Vec::new());
         }
+        self.finish_pending_quit();
+        if !progress_only {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Write the settings (the bookmarks, when they change) to disk without
+    /// holding up the interface.
+    pub(super) fn save_bookmarks(&mut self) {
+        self.queue_settings_save("bookmarks");
+    }
+
+    /// Queue a write of the current settings, which `what` names in the error
+    /// shown if it fails. Snapshots are taken now and written one after
+    /// another in the order they were taken, so a quick second change cannot
+    /// be overwritten by the first, and the last write holds the latest state.
+    pub(super) fn queue_settings_save(&mut self, what: &'static str) {
+        let settings = self.user_settings.clone();
+        let writer = Arc::clone(&self.settings_writer);
+        // Without a runtime there is no loop to report to; write in place.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let result = writer(&settings).map_err(|error| error.to_string());
+            self.report_settings_save(what, result);
+            return;
+        };
+        let queue = self.settings_queue.get_or_insert_with(|| {
+            let (queue, mut queued) = mpsc::unbounded_channel::<UserSettings>();
+            let done = self.settings_saved_tx.clone();
+            runtime.spawn(async move {
+                while let Some(settings) = queued.recv().await {
+                    let writer = Arc::clone(&writer);
+                    let result = tokio::task::spawn_blocking(move || writer(&settings))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|written| written.map_err(|error| error.to_string()));
+                    if done.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+            queue
+        });
+        if queue.send(settings).is_ok() {
+            self.saves_queued.push_back(what);
+        }
+    }
+
+    /// A queued settings write finished.
+    pub(super) fn finish_settings_save(&mut self, saved: Option<Result<(), String>>) {
+        match saved {
+            Some(result) => {
+                let what = self.saves_queued.pop_front().unwrap_or("settings");
+                self.report_settings_save(what, result);
+            }
+            None => {
+                self.saves_queued.clear();
+                self.report_settings_save("settings", Err("the writer stopped".into()));
+            }
+        }
+    }
+
+    fn report_settings_save(&mut self, what: &str, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.error = Some(format!("Failed to save {what}: {error}"));
+        }
         self.needs_redraw = true;
+    }
+
+    /// Wait (briefly) for settings writes still queued, so quitting right
+    /// after a change does not lose it.
+    pub(super) async fn flush_settings_saves(&mut self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.saves_queued.is_empty() {
+            match tokio::time::timeout_at(deadline, self.settings_saved_rx.recv()).await {
+                Ok(saved) => self.finish_settings_save(saved),
+                Err(_) => break,
+            }
+        }
     }
 
     /// Bring the tree up to date for `paths`, which an operation may have
@@ -162,36 +268,40 @@ impl App {
 
     /// Graft re-scanned entries into the tree.
     pub(super) fn apply_refresh(&mut self, refreshed: Vec<state::Refreshed>) {
+        let renamed = std::mem::take(&mut self.renamed);
+        let memo = self.capture_selection().after_renames(&renamed);
+        let sort_mode = self.sort_mode;
         let mut warnings = Vec::new();
         let mut errors = Vec::new();
         let mut changed = Vec::new();
         if let Some(tree) = self.tree.as_mut() {
             let tree = Arc::make_mut(tree);
             for state::Refreshed { path, entry } in refreshed {
-                tree.remove(&path);
                 match entry {
-                    Ok(Some(entry)) => {
-                        warnings.extend(entry.warnings);
-                        if let Some(parent) = path.parent() {
-                            // A parent outside the loaded tree has nothing to update.
-                            tree.insert(parent, entry.node);
-                        }
-                    }
-                    Ok(None) => {}
+                    // A rescan that failed says nothing about what is there:
+                    // keep what the tree already shows rather than dropping it.
                     Err(error) => errors.push(format!("{}: {error}", path.display())),
+                    Ok(entry) => {
+                        let entry = entry.map(|entry| {
+                            warnings.extend(entry.warnings);
+                            entry.node
+                        });
+                        graft(tree, &path, entry, sort_mode);
+                    }
                 }
                 changed.push(path);
             }
-            tree.recount();
-            Self::order_new_subtree(&mut tree.root, self.sort_mode);
         }
         self.merge_scan_warnings(&warnings);
         if !errors.is_empty() {
             self.error = Some(format!("Cannot refresh {}", errors.join("; ")));
         }
-        // Results derived from the previous contents no longer hold.
+        // Results derived from the previous contents no longer hold. A view
+        // that shows them has them recomputed rather than left empty.
         self.duplicates = None;
         self.age_report = None;
+        self.duplicates_state.reset();
+        self.selected_stale_dir = 0;
         if let Some(cache) = &mut self.scanned_cache {
             cache.retain(|cached, _| {
                 !changed
@@ -200,11 +310,9 @@ impl App {
             });
         }
         self.leave_vanished_view();
-        self.update_cached_tree_len();
-        self.update_cached_miller_len();
-        if self.view == View::Treemap {
-            self.update_cached_treemap_len();
-        }
+        // Rows moved or vanished: keep each cursor on its entry, or in range.
+        self.restore_selection(memo);
+        self.maybe_start_analysis_for_view();
     }
 
     /// Start a background scan of the current view_root directory.
@@ -248,27 +356,111 @@ impl App {
     /// Add the finished scan to the history, and learn the latest earlier
     /// scan of the same place measured the same way, on the blocking pool.
     pub(super) fn record_history(&mut self) {
-        use gravityfile_core::history::{self, Record};
+        use gravityfile_core::history::Record;
         let (Some(file), Some(tree)) = (self.history_file.clone(), &self.tree) else {
             return;
         };
-        let record = Record::of(tree);
         self.history_baseline = None;
-        let (sender, receiver) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            // A rescan moments ago is not a useful baseline.
-            let previous = history::read(&file, Some(&record.root))
-                .ok()
-                .and_then(|records| {
-                    history::previous(&records, &record, std::time::Duration::from_secs(60))
-                        .cloned()
-                });
-            if let Err(error) = history::append(&file, &record) {
-                tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
+        self.history_rx = Some(spawn_history_write(file, Record::of(tree), true));
+    }
+
+    /// Set the running scan aside because the tree it belongs to is being
+    /// replaced by one rooted at `new_root`, so another tab's scan is not
+    /// lost by looking at a different place. Returns whether the scan of
+    /// `new_root` was already running and is running again for the new tree.
+    /// An analysis belongs to the tree it was derived from, so it is stopped.
+    pub(super) fn move_scan_aside(&mut self, new_root: &Path) -> bool {
+        let resumed = self
+            .parked_scans
+            .iter()
+            .position(|parked| parked.root == new_root)
+            .map(|index| self.parked_scans.remove(index));
+        if let Some(rx) = self
+            .scan_rx
+            .take_if(|_| self.scan_progress.is_some() && !self.analyzing)
+        {
+            let token = std::mem::replace(&mut self.scan_token, CancellationToken::new());
+            self.scan_progress = None;
+            self.parked_scans.retain(|parked| {
+                let same = parked.root == self.path;
+                if same {
+                    parked.token.cancel();
+                }
+                !same
+            });
+            self.parked_scans.push(ParkedScan {
+                root: self.path.clone(),
+                rx,
+                token,
+            });
+            while self.parked_scans.len() > MAX_PARKED_SCANS {
+                let oldest = self.parked_scans.remove(0);
+                oldest.token.cancel();
+                self.operation_message = Some((
+                    false,
+                    format!(
+                        "Stopped the scan of {}: too many scans in the background",
+                        gravityfile_core::escape_filename(oldest.root.as_os_str())
+                    ),
+                ));
             }
-            let _ = sender.send(previous);
-        });
-        self.history_rx = Some(receiver);
+        } else {
+            self.cancel_scan();
+        }
+        let Some(resumed) = resumed else {
+            return false;
+        };
+        self.scan_rx = Some(resumed.rx);
+        self.scan_token = resumed.token;
+        self.scan_progress = Some(ScanProgress::new());
+        true
+    }
+
+    /// A scan for a tree that is not shown reported. Its progress is not
+    /// shown; its result is kept for when its directory is shown again.
+    fn handle_parked_scan(&mut self, root: &Path, result: Option<ScanResult>) {
+        let name = gravityfile_core::escape_filename(root.as_os_str());
+        match result {
+            Some(ScanResult::Progress(_)) => {}
+            Some(ScanResult::ScanComplete(Ok(tree))) => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.fire(gravityfile_plugin::Hook::OnScanComplete {
+                    path: tree.root_path.clone(),
+                    total_files: tree.stats.total_files,
+                    total_dirs: tree.stats.total_dirs,
+                    total_size: tree.stats.total_size,
+                });
+                // The scan is history whether or not it is ever shown: record
+                // its own tree, and leave the baseline of the displayed one.
+                if let Some(file) = self.history_file.clone() {
+                    drop(spawn_history_write(
+                        file,
+                        gravityfile_core::history::Record::of(&tree),
+                        false,
+                    ));
+                }
+                if let Some(cache) = &mut self.scanned_cache {
+                    cache.insert(tree.root_path.clone(), Arc::new(*tree));
+                }
+                self.operation_message = Some((
+                    true,
+                    format!("Scan of {name} finished; it shows when you go back"),
+                ));
+            }
+            Some(ScanResult::ScanComplete(Err(error))) => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.fire(gravityfile_plugin::Hook::OnScanError {
+                    path: root.to_path_buf(),
+                    error: error.to_string(),
+                });
+                self.operation_message = Some((false, format!("Scan of {name} failed: {error}")));
+            }
+            Some(_) | None => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.operation_message =
+                    Some((false, format!("Scan of {name} ended without a result")));
+            }
+        }
     }
 
     /// Stop the running scan or analysis, whose tree is being replaced.
@@ -374,6 +566,7 @@ impl App {
                             .iter()
                             .flat_map(|(from, to)| [from.clone(), to.clone()])
                             .collect();
+                        self.renamed.extend(renames.iter().cloned());
                         self.undo_log.record_renames(renames);
                         (true, format!("Renamed {count} items"))
                     }
@@ -395,23 +588,26 @@ impl App {
 
                 self.merge_scan_warnings(&tree.warnings);
 
+                // The listing shown until now and the finished scan order
+                // entries differently; the cursor must stay on its entry.
+                let memo = self.capture_selection();
                 self.install_tree(tree);
                 self.record_history();
 
                 // Preserve tree state (selection, expanded) across rescans
                 // Only reset if this is a different root path
-                if self.nav.tree_state.expanded.is_empty()
+                let kept = !(self.nav.tree_state.expanded.is_empty()
                     || !self
                         .nav
                         .tree_state
                         .expanded
                         .iter()
-                        .any(|p| p.starts_with(&root_path))
-                {
-                    self.nav.tree_state = TreeState::new(root_path);
-                } else {
+                        .any(|p| p.starts_with(&root_path)));
+                if kept {
                     // Just ensure root is expanded
                     self.nav.tree_state.expand(&root_path);
+                } else {
+                    self.nav.tree_state = TreeState::new(root_path);
                 }
                 self.update_cached_tree_len();
                 self.update_cached_miller_len();
@@ -420,10 +616,11 @@ impl App {
                 // Update cached parent tree for Miller columns display
                 self.update_cached_parent();
 
-                // Clamp selection to valid range
-                if self.nav.tree_state.selected >= self.cached_tree_len && self.cached_tree_len > 0
-                {
-                    self.nav.tree_state.selected = self.cached_tree_len - 1;
+                // Put the cursor back on its entry, kept in range.
+                if kept {
+                    self.restore_selection(memo);
+                } else {
+                    self.view_changed();
                 }
                 self.scan_progress = None;
                 self.has_full_scan = true;
@@ -468,6 +665,10 @@ impl App {
                     average_age_secs: age_report.average_age.as_secs(),
                 });
                 let duplicates = Arc::new(duplicates);
+                // A new report lists different groups and directories.
+                self.duplicates_state.reset();
+                self.duplicates_state.scope = Some(self.nav.view_root.clone());
+                self.selected_stale_dir = 0;
                 self.duplicate_filter.seed(&duplicates, root, counts);
                 self.duplicates = Some(duplicates);
                 self.age_report = Some(age_report);
@@ -492,14 +693,19 @@ impl App {
                 failed,
                 bytes_freed,
                 errors,
+                started_at,
             } => {
                 self.set_operation_errors(gravityfile_ops::OperationType::Delete, errors);
                 self.operation_message = None;
                 self.deletion_progress = None;
                 self.op_rx = None;
 
-                let (success, msg) =
+                let (mut success, mut msg) =
                     deletion::format_deletion_result(mode, deleted.len(), failed, bytes_freed);
+                if self.op_token.is_cancelled() {
+                    success = false;
+                    msg.push_str("; deletion cancelled");
+                }
                 self.fire(gravityfile_plugin::Hook::OnDeleteComplete {
                     deleted: deleted.len(),
                     failed,
@@ -507,7 +713,7 @@ impl App {
                 });
                 let touched = deleted.clone();
                 if mode == gravityfile_ops::DeleteMode::Trash {
-                    self.undo_log.record_trash(deleted);
+                    self.undo_log.record_trash_at(deleted, started_at);
                 }
                 self.deletion_message = Some((success, msg));
                 self.mode = AppMode::Normal;
@@ -542,12 +748,36 @@ impl App {
                 let error_count = errors.iter().fold(0usize, |total, error| {
                     total.saturating_add(error.represented_count())
                 });
+                // A move that failed or was cancelled leaves its remaining
+                // items cut, ready to paste again.
+                let mut left_cut = 0;
+                if operation_type == gravityfile_ops::OperationType::Move
+                    && let Some(mut cut) = self.active_cut.take()
+                    && (cancelled || failed > 0 || error_count > 0)
+                {
+                    if let Some(gravityfile_ops::UndoableOperation::FilesMoved { moves }) =
+                        &undo_info
+                    {
+                        let moved: HashSet<&PathBuf> = moves.iter().map(|(from, _)| from).collect();
+                        cut.paths.retain(|path| !moved.contains(path));
+                    }
+                    left_cut = cut.paths.len();
+                    if left_cut > 0 {
+                        self.clipboard = cut;
+                    }
+                }
                 let undo_incomplete = undo_remaining.is_some();
                 if let Some(entry) = undo_remaining {
                     let count = entry.operation.item_count();
                     self.undo_log.push(entry);
+                    let key = self.keymap.hint(&[crate::event::KeyAction::Undo]);
+                    let retry = if key.is_empty() {
+                        "run :undo".to_string()
+                    } else {
+                        format!("press {key} or run :undo")
+                    };
                     self.error = Some(format!(
-                        "Undo incomplete: {count} item(s) were not restored; fix the cause and press u to retry"
+                        "Undo incomplete: {count} item(s) were not restored; fix the cause and {retry} to retry"
                     ));
                 }
                 self.set_operation_errors(operation_type, errors);
@@ -566,6 +796,7 @@ impl App {
                         gravityfile_ops::OperationType::Rename,
                         Some(gravityfile_ops::UndoableOperation::FilesRenamed { renames }),
                     ) => {
+                        self.renamed.extend(renames.iter().cloned());
                         for (source, new_path) in renames.clone() {
                             self.fire(gravityfile_plugin::Hook::OnRenameComplete {
                                 source,
@@ -630,10 +861,195 @@ impl App {
                 if cancelled {
                     msg.push_str("; operation cancelled");
                 }
+                if left_cut > 0 {
+                    msg.push_str(&format!("; {left_cut} still cut, paste to retry"));
+                }
                 self.operation_message = Some((success, msg));
                 self.mode = AppMode::Normal;
                 self.refresh_paths(touched);
             }
         }
     }
+}
+
+/// Replace the entry at `path` with `node`, or remove it when `node` is `None`,
+/// keeping the tree's totals and the chosen sort order without walking the
+/// rest of the tree.
+fn graft(
+    tree: &mut gravityfile_core::FileTree,
+    path: &std::path::Path,
+    node: Option<gravityfile_core::FileNode>,
+    sort_mode: state::SortMode,
+) {
+    let depth = path
+        .strip_prefix(&tree.root_path)
+        .map_or(0, |relative| relative.components().count() as u32);
+    let removed = tree.remove(path);
+    let before = removed.as_ref().map(|node| Tally::of(node, depth));
+    let mut after = None;
+    if let (Some(mut node), Some(parent)) = (node, path.parent()) {
+        App::order_new_subtree(&mut node, sort_mode);
+        let tally = Tally::of(&node, depth);
+        // A parent outside the loaded tree has nothing to update.
+        if tree.insert(parent, node) {
+            after = Some(tally);
+        }
+    }
+    if !patch_stats(&mut tree.stats, path, before.as_ref(), after.as_ref()) {
+        tree.recount();
+    }
+    // Changing sizes re-sorted every ancestor by size; restore the chosen order.
+    if sort_mode != state::SortMode::SizeDescending {
+        App::resort_ancestors(&mut tree.root, &tree.root_path, path, sort_mode);
+    }
+}
+
+/// What one subtree contributes to a tree's statistics.
+struct Tally {
+    files: u64,
+    dirs: u64,
+    symlinks: u64,
+    size: u64,
+    /// The deepest level reached, counted from the tree's root.
+    depth: u32,
+    largest: Option<u64>,
+    oldest: Option<std::time::SystemTime>,
+    newest: Option<std::time::SystemTime>,
+}
+
+impl Tally {
+    /// Tally `root`, which sits at `depth` below the tree's root.
+    fn of(root: &gravityfile_core::FileNode, depth: u32) -> Self {
+        use gravityfile_core::NodeKind;
+        let mut tally = Self {
+            files: 0,
+            dirs: 0,
+            symlinks: 0,
+            size: 0,
+            depth,
+            largest: None,
+            oldest: None,
+            newest: None,
+        };
+        let mut stack = vec![(root, depth)];
+        while let Some((node, depth)) = stack.pop() {
+            tally.depth = tally.depth.max(depth);
+            match node.kind {
+                NodeKind::Directory { .. } => {
+                    tally.dirs += 1;
+                    stack.extend(node.children.iter().map(|child| (child, depth + 1)));
+                }
+                NodeKind::File { .. } => {
+                    tally.files += 1;
+                    tally.size = tally.size.saturating_add(node.size);
+                    tally.largest = tally.largest.max(Some(node.size));
+                    let modified = node.timestamps.modified;
+                    tally.oldest = Some(tally.oldest.map_or(modified, |old| old.min(modified)));
+                    tally.newest = Some(tally.newest.map_or(modified, |new| new.max(modified)));
+                }
+                NodeKind::Symlink { .. } => tally.symlinks += 1,
+                NodeKind::Other => {}
+            }
+        }
+        tally
+    }
+}
+
+/// Adjust `stats` for `before` leaving and `after` arriving at `path`.
+/// Returns false when the statistics that name a particular file may have
+/// changed, which only a full count can settle.
+fn patch_stats(
+    stats: &mut gravityfile_core::TreeStats,
+    path: &std::path::Path,
+    before: Option<&Tally>,
+    after: Option<&Tally>,
+) -> bool {
+    let names_a_removed_file = [
+        stats.largest_file.as_ref().map(|(path, _)| path),
+        stats.oldest_file.as_ref().map(|(path, _)| path),
+        stats.newest_file.as_ref().map(|(path, _)| path),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|named| named.starts_with(path));
+    // Equal values are settled by path order, which the totals do not know.
+    let may_take_a_record = after.is_some_and(|after| {
+        after.largest.is_some_and(|size| {
+            stats
+                .largest_file
+                .as_ref()
+                .is_none_or(|(_, largest)| size >= *largest)
+        }) || after.oldest.is_some_and(|time| {
+            stats
+                .oldest_file
+                .as_ref()
+                .is_none_or(|(_, oldest)| time <= *oldest)
+        }) || after.newest.is_some_and(|time| {
+            stats
+                .newest_file
+                .as_ref()
+                .is_none_or(|(_, newest)| time >= *newest)
+        })
+    });
+    let may_lower_the_depth = before.is_some_and(|before| before.depth >= stats.max_depth);
+    if names_a_removed_file || may_take_a_record || may_lower_the_depth {
+        return false;
+    }
+    let remove = |total: u64, by: Option<u64>| total.saturating_sub(by.unwrap_or(0));
+    stats.total_files = remove(stats.total_files, before.map(|t| t.files));
+    stats.total_dirs = remove(stats.total_dirs, before.map(|t| t.dirs));
+    stats.total_symlinks = remove(stats.total_symlinks, before.map(|t| t.symlinks));
+    stats.total_size = remove(stats.total_size, before.map(|t| t.size));
+    if let Some(after) = after {
+        stats.total_files = stats.total_files.saturating_add(after.files);
+        stats.total_dirs = stats.total_dirs.saturating_add(after.dirs);
+        stats.total_symlinks = stats.total_symlinks.saturating_add(after.symlinks);
+        stats.total_size = stats.total_size.saturating_add(after.size);
+        stats.max_depth = stats.max_depth.max(after.depth);
+    }
+    true
+}
+
+/// The next message from any of the scans set aside, with the root of the
+/// one that sent it. Pending while there are none.
+async fn next_parked(parked: &mut [ParkedScan]) -> (PathBuf, Option<ScanResult>) {
+    std::future::poll_fn(|cx| {
+        for scan in parked.iter_mut() {
+            if let Poll::Ready(result) = scan.rx.poll_recv(cx) {
+                return Poll::Ready((scan.root.clone(), result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Append `record` to the history file on the blocking pool. With `learn`, the
+/// answer is the latest earlier record of the same place measured the same
+/// way; without it nothing is read and the answer is always empty.
+fn spawn_history_write(
+    file: PathBuf,
+    record: gravityfile_core::history::Record,
+    learn: bool,
+) -> oneshot::Receiver<Option<gravityfile_core::history::Record>> {
+    use gravityfile_core::history;
+    let (sender, receiver) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        // A rescan moments ago is not a useful baseline.
+        let previous = learn
+            .then(|| {
+                history::read(&file, Some(&record.root))
+                    .ok()
+                    .and_then(|records| {
+                        history::previous(&records, &record, std::time::Duration::from_secs(60))
+                            .cloned()
+                    })
+            })
+            .flatten();
+        if let Err(error) = history::append(&file, &record) {
+            tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
+        }
+        let _ = sender.send(previous);
+    });
+    receiver
 }

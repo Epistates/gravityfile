@@ -1,0 +1,77 @@
+---
+source: tests/snapshots.rs
+description: grav scan --by-type -f json before.json
+expression: run(args)
+---
+exit: 0
+--- stdout
+{
+  "schema_version": 2,
+  "tool_version": "[VERSION]",
+  "kind": "types",
+  "root": "/srv/data",
+  "scope": {
+    "root": "/srv/data",
+    "follow_symlinks": false,
+    "cross_filesystems": false,
+    "apparent_size": false,
+    "count_hard_links": false,
+    "max_depth": null,
+    "max_entries": null,
+    "ignore_patterns": [],
+    "threads": 0,
+    "include_hidden": true,
+    "git_status": false
+  },
+  "parameters": {
+    "limit": 20
+  },
+  "status": {
+    "state": "complete",
+    "scan_warning_count": 0,
+    "issue_count": 0,
+    "issues": [],
+    "issues_omitted": 0
+  },
+  "data": {
+    "total": {
+      "size": 20254720,
+      "files": 7,
+      "directories": 2,
+      "symlinks": 0
+    },
+    "types": [
+      {
+        "extension": "gz",
+        "files": 1,
+        "size": 12001280
+      },
+      {
+        "extension": "jpg",
+        "files": 2,
+        "size": 7303168
+      },
+      {
+        "extension": "log",
+        "files": 1,
+        "size": 901120
+      },
+      {
+        "extension": "rs",
+        "files": 1,
+        "size": 28672
+      },
+      {
+        "extension": null,
+        "files": 1,
+        "size": 4096
+      },
+      {
+        "extension": "txt",
+        "files": 1,
+        "size": 4096
+      }
+    ]
+  }
+}
+--- stderr

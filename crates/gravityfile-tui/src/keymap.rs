@@ -765,6 +765,43 @@ fn join_keys(keys: &[String]) -> String {
     keys.join("/")
 }
 
+/// Entry points for the fuzz targets. Not part of the public API.
+pub mod fuzzing {
+    use crossterm::event::KeyEvent;
+
+    use super::{ACTIONS, Key, Keymap, KeymapFile};
+
+    /// Parse key notation. A key that parses is already in the normal form
+    /// a terminal event for it would take, and can be shown.
+    pub fn parse_key(text: &str) -> Result<String, String> {
+        let key = Key::parse(text)?;
+        assert_eq!(Key::new(key.code, key.modifiers), key);
+        assert_eq!(Key::from_event(KeyEvent::new(key.code, key.modifiers)), key);
+        Ok(key.to_string())
+    }
+
+    /// Apply the text of a `keymap.toml` to the default bindings and look
+    /// every binding up again. Returns the entries that could not apply, or
+    /// the reason the file does not parse.
+    pub fn apply_keymap(text: &str) -> Result<Vec<String>, String> {
+        let file: KeymapFile = toml::from_str(text).map_err(|error| error.to_string())?;
+        let mut keymap = Keymap::default();
+        let problems = keymap.apply(&file);
+        // Whatever was bound, a key is bound to one action, and pressing it
+        // finds that action.
+        for &(_, action, _, _) in ACTIONS {
+            for key in keymap.keys(action) {
+                assert_eq!(
+                    keymap.action(KeyEvent::new(key.code, key.modifiers)),
+                    action
+                );
+            }
+        }
+        let _ = keymap.help();
+        Ok(problems)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1034,27 @@ mod tests {
         );
         assert_eq!(keymap.hint(&[KeyAction::ToggleMark]), "Space");
         assert_eq!(keymap.hint(&[KeyAction::None]), "");
+    }
+
+    #[test]
+    fn the_fuzz_entry_points_accept_good_input_and_reject_bad_without_panicking() {
+        assert_eq!(fuzzing::parse_key("<C-u>").as_deref(), Ok("Ctrl-u"));
+        assert!(fuzzing::parse_key("<Q-z>").is_err());
+        assert!(fuzzing::parse_key("").is_err());
+        assert!(fuzzing::parse_key("\u{1F600}x").is_err());
+        let problems = fuzzing::apply_keymap(
+            r#"
+            [[keymap]]
+            on = ["<C-n>", "<F99>"]
+            run = "move_down"
+            [[keymap]]
+            on = "y"
+            run = "no_such_action"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(fuzzing::apply_keymap("[[keymap]]\non = 1").is_err());
+        assert_eq!(fuzzing::apply_keymap(""), Ok(Vec::new()));
     }
 }

@@ -28,7 +28,7 @@ pub fn run(command: &DiffCommand, context: &Context) -> Result<Completeness> {
     let diff = gravityfile_analyze::diff(&old.tree.root, &new.tree.root, options, &context.cancel)
         .ok_or_else(|| eyre!("operation interrupted"))?;
     let status = status(&old.tree, &new.tree);
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     match command.output.format {
         Format::Json => {
             let report = Report {
@@ -70,6 +70,7 @@ impl Side {
 struct SideSummary<'a> {
     #[serde(serialize_with = "gravityfile_core::path_serde::serialize")]
     root: &'a Path,
+    #[serde(with = "gravityfile_core::time_serde")]
     scanned_at: SystemTime,
     /// Read from a saved snapshot rather than scanned now.
     snapshot: bool,
@@ -172,9 +173,9 @@ fn signed(delta: i64, context: &Context) -> String {
 }
 
 fn describe(side: &Side) -> String {
-    let when: chrono::DateTime<chrono::Local> = side.tree.scanned_at.into();
     if side.snapshot {
-        format!("a snapshot taken {}", when.format("%Y-%m-%d %H:%M"))
+        let when = super::local_time(side.tree.scanned_at, "%Y-%m-%d %H:%M");
+        format!("a snapshot taken {when}")
     } else {
         "a scan now".to_string()
     }

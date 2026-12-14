@@ -84,11 +84,29 @@ const BINARY_CHECK_BYTES: usize = 1024;
 /// Tab size for display.
 const TAB_SIZE: u8 = 4;
 
+/// Rows above the first line of text, hex or listing content: the file name
+/// header and a blank line.
+const TEXT_HEADER_ROWS: usize = 2;
+/// Rows above the first archive entry: the header, the summary and a blank line.
+const ARCHIVE_HEADER_ROWS: usize = 3;
+
+/// How an archive listing fills a pane `inner_height` rows tall when scrolled
+/// `scroll` entries down: how many entries it lists, and whether the last row
+/// is the "... and N more entries" line. That line takes a row from the
+/// entries, so it appears whenever a full page would leave entries unseen.
+pub fn archive_page(inner_height: usize, scroll: usize, entry_count: usize) -> (usize, bool) {
+    let rows = inner_height.saturating_sub(ARCHIVE_HEADER_ROWS);
+    let more = rows > 0 && scroll.saturating_add(rows) < entry_count;
+    (if more { rows - 1 } else { rows }, more)
+}
+
 /// Error that can occur during preview loading.
 #[derive(Debug, Clone)]
 pub enum PreviewError {
     /// File is too large to preview.
     TooLarge(u64),
+    /// Image declares more pixels than are safe to decode.
+    TooManyPixels(u64),
     /// File could not be read.
     IoError(String),
     /// No preview available.
@@ -99,6 +117,13 @@ impl std::fmt::Display for PreviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge(size) => write!(f, "File too large: {} bytes", size),
+            Self::TooManyPixels(pixels) => {
+                write!(
+                    f,
+                    "Image too large: {} megapixels",
+                    pixels.div_ceil(1_000_000)
+                )
+            }
             Self::IoError(e) => write!(f, "I/O error: {}", e),
             Self::NoPreview => write!(f, "No preview available"),
         }
@@ -215,6 +240,9 @@ pub enum PreviewContent {
         height: u32,
         /// Detected image format (e.g. "PNG").
         format: String,
+        /// The pane size, in cells, the protocol was encoded for. A pane of a
+        /// different size needs a fresh encode.
+        area: Size,
     },
     /// Error message.
     Error(String),
@@ -288,6 +316,7 @@ impl PreviewLoader {
             width,
             height,
             format,
+            area: context.area,
         })
     }
 
@@ -373,9 +402,10 @@ impl PreviewLoader {
         if bytes.len() as u64 > MAX_PREVIEW_SIZE {
             return Err(PreviewError::TooLarge(bytes.len() as u64));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|error| {
-            PreviewError::IoError(format!("Text preview is not valid UTF-8: {error}"))
-        })?;
+        // Latin-1 and CP1252 sources, and files with a stray bad byte, are
+        // still worth reading: show what they say, with U+FFFD where a byte
+        // is not UTF-8, rather than refusing the whole file.
+        let text = String::from_utf8_lossy(&bytes);
         let line_count = text.lines().count();
         let lines: Vec<String> = text
             .lines()
@@ -479,7 +509,51 @@ impl PreviewLoader {
         result
     }
 
-    fn inspect_zip(reader: impl Read + Seek) -> Result<PreviewContent, PreviewError> {
+    /// The entry count a ZIP declares, read from its end-of-central-directory
+    /// record. Opening the archive parses every entry before the count can be
+    /// checked, so a small file claiming a million would cost hundreds of
+    /// megabytes first. `None` when no record is found.
+    fn declared_zip_entries(reader: &mut (impl Read + Seek)) -> std::io::Result<Option<u64>> {
+        // The record is 22 bytes plus a comment of up to 64 KiB, and a ZIP64
+        // locator sits 20 bytes before it.
+        const TAIL: u64 = 22 + 65_535 + 20;
+        let length = reader.seek(SeekFrom::End(0))?;
+        let tail_start = length.saturating_sub(TAIL);
+        reader.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = Vec::new();
+        reader.take(TAIL).read_to_end(&mut tail)?;
+        let Some(end) = tail
+            .windows(4)
+            .rposition(|window| window == b"PK\x05\x06")
+            .filter(|end| end + 22 <= tail.len())
+        else {
+            return Ok(None);
+        };
+        let mut count = u64::from(u16::from_le_bytes([tail[end + 10], tail[end + 11]]));
+        if count == u64::from(u16::MAX) && end >= 20 && &tail[end - 20..end - 16] == b"PK\x06\x07" {
+            let mut offset = [0u8; 8];
+            offset.copy_from_slice(&tail[end - 12..end - 4]);
+            reader.seek(SeekFrom::Start(u64::from_le_bytes(offset)))?;
+            let mut record = [0u8; 56];
+            if reader.read_exact(&mut record).is_ok() && &record[..4] == b"PK\x06\x06" {
+                let mut total = [0u8; 8];
+                total.copy_from_slice(&record[32..40]);
+                count = u64::from_le_bytes(total);
+            }
+        }
+        Ok(Some(count))
+    }
+
+    fn inspect_zip(mut reader: impl Read + Seek) -> Result<PreviewContent, PreviewError> {
+        let declared = Self::declared_zip_entries(&mut reader).ok().flatten();
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| PreviewError::IoError(e.to_string()))?;
+        if declared.is_some_and(|declared| declared > MAX_ARCHIVE_ENTRIES as u64) {
+            return Err(PreviewError::IoError(format!(
+                "Archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry preview limit; inventory not inspected"
+            )));
+        }
         let mut archive = gravityfile_ops::archive::open_zip(reader)
             .map_err(|e| PreviewError::IoError(format!("Invalid ZIP: {}", e)))?;
 
@@ -854,6 +928,38 @@ impl PreviewState {
         };
         let max = rows.saturating_sub(visible);
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+
+    /// Whether the shown image was encoded for a pane of another size, so it
+    /// would be drawn too small, or not at all if it no longer fits.
+    pub fn image_needs_refit(&self, area: Size) -> bool {
+        !self.loading
+            && matches!(&self.content, PreviewContent::Image { area: encoded, .. } if *encoded != area)
+    }
+
+    /// Rows of the preview that scroll, given the pane's inner height: what is
+    /// left once the header lines the content draws above its rows are taken.
+    pub fn visible_rows(&self, inner_height: usize) -> usize {
+        match &self.content {
+            PreviewContent::Text { .. }
+            | PreviewContent::Hex { .. }
+            | PreviewContent::Directory { .. } => inner_height.saturating_sub(TEXT_HEADER_ROWS),
+            PreviewContent::Archive {
+                entries,
+                entry_count,
+                ..
+            } => {
+                // At the end the listing still has its "more" line when the
+                // preview did not load every entry.
+                let rows = inner_height.saturating_sub(ARCHIVE_HEADER_ROWS);
+                if *entry_count > entries.len() {
+                    rows.saturating_sub(1)
+                } else {
+                    rows
+                }
+            }
+            _ => inner_height,
+        }
     }
 
     /// Cycle to the next preview mode. The application schedules the reload.
@@ -1267,9 +1373,73 @@ mod tests {
     }
 
     #[test]
-    fn text_reader_reports_decoding_and_io_errors_instead_of_partial_success() {
+    fn a_zip_declaring_too_many_entries_is_refused_before_it_is_parsed() {
         use super::*;
-        assert!(PreviewLoader::read_text(&b"valid\ninvalid\xff"[..], Path::new("data")).is_err());
+        let end_record = |entries: u16| {
+            let mut record = b"PK\x05\x06".to_vec();
+            record.extend_from_slice(&[0, 0, 0, 0]); // this disk, central directory disk
+            record.extend_from_slice(&entries.to_le_bytes()); // entries on this disk
+            record.extend_from_slice(&entries.to_le_bytes()); // entries in total
+            record.extend_from_slice(&[0; 10]); // size, offset, comment length
+            record
+        };
+        // The central directory is not even there: only the claim is read.
+        let claims_many = end_record(60_000);
+        assert_eq!(
+            PreviewLoader::declared_zip_entries(&mut std::io::Cursor::new(&claims_many)).unwrap(),
+            Some(60_000)
+        );
+        let Err(PreviewError::IoError(message)) =
+            PreviewLoader::inspect_zip(std::io::Cursor::new(claims_many))
+        else {
+            panic!("expected a refusal");
+        };
+        assert!(message.contains("preview limit"), "{message}");
+
+        // A small claim goes on to the real parser, which rejects what is not a ZIP.
+        let Err(PreviewError::IoError(message)) =
+            PreviewLoader::inspect_zip(std::io::Cursor::new(end_record(3)))
+        else {
+            panic!("expected a parse failure");
+        };
+        assert!(!message.contains("preview limit"), "{message}");
+        assert_eq!(
+            PreviewLoader::declared_zip_entries(&mut std::io::Cursor::new(b"not a zip")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_shown_with_replacement_characters() {
+        use super::*;
+        // "café\n" in Latin-1: no NUL, so it is text, but not UTF-8.
+        let latin1 = b"caf\xe9 au lait\nsecond line\n";
+        let PreviewContent::Text {
+            lines, total_lines, ..
+        } = PreviewLoader::read_text(&latin1[..], Path::new("menu.txt")).unwrap()
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(total_lines, 2);
+        assert_eq!(lines[0].to_string(), "caf\u{fffd} au lait");
+        assert_eq!(lines[1].to_string(), "second line");
+
+        // The same through a file, in the automatic and the forced text mode.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.c");
+        std::fs::write(&path, b"/* na\xefve */\nint x;\n").unwrap();
+        for mode in [PreviewMode::Auto, PreviewMode::Text] {
+            let content = PreviewLoader::load_with_mode(&path, mode, None).unwrap();
+            assert!(
+                matches!(&content, PreviewContent::Text { total_lines: 2, .. }),
+                "{mode:?}: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_reader_reports_io_errors_instead_of_partial_success() {
+        use super::*;
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {

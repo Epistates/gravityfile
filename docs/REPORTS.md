@@ -1,15 +1,16 @@
 # Reports and automation
 
-`grav scan`, `duplicates` and `age` print text by default and JSON with
-`-f json`. `grav export` always writes JSON. Every JSON document has the same
-envelope, so a consumer can tell what it is looking at before reading the data.
+`grav scan` (including `--top` and `--by-type`), `duplicates`, `age`, `diff`
+and `history` print text by default and JSON with `-f json`. `grav export`
+always writes JSON. Every JSON document has the same envelope, so a consumer can
+tell what it is looking at before reading the data.
 
 ## Envelope
 
 ```json
 {
   "schema_version": 2,
-  "tool_version": "0.4.0",
+  "tool_version": "x.y.z",
   "kind": "scan",
   "root": "/data",
   "scope": { "root": "/data", "apparent_size": false, "max_entries": null, "...": "..." },
@@ -28,10 +29,11 @@ envelope, so a consumer can tell what it is looking at before reading the data.
 | Field | Meaning |
 |---|---|
 | `schema_version` | Incremented on any incompatible change to the envelope or a `data` shape. Require the version you understand. |
-| `kind` | `scan` (from `scan` and `export`), `duplicates` or `age`. |
-| `root` | The canonical directory that was scanned. |
-| `scope` | The effective scan configuration: size measure, hard links, symlinks, filesystems, hidden files, excludes, entry limit. |
-| `parameters` | The command's own options: `depth`/`limit` for `scan`, the analysis configuration for `duplicates` and `age`, `null` for `export`. |
+| `tool_version` | The version of `grav` that wrote the report. |
+| `kind` | `scan` (from `scan` and `export`), `top` (`scan --top`), `types` (`scan --by-type`), `duplicates`, `age`, `diff` or `history`. |
+| `root` | The canonical directory that was scanned. For `diff`, the older side's root. |
+| `scope` | The effective scan configuration: size measure, hard links, symlinks, filesystems, hidden files, excludes, entry limit. Absent from `history`, which spans several scans. |
+| `parameters` | The command's own options: `depth`/`limit` for `scan` and `diff`, `count` for `top`, `limit` for `types` and `history`, the analysis configuration (plus `input`, see below) for `duplicates` and `age`, `null` for `export` and `history --all`. |
 | `status` | Whether the results cover everything in scope. See [Completeness](#completeness). |
 | `data` | The command's results, below. |
 
@@ -65,16 +67,41 @@ children were listed, or at the top level for the root.
 
 **`export`** contains the complete tree: every node with `name`, `kind`, `size`
 (aggregated, in the scan's measure), `len` and `blocks` (the entry's own length
-and 512-byte blocks), `timestamps`, `inode` (for multiply linked files),
-`git_status` and `children`, plus `stats` and `warnings`. It is the snapshot
+and 512-byte blocks), `timestamps`, `inode` and `nlink` (the link count; both only
+for multiply linked files, and `nlink` is left out when the count is not
+recorded), `git_status` and `children`, plus `stats` and `warnings`. It is the snapshot
 format; see [Snapshots](#snapshots).
 
 **`duplicates`** contains groups of identical files (`size`, `wasted_bytes`,
 `paths`), sorted by wasted space, with totals computed before `--limit`
-truncation and `groups_omitted`.
+truncation and `groups_omitted`. Files are identical by content and by
+filesystem identity: hard links count once, but clones (APFS, btrfs and XFS
+reflinks) have their own identity, so they are listed as duplicates even though
+deleting one frees no space.
 
 **`age`** contains the age distribution (`buckets`), `stale_directories`, and
-`stale_directory_status`.
+`stale_directory_status`. Files with no recorded modification time (an ncdu dump
+made without `-e`, for one) are counted in `undated_files` and `undated_size`
+(both 0 when absent). They are left out of the buckets, the average and the
+median, and a directory that holds one is never reported as stale.
+
+**`top`** (`scan --top N`) has the `total` and the `files` anywhere below the
+root, largest first, each with a root-relative `path` and `size`. **`types`**
+(`scan --by-type`) has the `total` and `types`, one row per `extension` (`null`
+for files without one) with `files` and `size`, largest first, at most `--limit`
+rows.
+
+**`diff`** has `old` and `new`, each with `root`, `scanned_at`, `snapshot`
+(read from a saved snapshot rather than scanned now), `size` and `files`, then
+`old_size`, `new_size`, `delta` and `entries`. Each entry has a root-relative
+`path`, `depth`, `change` (`added`, `removed` or `changed`), `is_dir`, the
+sizes on each side that exist, and `delta`, largest change first.
+
+**`history`** has `scans`, the recorded scans of one directory (`at`, `apparent`,
+`size`, `files`, `directories`, `top`), each with the `change` in bytes since
+the previous scan measured the same way and the top-level `largest_change`.
+`history --all` has a list of directories with their `scans` count, `first` and
+`last` times and latest `size`.
 
 ## Sizes
 
@@ -132,7 +159,7 @@ the exit status, before treating an empty result as evidence.
 | 1 | The command failed. No report is promised. |
 | 2 | Invalid arguments. |
 | 3 | `--strict` and the results are incomplete. The report is still written. |
-| 130, 143 | Interrupted by SIGINT or SIGTERM (Ctrl-C or Ctrl-Break on Windows). A second signal exits immediately. |
+| 128 + signal | Interrupted: 130 for SIGINT (Ctrl-C, or Ctrl-Break on Windows), 143 for SIGTERM. A second signal exits immediately. |
 
 With `--strict`, a reader closing the pipe early is a failure (status 1),
 because the report was not fully delivered.
@@ -146,6 +173,11 @@ temporary file beside `FILE`, syncs it, and renames it into place; the previous
 file survives any failure up to that rename. A symlink at `FILE` is replaced,
 not followed. On Unix the containing directory is synced afterwards; if that
 fails the error says the export was published but durability is uncertain.
+
+A new export file is readable by its owner alone (mode 0600), because file
+names can be private. Replacing an existing regular file keeps that file's
+permission bits (setuid, setgid and sticky bits excepted), so a shared export
+stays shared; `chmod` a new file to share it.
 
 `--max-entries N` fails the command before any output if the scan reaches more
 than `N` entries below the root, and leaves an existing export untouched. It
@@ -164,14 +196,28 @@ dumps made by `ncdu -o` and by grav 0.3. Because every entry keeps its own
 length and blocks, `-A` and `-l` re-measure a snapshot exactly as a fresh scan
 would. Options that only make sense while walking a filesystem (`-L`,
 `--cross-fs`, `--no-hidden`, `-e`, `-j`, `--git`) are rejected. `duplicates`
-re-reads the files the snapshot names, so it only works where they still exist.
+re-reads the files the snapshot names, because a snapshot holds no contents: it
+only works where those files still exist, and it describes them as they are
+now, not as they were when the snapshot was taken. It says so on stderr, and
+its JSON `parameters` carry `"input": "snapshot"` and `"contents": "live_files"`
+(a directory scan has `"input": "directory"` and no `contents`).
 
 Both readers stream: neither the nesting depth nor the size of a snapshot is
 limited by the stack, and a 300,000-entry snapshot loads in a fraction of the
 time a rescan takes. In ncdu dumps, entries ncdu marked `excluded` are skipped,
 `read_error` entries become warnings, `notreg` entries (symlinks, devices and
 the like) are listed as `other`, and names that are not valid UTF-8 are kept
-byte for byte in both directions.
+byte for byte in both directions. Hard-linked files carry `ino`, `dev`,
+`hlnkc` and `nlink` (the link count, as in ncdu 1.16 and later), which grav
+reads back, so link counts survive an export and an import. Dumps that grav
+writes also carry `grav_target` and `grav_broken` on symlinks and `mode` on
+executable files, so a grav-to-grav round trip keeps symlinks and executable
+bits. Other readers ignore these fields.
+
+Importing is bounded, because a snapshot is untrusted input: by default a file
+may hold 50 million entries and its compressed size is capped in proportion.
+Entries whose names are empty, contain `/` or NUL, or are `.` or `..` are
+rejected as damaged.
 
 ## Compatibility fixtures
 

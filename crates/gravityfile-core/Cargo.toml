@@ -15,6 +15,7 @@ derive_builder.workspace = true
 globset.workspace = true
 etcetera.workspace = true
 serde_json.workspace = true
+stacker.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

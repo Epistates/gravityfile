@@ -14,16 +14,44 @@ use crate::style::paint;
 
 pub fn run(command: &DuplicatesCommand, context: &Context) -> Result<Completeness> {
     let tree = super::scan_tree(&command.scan, context)?;
+    let from_snapshot = super::is_snapshot(&command.scan);
+    if from_snapshot {
+        // A snapshot records names and sizes, not contents.
+        crate::warn(
+            &context.err,
+            "a snapshot holds no file contents; comparing the files now at its paths",
+        );
+        crate::note(
+            &context.err,
+            "results describe those files as they are today, which may differ from the snapshot",
+        );
+    }
     let config = DuplicateConfig::builder()
         .min_size(command.min_size)
         .max_groups(command.limit)
         .build()
         .wrap_err("invalid duplicate-analysis configuration")?;
-    let parameters = serde_json::to_value(&config)?;
+    let mut parameters = serde_json::to_value(&config)?;
+    if let Some(parameters) = parameters.as_object_mut() {
+        // Say where the answer came from, so a report cannot pass for the
+        // snapshot's own contents.
+        parameters.insert(
+            "input".into(),
+            if from_snapshot {
+                "snapshot"
+            } else {
+                "directory"
+            }
+            .into(),
+        );
+        if from_snapshot {
+            parameters.insert("contents".into(), "live_files".into());
+        }
+    }
     let report = DuplicateFinder::with_config(config)
         .map_err(|error| eyre!(error))?
         .find_duplicates(&tree, context.cancel.clone());
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     match command.output.format {
         Format::Json => {
             let mut envelope = ReportEnvelope::new("duplicates", &tree, &report.status, &report);

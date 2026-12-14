@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Widget};
 use strum::IntoEnumIterator;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use gravityfile_core::units::format_age;
 
@@ -14,7 +14,8 @@ use crate::app::App;
 use crate::event::KeyAction;
 use crate::ui::modals::{
     BookmarkListModal, BookmarkPrompt, BulkRenameConfirmModal, CommandPalette, ConflictModal,
-    DeleteConfirmModal, DeletionProgressModal, InputModal, OperationProgressModal, SettingsModal,
+    DeleteConfirmModal, DeleteSummary, DeletionProgressModal, InputModal, MarkedKind,
+    OperationProgressModal, SettingsModal,
 };
 use crate::ui::{
     AppLayout, HelpOverlay, MillerColumns, TreeView, TreemapView, fit_left_to_width, fit_to_width,
@@ -70,6 +71,96 @@ fn duplicate_viewport(
         base += count;
     }
     (visible, offset, total)
+}
+
+/// The spans for one search result's text in `room` columns, with the matched
+/// characters (`matched`, sorted character positions) in `match_style`. A path
+/// too long to fit loses its start, not its file name: the last match stays in
+/// view and an ellipsis marks each end that is cut. Runs of like characters
+/// share a span.
+fn search_row_spans(
+    display: &str,
+    matched: &[usize],
+    room: usize,
+    base: Style,
+    highlight: Style,
+) -> Vec<Span<'static>> {
+    let characters: Vec<(char, usize)> = display
+        .chars()
+        .map(|character| (character, character.width().unwrap_or(0)))
+        .collect();
+    let total: usize = characters.iter().map(|(_, width)| width).sum();
+    let (mut start, mut end) = (0, characters.len());
+    let (mut left, mut right) = (false, false);
+    if total > room {
+        if room == 0 {
+            return Vec::new();
+        }
+        // The first character kept when `end` is the last one shown and the
+        // columns left are `room` less the ellipses.
+        let window_start = |end: usize, columns: usize| {
+            let (mut start, mut columns) = (end, columns);
+            while start > 0 && characters[start - 1].1 <= columns {
+                start -= 1;
+                columns -= characters[start].1;
+            }
+            start
+        };
+        // Keep the tail, where the file name is, unless the last match is
+        // further left than that.
+        let tail = window_start(end, room - 1);
+        match matched.last() {
+            Some(&last) if last < tail => {
+                end = (last + 1).min(characters.len());
+                right = end < characters.len();
+                start = window_start(end, room.saturating_sub(1 + usize::from(right)));
+            }
+            _ => start = tail,
+        }
+        left = start > 0;
+    }
+
+    let mut spans = Vec::new();
+    if left {
+        spans.push(Span::styled("…", base));
+    }
+    let mut run = String::new();
+    let mut run_matched = false;
+    for (position, (character, _)) in characters.iter().enumerate().take(end).skip(start) {
+        let is_match = matched.binary_search(&position).is_ok();
+        if is_match != run_matched && !run.is_empty() {
+            let style = if run_matched { highlight } else { base };
+            spans.push(Span::styled(std::mem::take(&mut run), style));
+        }
+        run_matched = is_match;
+        run.push(*character);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(
+            run,
+            if run_matched { highlight } else { base },
+        ));
+    }
+    if right {
+        spans.push(Span::styled("…", base));
+    }
+    spans
+}
+
+/// A cheap identity for a set of marked paths and the delete mode, so a
+/// dialog built for one selection is not shown for another. Order does not
+/// matter, so the per-path hashes are summed.
+fn marked_fingerprint(
+    marked: &std::collections::HashSet<std::path::PathBuf>,
+    permanent: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let sum = marked.iter().fold(0u64, |sum, path| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    });
+    sum ^ (marked.len() as u64).rotate_left(32) ^ u64::from(permanent)
 }
 
 impl Widget for &App {
@@ -196,8 +287,14 @@ impl App {
                     -1 => "-",
                     _ => "±",
                 };
-                let since: chrono::DateTime<chrono::Local> = baseline.at.into();
-                format!(", {sign}{amount} since {}", since.format("%Y-%m-%d"))
+                let since = jiff::Timestamp::try_from(baseline.at)
+                    .map(|at| {
+                        at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                            .strftime("%Y-%m-%d")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                format!(", {sign}{amount} since {since}")
             } else {
                 String::new()
             };
@@ -222,7 +319,17 @@ impl App {
         let stats_span = Span::styled(stats, self.theme.header);
 
         // Show status message or selection info
-        let status = if let Some((success, msg)) = &self.operation_message {
+        let status = if let Some(pending) = &self.pending_reach {
+            Span::styled(
+                format!(
+                    " ⟳ opening {} (Esc to cancel) ",
+                    gravityfile_core::escape_filename(pending.dir.as_os_str())
+                ),
+                Style::default()
+                    .fg(self.theme.info)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if let Some((success, msg)) = &self.operation_message {
             let color = if *success {
                 self.theme.success
             } else {
@@ -237,18 +344,16 @@ impl App {
             };
             Span::styled(format!(" {} ", msg), Style::default().fg(color))
         } else if !self.marked.is_empty() {
-            let total_size: u64 = self
-                .marked
-                .iter()
-                .filter_map(|p| self.get_path_size(p))
-                .fold(0u64, u64::saturating_add);
+            let total_size = self.marked_total_size();
             Span::styled(
                 format!(
                     " {} selected ({}) ",
                     self.marked.len(),
                     format_size(total_size)
                 ),
-                Style::default().fg(self.theme.ink).bg(self.theme.info),
+                Style::default()
+                    .fg(self.theme.ink_on(self.theme.info))
+                    .bg(self.theme.info),
             )
         } else {
             Span::raw("")
@@ -264,7 +369,9 @@ impl App {
             if !mode_str.is_empty() {
                 Span::styled(
                     format!(" {} {} ", self.clipboard.paths.len(), mode_str),
-                    Style::default().fg(self.theme.ink).bg(self.theme.success),
+                    Style::default()
+                        .fg(self.theme.ink_on(self.theme.success))
+                        .bg(self.theme.success),
                 )
             } else {
                 Span::raw("")
@@ -364,6 +471,9 @@ impl App {
     }
 
     fn render_overlays(&self, area: Rect, footer: Rect, buf: &mut Buffer) {
+        if self.mode != AppMode::ConfirmDelete {
+            self.delete_summary.borrow_mut().take();
+        }
         match self.mode {
             AppMode::Help => {
                 HelpOverlay::new(&self.theme, &self.keymap, self.help_scroll)
@@ -371,9 +481,26 @@ impl App {
                     .render(area, buf);
             }
             AppMode::ConfirmDelete => {
-                let modal =
-                    DeleteConfirmModal::new(&self.theme, &self.marked, |p| self.get_path_size(p));
-                modal.render(area, buf);
+                let permanent = self.delete_mode == gravityfile_ops::DeleteMode::Permanent;
+                let key = marked_fingerprint(&self.marked, permanent);
+                let mut cache = self.delete_summary.borrow_mut();
+                if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                    let summary = DeleteSummary::new(&self.marked, permanent, |path| {
+                        let node = self.tree.as_ref()?.find(path)?;
+                        let kind = if node.kind.is_symlink() {
+                            MarkedKind::Symlink
+                        } else if node.is_dir() {
+                            MarkedKind::Directory
+                        } else {
+                            MarkedKind::File
+                        };
+                        Some((node.size, kind))
+                    });
+                    *cache = Some((key, summary));
+                }
+                if let Some((_, summary)) = cache.as_ref() {
+                    DeleteConfirmModal::new(&self.theme, summary).render(area, buf);
+                }
             }
             AppMode::Deleting => {
                 DeletionProgressModal::new(&self.theme, self.deletion_progress.as_ref())
@@ -564,6 +691,8 @@ impl App {
 
     fn render_explorer(&self, area: Rect, buf: &mut Buffer) {
         let layout = AppLayout::new(area, self.show_details);
+        // Nothing is clickable until a list is drawn.
+        self.list_rows.set(Rect::default());
 
         if let Some((view_node, view_path)) = self.get_view_root_node() {
             match self.layout_mode {
@@ -595,27 +724,25 @@ impl App {
                             .title_style(self.theme.title),
                     );
 
-                    let mut tree_state = self.nav.tree_state.clone();
-                    ratatui::widgets::StatefulWidget::render(
-                        tree_view,
-                        layout.main,
-                        buf,
-                        &mut tree_state,
-                    );
+                    self.list_rows
+                        .set(layout.main.inner(ratatui::layout::Margin::new(1, 1)));
+                    // Drawn from the live state: copying it would copy every
+                    // expanded path each frame.
+                    let offset = tree_view.render_with(layout.main, buf, &self.nav.tree_state);
                     let (_, miller) = self.rendered_offsets.get();
-                    self.rendered_offsets.set((tree_state.offset, miller));
+                    self.rendered_offsets.set((offset, miller));
                 }
                 LayoutMode::Miller => {
-                    // Record the preview column's inner size so the next image
-                    // preview is encoded at the size it will actually occupy.
-                    // Mirrors the 40% third column in `MillerColumns`, less the
-                    // block border and the one-line image header.
-                    let preview_width = layout.main.width * 40 / 100;
+                    // Record the size an image will occupy in the preview column
+                    // (inside its border, below the one-line header) so images
+                    // are encoded for it, and again when it changes.
+                    let column = MillerColumns::preview_column(layout.main);
+                    let inner = Block::default().borders(Borders::ALL).inner(column);
                     self.preview_area.set(Rect::new(
-                        layout.main.right().saturating_sub(preview_width) + 1,
-                        layout.main.y + 2,
-                        preview_width.saturating_sub(2).max(1),
-                        layout.main.height.saturating_sub(3).max(1),
+                        inner.x,
+                        inner.y + 1,
+                        inner.width.max(1),
+                        inner.height.saturating_sub(1).max(1),
                     ));
 
                     let parent_node = self.get_parent_node();
@@ -638,6 +765,10 @@ impl App {
                             view_path.clone(),
                         )));
 
+                    // The rows are the current (middle) column's, inside its border.
+                    let current = MillerColumns::current_column(layout.main);
+                    self.list_rows
+                        .set(current.inner(ratatui::layout::Margin::new(1, 1)));
                     let mut miller_state = self.nav.miller_state.clone();
                     ratatui::widgets::StatefulWidget::render(
                         miller,
@@ -1337,6 +1468,7 @@ impl App {
             ))
             .title_style(self.theme.title);
 
+        self.treemap_area.set(block.inner(area));
         TreemapView::new(
             view_node,
             &view_path,
@@ -1641,7 +1773,7 @@ impl App {
                 .style(Style::default().fg(self.theme.error))
                 .wrap(ratatui::widgets::Wrap { trim: false })
                 .render(results_area, buf);
-        } else if self.search_state.is_searching() {
+        } else if self.search_state.is_searching() && results.is_empty() {
             Paragraph::new("Searching…")
                 .style(Style::default().fg(self.theme.muted))
                 .render(results_area, buf);
@@ -1684,13 +1816,14 @@ impl App {
                 };
 
                 let mut spans: Vec<Span> = vec![Span::styled(prefix, base_style)];
-                for (char_pos, ch) in result.display.chars().enumerate() {
-                    let is_match = result.matched_indices.contains(&char_pos);
-                    spans.push(Span::styled(
-                        ch.to_string(),
-                        if is_match { match_style } else { base_style },
-                    ));
-                }
+                let room = usize::from(results_area.width).saturating_sub(prefix.width());
+                spans.extend(search_row_spans(
+                    &result.display,
+                    &result.matched_indices,
+                    room,
+                    base_style,
+                    match_style,
+                ));
 
                 Line::from(spans).render(
                     Rect::new(results_area.x, results_area.y + row, results_area.width, 1),
@@ -1698,15 +1831,28 @@ impl App {
                 );
             }
 
-            if results.len() > max_visible {
-                let count_str = format!("[{}/{}]", selected + 1, results.len());
+            // The list is cut off at a fixed number of matches; say so, and
+            // say when the list shown is still for the previous keystroke.
+            let total = if self.search_state.results_capped() {
+                format!("{}+", results.len())
+            } else {
+                results.len().to_string()
+            };
+            let searching = self.search_state.is_searching();
+            if results.len() > max_visible || searching || self.search_state.results_capped() {
+                let count_str = if searching {
+                    format!("searching… [{}/{total}]", selected + 1)
+                } else {
+                    format!("[{}/{total}]", selected + 1)
+                };
+                let width = count_str.width().min(usize::from(results_area.width)) as u16;
                 Line::from(count_str)
                     .style(Style::default().fg(self.theme.muted))
                     .render(
                         Rect::new(
-                            results_area.x + results_area.width.saturating_sub(10),
+                            results_area.x + results_area.width - width,
                             results_area.y + results_area.height - 1,
-                            10,
+                            width,
                             1,
                         ),
                         buf,
@@ -1766,5 +1912,70 @@ mod duplicate_viewport_tests {
         assert_eq!(offset, 999_977);
         assert_eq!(total, 1_000_001);
         assert_eq!(rows.last(), Some(&(0, 1_000_000)));
+    }
+}
+
+#[cfg(test)]
+mod search_row_tests {
+    use ratatui::style::{Color, Style};
+    use unicode_width::UnicodeWidthStr;
+
+    use super::search_row_spans;
+
+    const BASE: Style = Style::new();
+
+    fn highlight() -> Style {
+        Style::new().fg(Color::Yellow)
+    }
+
+    fn text(spans: &[ratatui::text::Span<'_>]) -> String {
+        spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    fn marked(spans: &[ratatui::text::Span<'_>]) -> String {
+        spans
+            .iter()
+            .filter(|span| span.style == highlight())
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn a_row_that_fits_is_shown_whole_with_its_matches_in_runs() {
+        let spans = search_row_spans("src/main.rs", &[0, 1, 4, 5], 40, BASE, highlight());
+        assert_eq!(text(&spans), "src/main.rs");
+        assert_eq!(marked(&spans), "srma");
+        assert_eq!(spans.len(), 4, "runs share spans: {spans:?}");
+    }
+
+    #[test]
+    fn a_long_path_loses_its_start_and_keeps_the_file_name() {
+        let display = "very/deeply/nested/directory/structure/that/goes/on/and/on/target.rs";
+        let last = display.chars().count();
+        let spans = search_row_spans(display, &[last - 9, last - 8], 30, BASE, highlight());
+        let shown = text(&spans);
+        assert!(shown.starts_with('…'), "{shown}");
+        assert!(shown.ends_with("target.rs"), "{shown}");
+        assert!(shown.width() <= 30, "{shown}");
+        assert_eq!(marked(&spans), "ta");
+    }
+
+    #[test]
+    fn the_last_match_stays_in_view_even_when_it_is_far_from_the_end() {
+        let display = format!("needle/{}/tail.rs", "x".repeat(60));
+        let spans = search_row_spans(&display, &[0, 1, 2], 20, BASE, highlight());
+        let shown = text(&spans);
+        assert!(shown.contains("nee") || marked(&spans) == "nee", "{shown}");
+        assert!(shown.width() <= 20, "{shown}");
+        assert!(shown.ends_with('…'), "{shown}");
+    }
+
+    #[test]
+    fn wide_characters_are_measured_in_columns() {
+        let display = "日本語日本語日本語日本語/ファイル.rs";
+        for room in 0..40 {
+            let shown = text(&search_row_spans(display, &[], room, BASE, highlight()));
+            assert!(shown.width() <= room, "{room}: {shown}");
+        }
     }
 }

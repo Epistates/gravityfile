@@ -142,6 +142,7 @@ impl CommandAction {
             self,
             Self::Refresh
                 | Self::Paste
+                | Self::Cut
                 | Self::Delete
                 | Self::Rename(_)
                 | Self::CreateFile(_)
@@ -520,6 +521,9 @@ impl App {
                 self.paste_clipboard();
             }
             CommandAction::Delete => {
+                // These marks were made by hand, or by an earlier `d` whose
+                // prompt is gone; either way a decline must not clear them.
+                self.delete_auto_marked = false;
                 if !self.marked.is_empty() {
                     self.mode = AppMode::ConfirmDelete;
                 }
@@ -586,9 +590,7 @@ impl App {
             }
             CommandAction::DeleteBookmark(key) => {
                 self.user_settings.bookmarks.remove(key);
-                if let Err(error) = self.user_settings.save() {
-                    self.error = Some(format!("Failed to save bookmarks: {error}"));
-                }
+                self.save_bookmarks();
             }
             CommandAction::BulkRename => {
                 self.start_bulk_rename();

@@ -64,14 +64,31 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// Split a query into its facets and the remaining search text.
-    pub fn parse(query: &str) -> (Self, String) {
+    /// Split a query into its facets and the remaining search text, with the
+    /// spacing of what remains kept as typed (it matters in a regex).
+    ///
+    /// `short_names` allows the one-letter forms `t:` and `e:`. A pattern in a
+    /// mode where those could be part of the text turns them off and keeps
+    /// `type:`, `ext:`, `size` and `age`.
+    pub fn parse(query: &str, short_names: bool) -> (Self, String) {
         let mut filter = Self::default();
-        let text: Vec<&str> = query
-            .split_whitespace()
-            .filter(|token| !filter.apply(token))
-            .collect();
-        (filter, text.join(" "))
+        let mut text = String::with_capacity(query.len());
+        let mut rest = query;
+        while !rest.is_empty() {
+            let token_start = rest.len() - rest.trim_start().len();
+            let (space, tail) = rest.split_at(token_start);
+            let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let (token, after) = tail.split_at(token_end);
+            rest = after;
+            if token.is_empty() || filter.apply(token, short_names) {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push_str(space);
+            }
+            text.push_str(token);
+        }
+        (filter, text)
     }
 
     /// Whether the query had any facets.
@@ -80,7 +97,7 @@ impl Filter {
     }
 
     /// Apply `token` if it is a facet; false leaves it as search text.
-    fn apply(&mut self, token: &str) -> bool {
+    fn apply(&mut self, token: &str, short_names: bool) -> bool {
         if let Some((key, values)) = token.split_once(':') {
             let values: Vec<String> = values
                 .split(',')
@@ -88,7 +105,7 @@ impl Filter {
                 .map(str::to_lowercase)
                 .collect();
             match key {
-                "type" | "t" => {
+                "type" | "t" if short_names || key == "type" => {
                     let kinds: Option<Vec<EntryKind>> = values
                         .iter()
                         .map(|value| match value.as_str() {
@@ -103,11 +120,13 @@ impl Filter {
                         _ => return false,
                     }
                 }
-                "ext" | "e" if !values.is_empty() => self.extensions.extend(
-                    values
-                        .into_iter()
-                        .map(|value| value.trim_start_matches('.').to_string()),
-                ),
+                "ext" | "e" if !values.is_empty() && (short_names || key == "ext") => {
+                    self.extensions.extend(
+                        values
+                            .into_iter()
+                            .map(|value| value.trim_start_matches('.').to_string()),
+                    )
+                }
                 _ => return false,
             }
             return true;
@@ -132,16 +151,20 @@ impl Filter {
                 let Ok(bytes) = parse_size(value) else {
                     return false;
                 };
+                // Several bounds on one side intersect: the tighter one wins.
                 if greater {
-                    self.min_size = Some(if inclusive {
+                    let min = if inclusive {
                         bytes
                     } else {
                         bytes.saturating_add(1)
-                    });
-                } else if inclusive {
-                    self.max_size = Some(bytes);
-                } else if let Some(below) = bytes.checked_sub(1) {
-                    self.max_size = Some(below);
+                    };
+                    self.min_size = Some(self.min_size.map_or(min, |old| old.max(min)));
+                } else if let Some(max) = if inclusive {
+                    Some(bytes)
+                } else {
+                    bytes.checked_sub(1)
+                } {
+                    self.max_size = Some(self.max_size.map_or(max, |old| old.min(max)));
                 } else {
                     // Nothing is smaller than zero bytes.
                     self.min_size = Some(1);
@@ -151,10 +174,25 @@ impl Filter {
                 let Ok(age) = parse_age(value) else {
                     return false;
                 };
+                // Bounds are kept inclusive; a strict one is nudged by the
+                // smallest step so that the bound itself is excluded.
                 if greater {
-                    self.older_than = Some(age);
+                    let older = if inclusive {
+                        age
+                    } else {
+                        age.saturating_add(Duration::from_nanos(1))
+                    };
+                    self.older_than = Some(self.older_than.map_or(older, |old| old.max(older)));
+                } else if let Some(newer) = if inclusive {
+                    Some(age)
                 } else {
-                    self.newer_than = Some(age);
+                    age.checked_sub(Duration::from_nanos(1))
+                } {
+                    self.newer_than = Some(self.newer_than.map_or(newer, |old| old.min(newer)));
+                } else {
+                    // Nothing is newer than the instant itself.
+                    self.older_than = Some(Duration::from_nanos(1));
+                    self.newer_than = Some(Duration::ZERO);
                 }
             }
             return true;
@@ -182,11 +220,19 @@ impl Filter {
             return false;
         }
         if !self.extensions.is_empty() {
-            let extension = Path::new(&entry.display)
-                .extension()
-                .map(|extension| extension.to_string_lossy().to_lowercase());
+            // Match the end of the file name, so `tar.gz` finds `a.tar.gz`
+            // (the extension alone would be just `gz`). A name that is only
+            // a dot and the extension is a hidden file without one.
+            let name = Path::new(&entry.display)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             if entry.is_dir()
-                || !extension.is_some_and(|extension| self.extensions.contains(&extension))
+                || !self.extensions.iter().any(|extension| {
+                    name.len() > extension.len() + 1
+                        && name.ends_with(extension.as_str())
+                        && name[..name.len() - extension.len()].ends_with('.')
+                })
             {
                 return false;
             }
@@ -217,10 +263,15 @@ mod tests {
 
     #[test]
     fn facets_are_removed_and_the_rest_is_text() {
-        let (filter, text) = Filter::parse("cache size>100mb  age>30d type:f ext:.Log,tmp build");
+        let (filter, text) =
+            Filter::parse("cache size>100mb  age>30d type:f ext:.Log,tmp build", true);
         assert_eq!(text, "cache build");
         assert_eq!(filter.min_size, Some(100_000_001), "strictly larger");
-        assert_eq!(filter.older_than, Some(DAY * 30));
+        assert_eq!(
+            filter.older_than,
+            Some(DAY * 30 + Duration::from_nanos(1)),
+            "strictly older"
+        );
         assert_eq!(filter.kinds, [EntryKind::File]);
         assert_eq!(filter.extensions, ["log", "tmp"]);
     }
@@ -235,7 +286,7 @@ mod tests {
             "colour:red",
             "size=5",
         ] {
-            let (filter, text) = Filter::parse(query);
+            let (filter, text) = Filter::parse(query, true);
             assert!(filter.is_empty(), "{query}");
             assert_eq!(text, query);
         }
@@ -243,7 +294,7 @@ mod tests {
 
     #[test]
     fn entries_must_pass_every_facet() {
-        let (filter, _) = Filter::parse("size>=1kb size<1mb age<10d type:f ext:log");
+        let (filter, _) = Filter::parse("size>=1kb size<1mb age<10d type:f ext:log", true);
         assert!(filter.matches(&entry("a/b.log", EntryKind::File, 5_000, 3), now()));
         assert!(filter.matches(&entry("a/b.LOG", EntryKind::File, 1_000, 3), now()));
         for rejected in [
@@ -260,9 +311,70 @@ mod tests {
 
     #[test]
     fn a_future_modification_time_is_brand_new() {
-        let (filter, _) = Filter::parse("age<1d");
+        let (filter, _) = Filter::parse("age<1d", true);
         let mut future = entry("x", EntryKind::File, 1, 0);
         future.modified = now() + DAY;
         assert!(filter.matches(&future, now()));
+    }
+
+    #[test]
+    fn spacing_in_the_search_text_is_kept() {
+        let (filter, text) = Filter::parse("  a  b\tc size>1kb   d  ", true);
+        assert!(!filter.is_empty());
+        assert_eq!(text, "a  b\tc   d");
+        let (_, text) = Filter::parse("a  +  b", true);
+        assert_eq!(text, "a  +  b");
+    }
+
+    #[test]
+    fn short_names_can_be_left_to_the_pattern() {
+        for query in ["t:f", "e:log"] {
+            let (filter, text) = Filter::parse(query, false);
+            assert!(filter.is_empty(), "{query}");
+            assert_eq!(text, query);
+            assert!(!Filter::parse(query, true).0.is_empty(), "{query}");
+        }
+        let (filter, text) = Filter::parse("type:f ext:log size>1", false);
+        assert_eq!(text, "");
+        assert!(!filter.is_empty());
+    }
+
+    #[test]
+    fn repeated_bounds_intersect() {
+        let (filter, _) = Filter::parse("size>1mb size>10mb size<100mb size<50mb", true);
+        assert_eq!(filter.min_size, Some(10_000_001));
+        assert_eq!(filter.max_size, Some(49_999_999));
+        let (filter, _) = Filter::parse("age>30d age>7d age<90d age<60d", true);
+        assert_eq!(filter.older_than, Some(DAY * 30 + Duration::from_nanos(1)));
+        assert_eq!(filter.newer_than, Some(DAY * 60 - Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn age_bounds_are_strict_unless_inclusive() {
+        let at_bound = entry("x", EntryKind::File, 1, 30);
+        for (query, passes) in [
+            ("age>30d", false),
+            ("age>=30d", true),
+            ("age<30d", false),
+            ("age<=30d", true),
+        ] {
+            let (filter, _) = Filter::parse(query, true);
+            assert_eq!(filter.matches(&at_bound, now()), passes, "{query}");
+        }
+    }
+
+    #[test]
+    fn compound_extensions_match_the_end_of_the_name() {
+        let (filter, _) = Filter::parse("ext:tar.gz", true);
+        assert!(filter.matches(&entry("backups/a.tar.gz", EntryKind::File, 1, 1), now()));
+        assert!(filter.matches(&entry("a.TAR.GZ", EntryKind::File, 1, 1), now()));
+        for rejected in ["a.gz", "a.tgz", "atar.gz", ".tar.gz", "tar.gz/a.txt"] {
+            assert!(
+                !filter.matches(&entry(rejected, EntryKind::File, 1, 1), now()),
+                "{rejected}"
+            );
+        }
+        let (plain, _) = Filter::parse("ext:gz", true);
+        assert!(plain.matches(&entry("a.tar.gz", EntryKind::File, 1, 1), now()));
     }
 }
