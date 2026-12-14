@@ -1,5 +1,6 @@
 # Policy for the fuzz crate, which has its own lockfile: the main policy plus
-# what only it needs (path dependencies without versions, libFuzzer's NCSA).
+# what only it needs (path dependencies without versions, and an NCSA
+# exception for libfuzzer-sys alone).
 [graph]
 all-features = true
 
@@ -22,11 +23,17 @@ allow = [
     "CC0-1.0",
     "MIT",
     "MPL-2.0",
-    "NCSA",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
     "bzip2-1.0.6",
+]
+
+# libFuzzer's sources are NCSA-licensed (libfuzzer-sys is
+# "(MIT OR Apache-2.0) AND NCSA"). Allow NCSA for that one crate only, so no
+# other dependency can bring it in.
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
 ]
 
 [bans]
