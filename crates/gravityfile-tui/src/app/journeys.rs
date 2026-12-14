@@ -1150,6 +1150,124 @@ async fn cancelling_a_tab_switch_to_an_unlisted_place_shows_the_scan_root() {
     assert!(harness.app.get_view_root_node().is_some());
 }
 
+/// Deliver background results as the run loop does until `done` holds.
+async fn deliver_until(harness: &mut Harness, done: impl Fn(&super::App) -> bool) {
+    while !done(&harness.app) {
+        let background = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.app.next_background(),
+        )
+        .await
+        .expect("a background task stopped making progress");
+        harness.app.handle_background(background);
+    }
+    harness.draw();
+}
+
+/// A scan of the fixture root that the test finishes by hand, running on
+/// tab 1 while tab 2 sits outside the scanned tree. Returns the sender that
+/// completes it, its token, and the tab 2 directory.
+async fn running_scan_with_a_tab_outside(
+    harness: &mut Harness,
+) -> (
+    tokio::sync::mpsc::Sender<super::ScanResult>,
+    tokio_util::sync::CancellationToken,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
+    let (outside, far) = outside_dir("far.txt");
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    harness.app.scan_rx = Some(receiver);
+    harness.app.scan_progress = Some(gravityfile_scan::ScanProgress::new());
+    let token = harness.app.scan_token.clone();
+    harness.press_unsettled("<c-t>").await;
+    harness.app.nav.view_root = far.clone();
+    harness.press_unsettled("1").await;
+    assert_eq!(harness.app.nav.view_root, harness.root());
+    (sender, token, outside, far)
+}
+
+#[tokio::test]
+async fn switching_to_a_tab_outside_the_scan_keeps_the_other_tabs_scan_running() {
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let finished = harness.scan_of_fixture();
+    let (sender, token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert!(harness.screen().contains("far.txt"));
+    // The scan is still running, for a tree that is not shown, so the
+    // header does not claim this one is being scanned.
+    assert!(!token.is_cancelled());
+    assert_eq!(harness.app.parked_scans.len(), 1);
+    assert_eq!(harness.app.parked_scans[0].root, root);
+    assert!(harness.app.scan_progress.is_none());
+    assert!(harness.app.scan_rx.is_none());
+    assert!(!harness.screen().contains("scanning"));
+
+    // When it finishes, its result is kept rather than replacing this tree.
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.parked_scans.is_empty()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert!(harness.screen().contains("Scan of"), "{}", harness.screen());
+    assert!(
+        harness
+            .app
+            .scanned_cache
+            .as_ref()
+            .unwrap()
+            .contains_key(&root)
+    );
+
+    // Going back to tab 1 shows that finished scan at once.
+    harness.press_unsettled("1").await;
+    assert!(harness.app.pending_reach.is_none());
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    assert!(harness.app.has_full_scan);
+    assert!(harness.screen().contains("copy-a.bin"));
+}
+
+#[tokio::test]
+async fn coming_back_to_a_tab_whose_scan_is_still_running_resumes_it() {
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let finished = harness.scan_of_fixture();
+    let (sender, token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert_eq!(harness.app.parked_scans.len(), 1);
+
+    // No finished scan to show yet: tab 1's directory is listed again, and
+    // the scan that never stopped is what the header shows.
+    harness.app.scanned_cache.as_mut().unwrap().clear();
+    harness.press_unsettled("1").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    assert!(harness.app.parked_scans.is_empty());
+    assert!(harness.app.scan_rx.is_some() && harness.app.scan_progress.is_some());
+    assert!(!token.is_cancelled());
+    assert!(
+        harness.screen().contains("scanning"),
+        "{}",
+        harness.screen()
+    );
+
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.scan_rx.is_none()).await;
+    assert!(harness.app.has_full_scan);
+    assert!(harness.app.scan_progress.is_none());
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+}
+
 #[tokio::test]
 async fn the_saved_default_layout_is_used_at_startup() {
     let settings = UserSettings {

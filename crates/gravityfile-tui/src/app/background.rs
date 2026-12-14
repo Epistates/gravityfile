@@ -2,15 +2,17 @@
 //! partial refreshes and the channels the loop selects over.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::Poll;
 
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use gravityfile_scan::ScanProgress;
 
-use super::state::{AppMode, ScanResult, View};
+use super::constants::MAX_PARKED_SCANS;
+use super::state::{AppMode, ParkedScan, ScanResult, View};
 use super::{App, Background, deletion, scanning, state};
 use crate::ui::TreeState;
 
@@ -25,6 +27,7 @@ impl App {
             || self.refresh_rx.is_some()
             || !self.listings.is_empty()
             || self.resolves_in_flight > 0
+            || !self.parked_scans.is_empty()
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -53,6 +56,7 @@ impl App {
             }, if self.refresh_rx.is_some() => Background::Refresh(refreshed),
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
             resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
+            (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
@@ -72,6 +76,7 @@ impl App {
                 | Background::Operation(Some(
                     ScanResult::OperationProgress(_) | ScanResult::DeletionProgress(_)
                 ))
+                | Background::Parked(_, Some(ScanResult::Progress(_)))
         );
         match background {
             Background::Scan(Some(result)) | Background::Operation(Some(result)) => {
@@ -101,6 +106,7 @@ impl App {
                 self.history_baseline = previous.flatten();
             }
             // The App holds a sender, so the channel never closes.
+            Background::Parked(root, result) => self.handle_parked_scan(&root, result),
             Background::Resolved(resolved) => {
                 self.resolves_in_flight = self.resolves_in_flight.saturating_sub(1);
                 if let Some(resolved) = resolved {
@@ -294,6 +300,96 @@ impl App {
             let _ = sender.send(previous);
         });
         self.history_rx = Some(receiver);
+    }
+
+    /// Set the running scan aside because the tree it belongs to is being
+    /// replaced by one rooted at `new_root`, so another tab's scan is not
+    /// lost by looking at a different place. Returns whether the scan of
+    /// `new_root` was already running and is running again for the new tree.
+    /// An analysis belongs to the tree it was derived from, so it is stopped.
+    pub(super) fn move_scan_aside(&mut self, new_root: &Path) -> bool {
+        let resumed = self
+            .parked_scans
+            .iter()
+            .position(|parked| parked.root == new_root)
+            .map(|index| self.parked_scans.remove(index));
+        if let Some(rx) = self
+            .scan_rx
+            .take_if(|_| self.scan_progress.is_some() && !self.analyzing)
+        {
+            let token = std::mem::replace(&mut self.scan_token, CancellationToken::new());
+            self.scan_progress = None;
+            self.parked_scans.retain(|parked| {
+                let same = parked.root == self.path;
+                if same {
+                    parked.token.cancel();
+                }
+                !same
+            });
+            self.parked_scans.push(ParkedScan {
+                root: self.path.clone(),
+                rx,
+                token,
+            });
+            while self.parked_scans.len() > MAX_PARKED_SCANS {
+                let oldest = self.parked_scans.remove(0);
+                oldest.token.cancel();
+                self.operation_message = Some((
+                    false,
+                    format!(
+                        "Stopped the scan of {}: too many scans in the background",
+                        gravityfile_core::escape_filename(oldest.root.as_os_str())
+                    ),
+                ));
+            }
+        } else {
+            self.cancel_scan();
+        }
+        let Some(resumed) = resumed else {
+            return false;
+        };
+        self.scan_rx = Some(resumed.rx);
+        self.scan_token = resumed.token;
+        self.scan_progress = Some(ScanProgress::new());
+        true
+    }
+
+    /// A scan for a tree that is not shown reported. Its progress is not
+    /// shown; its result is kept for when its directory is shown again.
+    fn handle_parked_scan(&mut self, root: &Path, result: Option<ScanResult>) {
+        let name = gravityfile_core::escape_filename(root.as_os_str());
+        match result {
+            Some(ScanResult::Progress(_)) => {}
+            Some(ScanResult::ScanComplete(Ok(tree))) => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.fire(gravityfile_plugin::Hook::OnScanComplete {
+                    path: tree.root_path.clone(),
+                    total_files: tree.stats.total_files,
+                    total_dirs: tree.stats.total_dirs,
+                    total_size: tree.stats.total_size,
+                });
+                if let Some(cache) = &mut self.scanned_cache {
+                    cache.insert(tree.root_path.clone(), Arc::new(*tree));
+                }
+                self.operation_message = Some((
+                    true,
+                    format!("Scan of {name} finished; it shows when you go back"),
+                ));
+            }
+            Some(ScanResult::ScanComplete(Err(error))) => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.fire(gravityfile_plugin::Hook::OnScanError {
+                    path: root.to_path_buf(),
+                    error: error.to_string(),
+                });
+                self.operation_message = Some((false, format!("Scan of {name} failed: {error}")));
+            }
+            Some(_) | None => {
+                self.parked_scans.retain(|parked| parked.root != root);
+                self.operation_message =
+                    Some((false, format!("Scan of {name} ended without a result")));
+            }
+        }
     }
 
     /// Stop the running scan or analysis, whose tree is being replaced.
@@ -841,4 +937,18 @@ fn patch_stats(
         stats.max_depth = stats.max_depth.max(after.depth);
     }
     true
+}
+
+/// The next message from any of the scans set aside, with the root of the
+/// one that sent it. Pending while there are none.
+async fn next_parked(parked: &mut [ParkedScan]) -> (PathBuf, Option<ScanResult>) {
+    std::future::poll_fn(|cx| {
+        for scan in parked.iter_mut() {
+            if let Poll::Ready(result) = scan.rx.poll_recv(cx) {
+                return Poll::Ready((scan.root.clone(), result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }

@@ -92,6 +92,8 @@ enum Background {
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
     Resolved(Option<state::Resolved>),
+    /// A scan for a tree that is not shown, by its root.
+    Parked(PathBuf, Option<ScanResult>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
     PluginsLoaded(Option<plugins::PluginsLoad>),
@@ -261,6 +263,8 @@ pub struct App {
     resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
     /// Resolutions started and not yet reported, answered or not.
     resolves_in_flight: usize,
+    /// Scans carrying on for trees that are not shown.
+    parked_scans: Vec<state::ParkedScan>,
     /// The navigation waiting on the filesystem, if any.
     pending_reach: Option<state::PendingReach>,
     /// The id of the latest navigation request.
@@ -501,6 +505,7 @@ impl App {
             resolve_tx,
             resolve_rx,
             resolves_in_flight: 0,
+            parked_scans: Vec::new(),
             pending_reach: None,
             reach_seq: 0,
             cached_parent_tree: None,
@@ -684,6 +689,9 @@ impl App {
             .await;
 
         self.scan_token.cancel();
+        for parked in &self.parked_scans {
+            parked.token.cancel();
+        }
         self.op_token.cancel();
         self.cancel_archive_operation();
 

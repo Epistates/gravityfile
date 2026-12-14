@@ -584,13 +584,6 @@ impl App {
         root
     }
 
-    /// Stop the scan for the tree being replaced by one rooted at `new_root`.
-    /// Returns whether a scan of `new_root` is already running.
-    fn move_scan_aside(&mut self, _new_root: &Path) -> bool {
-        self.cancel_scan();
-        false
-    }
-
     /// Resolve `work` (which turns what the user typed into a directory)
     /// on the blocking pool, then go there. Like a listing, it is pending
     /// until it answers, and a newer navigation or Esc replaces it.

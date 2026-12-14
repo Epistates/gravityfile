@@ -436,6 +436,15 @@ pub struct Listed {
     pub result: Result<Box<FileTree>, String>,
 }
 
+/// A full scan still running for a tree that is no longer shown, such as
+/// another tab's directory. It carries on, and its result is kept for when
+/// that directory is shown again.
+pub struct ParkedScan {
+    pub root: PathBuf,
+    pub rx: tokio::sync::mpsc::Receiver<ScanResult>,
+    pub token: tokio_util::sync::CancellationToken,
+}
+
 /// A path resolved off the UI thread, for the navigation request `id`.
 pub struct Resolved {
     pub id: u64,
