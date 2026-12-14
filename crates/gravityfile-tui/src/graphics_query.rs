@@ -73,6 +73,15 @@ fn read_responses(
     fd: std::os::fd::RawFd,
     timeout: std::time::Duration,
 ) -> std::io::Result<Vec<ratatui_image::picker::cap_parser::Response>> {
+    read_responses_with_grace(fd, timeout, LATE_REPLY_GRACE)
+}
+
+#[cfg(unix)]
+fn read_responses_with_grace(
+    fd: std::os::fd::RawFd,
+    timeout: std::time::Duration,
+    grace: std::time::Duration,
+) -> std::io::Result<Vec<ratatui_image::picker::cap_parser::Response>> {
     use ratatui_image::picker::cap_parser::{Parser, Response};
     use std::io::{Error, ErrorKind};
     let started = std::time::Instant::now();
@@ -87,7 +96,7 @@ fn read_responses(
                 Some(remaining) => remaining,
                 None if !graced => {
                     graced = true;
-                    timeout += LATE_REPLY_GRACE;
+                    timeout += grace;
                     continue;
                 }
                 None => {
@@ -182,7 +191,14 @@ mod tests {
             peer.write_all(b"\x1b[6;20;10t\x1b[0n").unwrap();
             peer
         });
-        let responses = read_responses(input.as_raw_fd(), Duration::from_millis(10)).unwrap();
+        // A grace far longer than the delay keeps this about the late reply
+        // being read, not about how soon a busy machine runs the writer.
+        let responses = read_responses_with_grace(
+            input.as_raw_fd(),
+            Duration::from_millis(10),
+            Duration::from_secs(10),
+        )
+        .unwrap();
         assert!(!responses.is_empty());
         let mut peer = writer.join().unwrap();
         // Nothing of the reply is left behind to be read as keys.
@@ -190,6 +206,12 @@ mod tests {
         let mut key = [0];
         input.read_exact(&mut key).unwrap();
         assert_eq!(&key, b"k");
+    }
+
+    #[test]
+    fn the_grace_for_a_late_reply_is_short_but_not_instant() {
+        assert!(LATE_REPLY_GRACE >= Duration::from_millis(50));
+        assert!(LATE_REPLY_GRACE <= Duration::from_millis(500));
     }
 
     #[test]
