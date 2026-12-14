@@ -379,8 +379,7 @@ fn open_with_system(path: &Path, openers: &FileOpeners, confirmed: bool) -> Open
                 gravityfile_core::escape_filename(path.file_name().unwrap_or(path.as_os_str()))
             ));
         }
-        // Use the `open` crate for cross-platform system open
-        match open::that_detached(path) {
+        match launch_with_system(path) {
             Ok(()) => OpenResult::Opened,
             Err(e) => OpenResult::Error(format!("Failed to open with system: {e}")),
         }
@@ -388,6 +387,29 @@ fn open_with_system(path: &Path, openers: &FileOpeners, confirmed: bool) -> Open
         // Custom command
         custom_command(opener, path)
     }
+}
+
+/// Hand a file to the system's default application (the `open` crate, which
+/// works across platforms).
+#[cfg(not(test))]
+fn launch_with_system(path: &Path) -> std::io::Result<()> {
+    open::that_detached(path)
+}
+
+/// Tests never launch the real system opener: it would hand their fixture
+/// files to whichever app claims them, and on macOS Archive Utility pops up
+/// on the developer's screen for every `.bin`. The path is recorded instead.
+#[cfg(test)]
+fn launch_with_system(path: &Path) -> std::io::Result<()> {
+    SYSTEM_OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Files the system opener was asked to open on this thread.
+    static SYSTEM_OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Check if a command exists in PATH using the `which` crate (no subprocess).
@@ -511,6 +533,23 @@ mod tests {
                 "{file}"
             );
         }
+    }
+
+    #[test]
+    fn other_files_go_to_the_system_opener_which_tests_only_record() {
+        let openers = FileOpeners::default();
+        let config = opensesame::EditorConfig::default();
+        SYSTEM_OPENED.with(|opened| opened.borrow_mut().clear());
+        assert!(matches!(
+            open_file(Path::new("copy-b.bin"), &openers, &config, false),
+            OpenResult::Opened
+        ));
+        SYSTEM_OPENED.with(|opened| {
+            assert_eq!(
+                *opened.borrow(),
+                [std::path::absolute("copy-b.bin").unwrap()]
+            );
+        });
     }
 
     #[test]
