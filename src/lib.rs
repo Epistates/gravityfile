@@ -278,7 +278,7 @@ fn parse_failure(error: &clap::Error) -> ExitCode {
 
 /// `error: ...` on stderr, with the cause chain on one escaped line.
 fn report_error(error: &color_eyre::Report, styles: &Styles) {
-    let _ = write_error(error, styles, &mut std::io::stderr().lock());
+    let _ = write_error(error, styles, &mut anstream::stderr().lock());
 }
 
 fn write_error(
@@ -300,7 +300,7 @@ fn write_error(
 /// not replace the command's outcome.
 pub(crate) fn warn(styles: &Styles, message: &str) {
     let _ = writeln!(
-        std::io::stderr().lock(),
+        anstream::stderr().lock(),
         "{} {}",
         paint(styles.warning, "warning:"),
         terminal::escape(message)
@@ -310,7 +310,7 @@ pub(crate) fn warn(styles: &Styles, message: &str) {
 /// An indented note on stderr, following a warning or reporting progress.
 pub(crate) fn note(styles: &Styles, message: &str) {
     let _ = writeln!(
-        std::io::stderr().lock(),
+        anstream::stderr().lock(),
         "  {}",
         paint(styles.dim, terminal::escape(message))
     );

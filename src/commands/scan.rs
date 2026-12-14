@@ -28,7 +28,7 @@ pub fn run(command: &ScanCommand, context: &Context) -> Result<Completeness> {
         super::history::record(&tree)?;
     }
     let status = scan_status(&tree);
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     let interrupted = || eyre!("operation interrupted");
     if let Some(count) = command.top {
         let files = gravityfile_analyze::largest_files(&tree, count, &context.cancel)
