@@ -55,6 +55,7 @@ impl App {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
             results = self.hook_rx.recv(), if self.hooks_in_flight > 0 => Background::Hooks(results),
+            loaded = self.plugins_rx.recv(), if self.plugins_loading => Background::PluginsLoaded(loaded),
             else => std::future::pending().await,
         }
     }
@@ -92,6 +93,7 @@ impl App {
                 self.apply_refresh(refreshed.unwrap_or_default());
             }
             Background::Hooks(results) => self.finish_hook(results.unwrap_or_default()),
+            Background::PluginsLoaded(load) => self.finish_plugin_load(load.unwrap_or_default()),
             Background::History(previous) => {
                 self.history_rx = None;
                 self.history_baseline = previous.flatten();

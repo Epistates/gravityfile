@@ -189,6 +189,26 @@ impl App {
         self.pending_deletion = Some(paths_with_sizes);
     }
 
+    /// Fail closed: a guard plugin that vetoes, errors, times out or is gone
+    /// blocks the deletion, and the reason is shown. Returns whether it did.
+    pub(super) fn guards_block_deletion(
+        &mut self,
+        results: &[gravityfile_plugin::HookResult],
+    ) -> bool {
+        let verdict = gravityfile_plugin::GuardVerdict::of(results);
+        if !verdict.is_blocked() {
+            return false;
+        }
+        self.deletion_progress = None;
+        self.mode = AppMode::Normal;
+        let reason = verdict
+            .explanation()
+            .unwrap_or_else(|| "a plugin blocked it".to_string());
+        self.deletion_message = Some((false, format!("Deletion cancelled: {reason}")));
+        self.needs_redraw = true;
+        true
+    }
+
     /// Run the `on_delete_start` plugin veto check for staged items, then either
     /// start the background deletion or abort it if a plugin prevented the default.
     pub(super) async fn finalize_deletion(&mut self, items: Vec<(PathBuf, u64)>) {
@@ -206,12 +226,7 @@ impl App {
             })
             .await;
 
-        if gravityfile_plugin::PluginManager::any_prevent_default(&results) {
-            // A plugin vetoed the deletion — roll back the optimistic UI state.
-            self.deletion_progress = None;
-            self.mode = AppMode::Normal;
-            self.deletion_message = Some((false, "Deletion cancelled by plugin".to_string()));
-            self.needs_redraw = true;
+        if self.guards_block_deletion(&results) {
             return;
         }
 

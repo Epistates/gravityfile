@@ -10,6 +10,18 @@ use tokio::sync::mpsc;
 
 use super::App;
 
+/// How the background plugin load ended.
+#[derive(Debug, Default)]
+pub(super) struct PluginsLoad {
+    /// At least one plugin is running.
+    pub any: bool,
+    /// One line per plugin that could not be loaded.
+    pub problems: Vec<String>,
+}
+
+/// Observer hooks held while plugins load, at most this many.
+const PENDING_HOOK_LIMIT: usize = 64;
+
 /// Reports a fired hook's results when its task ends, with none if it ended
 /// without any (a panic), so the count of hooks in flight always comes back
 /// down.
@@ -34,29 +46,58 @@ impl Drop for HookReport {
 }
 
 impl App {
-    /// Start the plugin runtimes and load the installed plugins, reporting
-    /// any that could not be loaded.
+    /// Start loading the installed plugins in the background and return at
+    /// once. Hooks fired meanwhile wait for the load: observers are replayed
+    /// when it ends, and `on_delete_start` waits for it, so a delete is never
+    /// let through just because its guard was still loading.
     pub(super) async fn init_plugins(&mut self) {
         let Some(pm) = self.plugin_manager.clone() else {
             return;
         };
-        let mut pm = pm.write().await;
-        let mut problems = Vec::new();
-        if let Err(error) = pm.init_runtimes() {
-            tracing::warn!(%error, "Plugin runtime init error");
-            problems.push(error.to_string());
-        }
-        if let Err(error) = pm.discover_plugins().await {
-            tracing::warn!(%error, "Plugin discovery error");
-            problems.push(error.to_string());
-        }
-        self.plugins_loaded = pm.plugins().next().is_some();
-        if !problems.is_empty() {
+        // Take the lock before spawning so nothing can read the manager
+        // between here and the load.
+        let mut manager = pm.write_owned().await;
+        let sender = self.plugins_tx.clone();
+        self.plugins_loading = true;
+        tokio::spawn(async move {
+            let mut problems = Vec::new();
+            if let Err(error) = manager.init_runtimes() {
+                tracing::warn!(%error, "Plugin runtime init error");
+                problems.push(error.to_string());
+            }
+            match manager.discover().await {
+                Ok(discovery) => {
+                    problems.extend(discovery.failed.iter().map(|failure| failure.summary()));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Plugin discovery error");
+                    problems.push(error.to_string());
+                }
+            }
+            let any = manager.plugins().next().is_some();
+            drop(manager);
+            let _ = sender.send(PluginsLoad { any, problems });
+        });
+    }
+
+    /// The background load finished: say what failed and replay the hooks
+    /// that were fired while it ran.
+    pub(super) fn finish_plugin_load(&mut self, load: PluginsLoad) {
+        self.plugins_loading = false;
+        self.plugins_loaded = load.any;
+        if !load.problems.is_empty() {
             self.operation_message = Some((
                 false,
-                format!("Plugins could not all be loaded: {}", problems.join("; ")),
+                format!(
+                    "Plugins could not all be loaded: {}",
+                    load.problems.join("; ")
+                ),
             ));
         }
+        for hook in std::mem::take(&mut self.pending_hooks) {
+            self.fire(hook);
+        }
+        self.needs_redraw = true;
     }
 
     /// What every hook is told: where the explorer is, its theme, and the
@@ -91,9 +132,18 @@ impl App {
 
     /// Fire an observer hook without waiting for it.
     pub(super) fn fire(&mut self, hook: Hook) {
-        let Some(pm) = self.plugin_manager.clone().filter(|_| self.plugins_loaded) else {
+        let Some(pm) = self.plugin_manager.clone() else {
             return;
         };
+        if self.plugins_loading {
+            if self.pending_hooks.len() < PENDING_HOOK_LIMIT {
+                self.pending_hooks.push(hook);
+            }
+            return;
+        }
+        if !self.plugins_loaded {
+            return;
+        }
         let context = self.hook_context();
         let report = HookReport {
             sender: self.hook_tx.clone(),
@@ -108,7 +158,12 @@ impl App {
     /// Fire a hook and wait for every plugin's answer, showing what they
     /// report. For hooks whose result the explorer acts on.
     pub(super) async fn dispatch_and_wait(&mut self, hook: Hook) -> Vec<HookResult> {
-        let Some(pm) = self.plugin_manager.clone().filter(|_| self.plugins_loaded) else {
+        // While plugins load, the read below waits for the load to finish.
+        let Some(pm) = self
+            .plugin_manager
+            .clone()
+            .filter(|_| self.plugins_loading || self.plugins_loaded)
+        else {
             return Vec::new();
         };
         let context = self.hook_context();

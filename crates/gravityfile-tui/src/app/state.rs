@@ -900,6 +900,9 @@ pub struct UserSettings {
     /// Directory bookmarks.
     #[serde(default = "Bookmarks::with_defaults")]
     pub bookmarks: Bookmarks,
+    /// Plugin switches: turn plugins off, or tune their limits.
+    #[serde(default)]
+    pub plugins: gravityfile_plugin::PluginSettings,
     /// Render image files in the preview pane using the terminal's graphics
     /// protocol.
     ///
@@ -935,6 +938,7 @@ impl Default for UserSettings {
             openers: FileOpeners::default(),
             editor: opensesame::EditorConfig::default(),
             bookmarks: Bookmarks::with_defaults(),
+            plugins: gravityfile_plugin::PluginSettings::default(),
             image_previews: true,
             theme: default_theme(),
             record_history: true,

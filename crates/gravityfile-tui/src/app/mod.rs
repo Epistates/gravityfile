@@ -93,6 +93,7 @@ enum Background {
     Listed(Option<state::Listed>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
+    PluginsLoaded(Option<plugins::PluginsLoad>),
 }
 
 /// Main application state.
@@ -275,6 +276,13 @@ pub struct App {
     plugin_manager: Option<Arc<RwLock<gravityfile_plugin::PluginManager>>>,
     /// Whether any plugin is loaded; hooks are not fired otherwise.
     plugins_loaded: bool,
+    /// Plugins are being loaded in the background; hooks wait for them.
+    plugins_loading: bool,
+    plugins_tx: mpsc::UnboundedSender<plugins::PluginsLoad>,
+    plugins_rx: mpsc::UnboundedReceiver<plugins::PluginsLoad>,
+    /// Observer hooks fired while plugins were still loading, replayed once
+    /// they are.
+    pending_hooks: Vec<gravityfile_plugin::Hook>,
     /// Fired hooks report their results here.
     hook_tx: mpsc::UnboundedSender<Vec<gravityfile_plugin::HookResult>>,
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
@@ -359,8 +367,9 @@ impl App {
         // Initialize plugin manager and register runtimes. Scope the plugin
         // filesystem API to the scan root so hook plugins can read scanned files
         // without being granted access to the whole filesystem.
-        let plugin_config =
-            gravityfile_plugin::PluginConfig::default().with_fs_read_roots(vec![path.clone()]);
+        let plugin_config = gravityfile_plugin::PluginConfig::default()
+            .with_fs_read_roots(vec![path.clone()])
+            .with_settings(&user_settings.plugins);
         let mut pm_inner = gravityfile_plugin::PluginManager::new(plugin_config);
         if let Some(executable) = &config.plugin_worker_executable
             && let Err(error) = gravityfile_plugin::ProcessRuntime::new(executable.clone())
@@ -372,6 +381,7 @@ impl App {
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
+        let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
         // Unit tests must never write to the user's real history.
         let history_file = (!cfg!(test) && !is_snapshot && user_settings.record_history)
             .then(gravityfile_core::paths::Dirs::discover)
@@ -477,6 +487,10 @@ impl App {
             visual_state: None,
             plugin_manager: Some(plugin_manager),
             plugins_loaded: false,
+            plugins_loading: false,
+            plugins_tx,
+            plugins_rx,
+            pending_hooks: Vec::new(),
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
@@ -3916,6 +3930,49 @@ mod tests {
             assert_eq!(app.undo_log.len(), 1);
             app.cancel_scan();
         }
+    }
+
+    #[tokio::test]
+    async fn hooks_fired_while_plugins_load_wait_and_are_replayed() {
+        let (_dir, mut app) = scanned_app();
+        app.plugins_loading = true;
+        app.fire(gravityfile_plugin::Hook::OnStartup);
+        assert_eq!(app.hooks_in_flight, 0);
+        assert_eq!(app.pending_hooks.len(), 1);
+
+        app.finish_plugin_load(plugins::PluginsLoad {
+            any: false,
+            problems: vec!["broken: no plugin.toml".into()],
+        });
+        assert!(!app.plugins_loading);
+        assert!(app.pending_hooks.is_empty());
+        let (ok, message) = app.operation_message.clone().expect("a load report");
+        assert!(!ok);
+        assert!(message.contains("broken: no plugin.toml"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_vetoes_or_fails_blocks_the_deletion() {
+        use gravityfile_plugin::HookResult;
+        let (_dir, mut app) = scanned_app();
+
+        let mut vetoed = HookResult::ok();
+        vetoed.plugin = Some("keep".into());
+        vetoed.prevent_default = true;
+        let mut failed = HookResult::ok();
+        failed.plugin = Some("guard".into());
+        failed.error = Some("timed out".into());
+
+        assert!(!app.guards_block_deletion(&[HookResult::ok()]));
+        assert!(app.guards_block_deletion(&[vetoed]));
+        assert!(app.deletion_message.as_ref().unwrap().1.contains("keep"));
+        assert!(app.guards_block_deletion(&[failed]));
+        let (ok, message) = app.deletion_message.clone().unwrap();
+        assert!(!ok);
+        assert!(
+            message.contains("guard") && message.contains("timed out"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
