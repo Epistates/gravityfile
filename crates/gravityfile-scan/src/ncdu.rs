@@ -44,7 +44,8 @@ const SKIPPED_STRING: usize = 1 << 20;
 /// executable bits the tree knows of. Symbolic links are `notreg`, as ncdu
 /// marks them, with their target and whether it is missing in `grav_target`
 /// and `grav_broken`, which ncdu ignores and this reader restores them from.
-/// `nlink` is not written: a tree keeps no link counts.
+/// A multiply linked file also carries its link count in `nlink`, which ncdu
+/// 1.16 and later write and read the same way.
 pub fn write(tree: &FileTree, out: &mut dyn Write) -> io::Result<()> {
     let timestamp = tree
         .scanned_at
@@ -113,6 +114,9 @@ fn write_info(
             ",\"dev\":{},\"ino\":{},\"hlnkc\":true",
             identity.device, identity.inode
         )?;
+        if node.nlink > 1 {
+            write!(out, ",\"nlink\":{}", node.nlink)?;
+        }
     }
     if matches!(node.kind, NodeKind::Symlink { .. } | NodeKind::Other) {
         out.write_all(b",\"notreg\":true")?;
@@ -612,6 +616,9 @@ impl<R: BufRead> Parser<R> {
             && let Some(inode) = info.ino
         {
             node.inode = Some(InodeInfo::new(inode, info.dev.unwrap_or(dev)));
+            if info.nlink > 1 {
+                node.nlink = u32::try_from(info.nlink).unwrap_or(u32::MAX);
+            }
         }
         Ok(node)
     }
@@ -942,6 +949,80 @@ mod tests {
             .scan(&config, tokio_util::sync::CancellationToken::new())
             .unwrap();
         (temp, tree)
+    }
+
+    #[test]
+    fn link_counts_are_read_and_written_as_ncdu_does() {
+        let tree = import(SAMPLE, false);
+        let sub = child(&tree.root, "sub");
+        assert_eq!(child(sub, "linked").nlink, 2);
+        assert_eq!(child(&tree.root, "linked-too").nlink, 2);
+        assert_eq!(child(&tree.root, "a.bin").nlink, 0, "absent means one link");
+
+        let mut dump = Vec::new();
+        write(&tree, &mut dump).unwrap();
+        let text = String::from_utf8(dump.clone()).unwrap();
+        assert_eq!(text.matches(r#""nlink":2"#).count(), 2, "{text}");
+        assert_eq!(
+            text.matches("nlink").count(),
+            2,
+            "only linked files: {text}"
+        );
+        let restored = read(dump.as_slice(), &ImportOptions::default()).unwrap();
+        assert_eq!(child(child(&restored.root, "sub"), "linked").nlink, 2);
+        assert_eq!(child(&restored.root, "linked-too").nlink, 2);
+        assert_eq!(child(&restored.root, "a.bin").nlink, 0);
+        assert_eq!(restored.root.size, tree.root.size);
+
+        // A count of one is no link at all, even with nothing else to say so.
+        let single = import(
+            r#"[1,2,{},[{"name":"/d","asize":0,"dsize":0},{"name":"f","asize":1,"dsize":512,"ino":3,"nlink":1}]]"#,
+            false,
+        );
+        assert_eq!(child(&single.root, "f").nlink, 0);
+        assert!(child(&single.root, "f").inode.is_none());
+        // A count beyond u32 saturates instead of wrapping.
+        let huge = import(
+            r#"[1,2,{},[{"name":"/d","asize":0,"dsize":0},{"name":"f","asize":1,"dsize":512,"ino":3,"nlink":99999999999}]]"#,
+            false,
+        );
+        assert_eq!(child(&huge.root, "f").nlink, u32::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scanned_hard_link_keeps_its_link_count_through_ncdu_and_json() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("a"), vec![1u8; 5000]).unwrap();
+        std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+        std::fs::hard_link(root.join("a"), root.join("c")).unwrap();
+        std::fs::write(root.join("solo"), "x").unwrap();
+        let tree = crate::JwalkScanner::new()
+            .scan(
+                &ScanConfig::new(root),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap();
+        for name in ["a", "b", "c"] {
+            assert_eq!(child(&tree.root, name).nlink, 3, "{name}");
+        }
+        assert_eq!(child(&tree.root, "solo").nlink, 0);
+
+        let mut dump = Vec::new();
+        write(&tree, &mut dump).unwrap();
+        let restored = read(dump.as_slice(), &ImportOptions::default()).unwrap();
+        for name in ["a", "b", "c"] {
+            assert_eq!(child(&restored.root, name).nlink, 3, "{name}");
+        }
+        assert_eq!(child(&restored.root, "solo").nlink, 0);
+        assert_eq!(restored.root.size, tree.root.size);
+
+        let json = serde_json::to_string(&tree.root).unwrap();
+        assert_eq!(json.matches(r#""nlink":3"#).count(), 3, "{json}");
+        assert_eq!(json.matches("nlink").count(), 3, "{json}");
+        let back: FileNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(child(&back, "b").nlink, 3);
     }
 
     #[cfg(unix)]

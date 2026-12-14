@@ -67,8 +67,9 @@ children were listed, or at the top level for the root.
 
 **`export`** contains the complete tree: every node with `name`, `kind`, `size`
 (aggregated, in the scan's measure), `len` and `blocks` (the entry's own length
-and 512-byte blocks), `timestamps`, `inode` (for multiply linked files),
-`git_status` and `children`, plus `stats` and `warnings`. It is the snapshot
+and 512-byte blocks), `timestamps`, `inode` and `nlink` (the link count; both only
+for multiply linked files, and `nlink` is left out when the count is not
+recorded), `git_status` and `children`, plus `stats` and `warnings`. It is the snapshot
 format; see [Snapshots](#snapshots).
 
 **`duplicates`** contains groups of identical files (`size`, `wasted_bytes`,
@@ -206,10 +207,12 @@ limited by the stack, and a 300,000-entry snapshot loads in a fraction of the
 time a rescan takes. In ncdu dumps, entries ncdu marked `excluded` are skipped,
 `read_error` entries become warnings, `notreg` entries (symlinks, devices and
 the like) are listed as `other`, and names that are not valid UTF-8 are kept
-byte for byte in both directions. Dumps that grav writes also carry
-`grav_target` and `grav_broken` on symlinks and `mode` on every entry, so a
-grav-to-grav round trip keeps symlinks and executable bits. Other readers ignore
-these fields.
+byte for byte in both directions. Hard-linked files carry `ino`, `dev`,
+`hlnkc` and `nlink` (the link count, as in ncdu 1.16 and later), which grav
+reads back, so link counts survive an export and an import. Dumps that grav
+writes also carry `grav_target` and `grav_broken` on symlinks and `mode` on
+executable files, so a grav-to-grav round trip keeps symlinks and executable
+bits. Other readers ignore these fields.
 
 Importing is bounded, because a snapshot is untrusted input: by default a file
 may hold 50 million entries and its compressed size is capped in proportion.

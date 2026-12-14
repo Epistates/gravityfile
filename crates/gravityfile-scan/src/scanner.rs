@@ -242,6 +242,9 @@ impl Entry {
         let linked = self.nlink > 1 && !self.is_dir();
         let aliased = config.follow_symlinks && !matches!(self.kind, EntryKind::Symlink { .. });
         node.inode = self.identity.filter(|_| linked || aliased);
+        if linked {
+            node.nlink = u32::try_from(self.nlink).unwrap_or(u32::MAX);
+        }
         node
     }
 

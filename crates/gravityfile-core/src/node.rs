@@ -245,6 +245,12 @@ pub struct FileNode {
     /// symlink, since any of them may be reached through an alias too.
     pub inode: Option<InodeInfo>,
 
+    /// Hard-link count of a multiply linked file (at least 2), as `st_nlink`
+    /// reported it; 0 for anything else, including snapshots that predate it.
+    /// Not serialized when 0, so single-link entries encode as before.
+    #[serde(default, skip_serializing_if = "is_unrecorded")]
+    pub nlink: u32,
+
     /// Git status for this file/directory.
     #[serde(default)]
     pub git_status: Option<GitStatus>,
@@ -252,6 +258,10 @@ pub struct FileNode {
     /// Children nodes (directories only), sorted by size descending.
     #[serde(serialize_with = "serialize_children")]
     pub children: Vec<FileNode>,
+}
+
+fn is_unrecorded(nlink: &u32) -> bool {
+    *nlink == 0
 }
 
 /// Serialize children on a stack that grows as needed, so serializing a tree
@@ -284,6 +294,8 @@ pub(crate) struct StoredFileNode {
     pub(crate) timestamps: Timestamps,
     pub(crate) inode: Option<InodeInfo>,
     #[serde(default)]
+    pub(crate) nlink: u32,
+    #[serde(default)]
     pub(crate) git_status: Option<GitStatus>,
     pub(crate) children: Vec<FileNode>,
 }
@@ -299,6 +311,7 @@ impl From<StoredFileNode> for FileNode {
             blocks,
             timestamps,
             inode,
+            nlink,
             git_status,
             children,
         } = stored;
@@ -319,6 +332,7 @@ impl From<StoredFileNode> for FileNode {
             blocks,
             timestamps,
             inode,
+            nlink,
             git_status,
             children,
         }
@@ -336,6 +350,7 @@ impl fmt::Debug for FileNode {
             .field("blocks", &self.blocks)
             .field("timestamps", &self.timestamps)
             .field("inode", &self.inode)
+            .field("nlink", &self.nlink)
             .field("git_status", &self.git_status)
             .field("child_count", &self.children.len())
             .finish()
@@ -376,6 +391,7 @@ impl Clone for FileNode {
                 blocks,
                 timestamps,
                 inode,
+                nlink,
                 git_status,
                 children: _,
             } = node;
@@ -388,6 +404,7 @@ impl Clone for FileNode {
                 blocks: *blocks,
                 timestamps: *timestamps,
                 inode: *inode,
+                nlink: *nlink,
                 git_status: *git_status,
                 children: Vec::new(),
             }
@@ -491,6 +508,7 @@ impl FileNode {
             blocks,
             timestamps,
             inode: None,
+            nlink: 0,
             git_status: None,
             children: Vec::new(),
         }
@@ -1165,7 +1183,7 @@ mod tests {
             blocks: 0,
             timestamps: Timestamps::with_modified(now),
             inode: None,
-
+            nlink: 0,
             git_status: None,
             children: Vec::new(),
         };

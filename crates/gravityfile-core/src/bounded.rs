@@ -174,6 +174,7 @@ const NODE_FIELDS: &[&str] = &[
     "blocks",
     "timestamps",
     "inode",
+    "nlink",
     "git_status",
     "children",
 ];
@@ -189,6 +190,7 @@ enum NodeField {
     Blocks,
     Timestamps,
     Inode,
+    Nlink,
     GitStatus,
     Children,
     #[serde(other)]
@@ -229,6 +231,7 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
         let mut blocks = None;
         let mut timestamps: Option<Timestamps> = None;
         let mut inode: Option<Option<InodeInfo>> = None;
+        let mut nlink: Option<u32> = None;
         let mut git_status: Option<Option<GitStatus>> = None;
         let mut children: Option<Vec<FileNode>> = None;
         while let Some(field) = map.next_key::<NodeField>()? {
@@ -241,6 +244,7 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
                 NodeField::Blocks => put(&mut blocks, "blocks", map.next_value()?)?,
                 NodeField::Timestamps => put(&mut timestamps, "timestamps", map.next_value()?)?,
                 NodeField::Inode => put(&mut inode, "inode", map.next_value()?)?,
+                NodeField::Nlink => put(&mut nlink, "nlink", map.next_value()?)?,
                 NodeField::GitStatus => put(&mut git_status, "git_status", map.next_value()?)?,
                 NodeField::Children => put(
                     &mut children,
@@ -261,6 +265,7 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
             blocks: need(blocks, "blocks")?,
             timestamps: need(timestamps, "timestamps")?,
             inode: inode.flatten(),
+            nlink: nlink.unwrap_or(0),
             git_status: git_status.flatten(),
             children: need(children, "children")?,
         }
@@ -356,5 +361,35 @@ mod tests {
         let (result, budget) = read(&json.replace("\"size\":10,", ""), 1_000_000);
         assert!(result.is_err());
         assert!(!budget.exceeded());
+    }
+
+    #[test]
+    fn link_counts_survive_a_bounded_read_and_old_documents_read_as_unrecorded() {
+        let mut root = FileNode::new_directory("r", Timestamps::unknown());
+        let mut linked = FileNode::new_file("l", 1, 1, Timestamps::unknown(), false);
+        linked.nlink = 4;
+        root.children.push(linked);
+        root.children
+            .push(FileNode::new_file("s", 1, 1, Timestamps::unknown(), false));
+        let tree = FileTree::new(
+            root,
+            "/r".into(),
+            ScanConfig::new("/r"),
+            TreeStats::new(),
+            std::time::Duration::ZERO,
+            Vec::new(),
+        );
+        let json = serde_json::to_string(&tree).unwrap();
+        assert_eq!(json.matches("nlink").count(), 1, "only the linked file");
+        let (read_back, _) = read(&json, 10);
+        let read_back = read_back.unwrap();
+        let counts: Vec<u32> = read_back.root.children.iter().map(|n| n.nlink).collect();
+        assert_eq!(counts.iter().copied().max(), Some(4));
+        assert_eq!(counts.iter().filter(|&&n| n == 0).count(), 1);
+        // A document from before the field existed has none.
+        let old = json.replace(r#""nlink":4,"#, "");
+        assert_ne!(old, json);
+        let (old, _) = read(&old, 10);
+        assert!(old.unwrap().root.children.iter().all(|n| n.nlink == 0));
     }
 }
