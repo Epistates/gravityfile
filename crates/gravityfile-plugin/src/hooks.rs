@@ -374,6 +374,66 @@ pub struct HookResult {
     pub plugin: Option<String>,
 }
 
+/// What the plugins asked of the host, for a hook that can veto an action
+/// ([`Hook::can_veto`]).
+///
+/// A veto that fails open is no veto: a plugin that errors, times out, is
+/// stopped or is not asked at all has not agreed to the action. Hosts that
+/// gate an action on plugins use this instead of reading `prevent_default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// Every plugin consulted answered, and none objected.
+    Allowed,
+    /// A plugin returned `prevent_default`.
+    Vetoed {
+        /// The plugin that did.
+        plugin: Option<String>,
+    },
+    /// A plugin could not give an answer.
+    Failed {
+        /// The plugin that failed.
+        plugin: Option<String>,
+        /// Why, for the person who must decide what to do.
+        reason: String,
+    },
+}
+
+impl GuardVerdict {
+    /// The verdict on `results` from [`PluginManager::dispatch_hook`](crate::PluginManager::dispatch_hook).
+    /// An explicit veto wins over a failure; otherwise the first failure does.
+    pub fn of(results: &[HookResult]) -> Self {
+        if let Some(vetoed) = results.iter().find(|result| result.prevent_default) {
+            return Self::Vetoed {
+                plugin: vetoed.plugin.clone(),
+            };
+        }
+        match results.iter().find(|result| result.error.is_some()) {
+            Some(failed) => Self::Failed {
+                plugin: failed.plugin.clone(),
+                reason: failed.error.clone().unwrap_or_default(),
+            },
+            None => Self::Allowed,
+        }
+    }
+
+    /// Whether the host must not go ahead without asking the person.
+    pub fn is_blocked(&self) -> bool {
+        !matches!(self, Self::Allowed)
+    }
+
+    /// A sentence saying why the action is blocked, or `None` if it is not.
+    pub fn explanation(&self) -> Option<String> {
+        let name = |plugin: &Option<String>| plugin.clone().unwrap_or_else(|| "a plugin".into());
+        match self {
+            Self::Allowed => None,
+            Self::Vetoed { plugin } => Some(format!("{} refused", name(plugin))),
+            Self::Failed { plugin, reason } => {
+                Some(format!("{} could not be asked: {reason}", name(plugin)))
+            }
+        }
+    }
+}
+
 impl HookResult {
     /// Create a successful result.
     pub fn ok() -> Self {

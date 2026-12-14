@@ -279,6 +279,103 @@ pub struct PluginManager {
 
     /// Next manager-global plugin handle ID.
     next_handle: usize,
+
+    /// Plugins the last discovery could not load.
+    failures: Vec<LoadFailure>,
+}
+
+/// A plugin that was found but could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    /// The plugin directory or script.
+    pub path: std::path::PathBuf,
+    /// The plugin's name, when it could be determined.
+    pub plugin: Option<String>,
+    /// Why it failed.
+    pub error: String,
+}
+
+impl LoadFailure {
+    fn new(path: &Path, error: &PluginError) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            plugin: None,
+            error: error.to_string(),
+        }
+    }
+
+    /// A one-line description for a status line, such as
+    /// `guard: Failed to load plugin 'guard': ...`.
+    pub fn summary(&self) -> String {
+        let name = self.plugin.clone().unwrap_or_else(|| {
+            self.path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        });
+        format!("{name}: {}", self.error)
+    }
+}
+
+/// What a discovery found.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    /// The plugins that loaded, in load order.
+    pub loaded: Vec<LoadedPlugin>,
+    /// The plugins that could not.
+    pub failed: Vec<LoadFailure>,
+}
+
+/// A plugin ready to hand to its runtime.
+struct Prepared {
+    metadata: PluginMetadata,
+    entry_file: std::path::PathBuf,
+    sandbox: SandboxConfig,
+}
+
+/// Why a plugin was not loaded.
+enum Refusal {
+    /// The configuration turns it off; not a failure.
+    Disabled(String),
+    Failed(PluginError),
+}
+
+impl From<PluginError> for Refusal {
+    fn from(error: PluginError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Refusal {
+    fn into_error(self) -> PluginError {
+        match self {
+            Self::Disabled(name) => PluginError::ConfigError {
+                message: format!("Plugin '{name}' is disabled"),
+            },
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// Whether version `current` is at least `minimum`. Both are dotted numbers
+/// such as `0.4` or `1.2.3`; a pre-release or build suffix is ignored.
+fn version_at_least(current: &str, minimum: &str) -> PluginResult<bool> {
+    fn parse(text: &str) -> Option<[u64; 3]> {
+        let core = text.trim().trim_start_matches('v');
+        let core = core.split(['-', '+']).next()?;
+        let mut parts = [0u64; 3];
+        let mut count = 0;
+        for part in core.split('.') {
+            *parts.get_mut(count)? = part.parse().ok()?;
+            count += 1;
+        }
+        (count > 0).then_some(parts)
+    }
+    match (parse(current), parse(minimum)) {
+        (Some(current), Some(minimum)) => Ok(current >= minimum),
+        _ => Err(PluginError::ConfigError {
+            message: format!("'{minimum}' is not a version such as 0.4 or 1.2.3"),
+        }),
+    }
 }
 
 impl PluginManager {
@@ -312,6 +409,7 @@ impl PluginManager {
             plugins: IndexMap::new(),
             config,
             next_handle: 0,
+            failures: Vec::new(),
         }
     }
 
@@ -367,112 +465,323 @@ impl PluginManager {
     }
 
     /// Discover and load plugins from the plugin directory.
+    ///
+    /// Plugins that fail to load are logged and left out. Use
+    /// [`discover`](Self::discover) to learn which failed and why.
     pub async fn discover_plugins(&mut self) -> PluginResult<Vec<LoadedPlugin>> {
+        Ok(self.discover().await?.loaded)
+    }
+
+    /// Discover and load the plugins in the plugin directory, reporting each
+    /// that could not be loaded.
+    ///
+    /// A plugin is a directory with a `plugin.toml`, or a single `.lua` file
+    /// named for the plugin. Hidden entries, other files and plugins turned off
+    /// in the configuration are ignored. Loading does not block the executor:
+    /// the runtimes load plugins on blocking threads. The failures are also
+    /// kept for [`load_failures`](Self::load_failures).
+    pub async fn discover(&mut self) -> PluginResult<Discovery> {
+        let mut found = Discovery::default();
         // Respect the global enable switch — when off, the subsystem does nothing.
         if !self.config.enabled {
             tracing::debug!("Plugin system disabled; skipping discovery");
-            return Ok(vec![]);
+            return Ok(found);
         }
 
         let plugin_dir = self.config.plugin_dir.clone();
         match std::fs::metadata(&plugin_dir) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
             Err(error) => return Err(error.into()),
         }
 
-        let mut loaded = vec![];
-
-        // Read plugin directories
         let mut paths = std::fs::read_dir(&plugin_dir)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         paths.sort();
 
         for path in paths {
-            if !path.is_dir() {
+            let hidden = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            let is_plugin_file = path.is_file() && self.runtime_for_file(&path).is_some();
+            if hidden || !(path.is_dir() || is_plugin_file) {
                 continue;
             }
-
-            // Look for plugin.toml
-            let toml_path = path.join("plugin.toml");
-            if !toml_path.exists() {
-                continue;
-            }
-
             // Explicit loading is the single policy and publication path.
             // Discovery differs only in continuing after an individual failure.
-            match self.load_plugin(&path) {
-                Ok(plugin) => loaded.push(plugin),
-                Err(error) => tracing::warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "Skipping plugin that could not be loaded"
-                ),
+            match self.load_prepared_async(&path).await {
+                Ok(plugin) => found.loaded.push(plugin),
+                Err(Refusal::Disabled(_)) => {
+                    tracing::debug!(path = %path.display(), "Skipping disabled plugin");
+                }
+                Err(Refusal::Failed(error)) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "Skipping plugin that could not be loaded"
+                    );
+                    found.failed.push(LoadFailure::new(&path, &error));
+                }
             }
         }
 
-        Ok(loaded)
+        self.check_dependencies(&mut found);
+        self.failures = found.failed.clone();
+        Ok(found)
     }
 
-    /// Load a single plugin from a path.
-    pub fn load_plugin(&mut self, path: &Path) -> PluginResult<LoadedPlugin> {
+    /// Unload plugins whose declared dependencies did not load, until every
+    /// remaining plugin has its dependencies.
+    fn check_dependencies(&mut self, found: &mut Discovery) {
+        loop {
+            let loaded: Vec<&str> = self.plugins.values().map(|p| p.id.as_str()).collect();
+            let Some(unmet) = found.loaded.iter().find_map(|plugin| {
+                plugin
+                    .metadata
+                    .dependencies
+                    .iter()
+                    .find(|dependency| !loaded.contains(&dependency.as_str()))
+                    .map(|dependency| (plugin.handle, dependency.clone()))
+            }) else {
+                return;
+            };
+            let (handle, dependency) = unmet;
+            let _ = self.unload_plugin(handle);
+            if let Some(index) = found.loaded.iter().position(|p| p.handle == handle) {
+                let plugin = found.loaded.remove(index);
+                found.failed.push(LoadFailure {
+                    path: plugin.path,
+                    plugin: Some(plugin.id.clone()),
+                    error: format!(
+                        "plugin '{}' needs plugin '{dependency}', which is not loaded",
+                        plugin.id
+                    ),
+                });
+            }
+        }
+    }
+
+    /// The plugins that could not be loaded in the last [`discover`](Self::discover).
+    pub fn load_failures(&self) -> &[LoadFailure] {
+        &self.failures
+    }
+
+    fn runtime_for_file(&self, path: &Path) -> Option<&str> {
+        let extension = format!(".{}", path.extension()?.to_str()?);
+        self.runtimes
+            .iter()
+            .find(|(_, runtime)| runtime.file_extensions().contains(&extension.as_str()))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Everything about loading the plugin at `path` that does not run its code:
+    /// its manifest, the policy that applies to it, its runtime and its limits.
+    fn prepare(&self, path: &Path) -> Result<Prepared, Refusal> {
         if !self.config.enabled {
             return Err(PluginError::ConfigError {
                 message: "Plugin system is disabled".into(),
-            });
-        }
-        // Parse metadata
-        let toml_path = path.join("plugin.toml");
-        let metadata = read_plugin_manifest(&toml_path)?;
-
-        // Validate plugin name
-        Self::validate_plugin_name(&metadata.name)?;
-        self.validate_load_policy(&metadata.name)?;
-
-        // Find runtime
-        let runtime = self.runtimes.get_mut(&metadata.runtime).ok_or_else(|| {
-            PluginError::RuntimeNotAvailable {
-                runtime: metadata.runtime.clone(),
             }
-        })?;
+            .into());
+        }
+        let (metadata, entry_file) = if path.is_file() {
+            // A bare script is a plugin named for its file, with default settings.
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let runtime = self
+                .runtime_for_file(path)
+                .ok_or_else(|| PluginError::ConfigError {
+                    message: format!("No plugin runtime handles '{}'", path.display()),
+                })?;
+            let metadata = PluginMetadata {
+                name,
+                runtime: runtime.to_string(),
+                entry: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                permissions: crate::config::PluginPermissions::unspecified(),
+                ..PluginMetadata::default()
+            };
+            (metadata, path.to_path_buf())
+        } else {
+            let metadata =
+                read_plugin_manifest(&path.join("plugin.toml")).map_err(|error| match error {
+                    PluginError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                        PluginError::ConfigError {
+                            message: format!("'{}' has no plugin.toml", path.display()),
+                        }
+                    }
+                    other => other,
+                })?;
+            let entry_file = path.join(&metadata.entry);
+            (metadata, entry_file)
+        };
 
-        // Verify entry point stays within the plugin directory (path traversal guard)
-        let entry_file = path.join(&metadata.entry);
-        let canonical_plugin_dir = dunce::canonicalize(path).map_err(PluginError::Io)?;
-        let canonical_entry = dunce::canonicalize(&entry_file).map_err(PluginError::Io)?;
-        if !canonical_entry.starts_with(&canonical_plugin_dir) {
+        Self::validate_plugin_name(&metadata.name)?;
+        if self.config.is_disabled(&metadata.name) {
+            return Err(Refusal::Disabled(metadata.name));
+        }
+        self.validate_load_policy(&metadata.name)?;
+        if let Some(min) = &metadata.min_version
+            && !version_at_least(env!("CARGO_PKG_VERSION"), min)?
+        {
             return Err(PluginError::ConfigError {
                 message: format!(
-                    "Plugin '{}': entry point '{}' escapes the plugin directory",
-                    metadata.name, metadata.entry
+                    "Plugin '{}' needs gravityfile {min} or newer; this is {}",
+                    metadata.name,
+                    env!("CARGO_PKG_VERSION")
                 ),
-            });
+            }
+            .into());
+        }
+        if !self.runtimes.contains_key(&metadata.runtime) {
+            return Err(PluginError::RuntimeNotAvailable {
+                runtime: metadata.runtime.clone(),
+            }
+            .into());
         }
 
-        // Load plugin (runtime-local handle).
-        let runtime_handle = runtime.load_plugin(&metadata.name, &entry_file)?;
+        // Verify the entry point stays within the plugin directory (path
+        // traversal guard). A bare script is its own entry.
+        if path.is_dir() {
+            let canonical_plugin_dir = dunce::canonicalize(path).map_err(PluginError::Io)?;
+            let canonical_entry = dunce::canonicalize(&entry_file).map_err(PluginError::Io)?;
+            if !canonical_entry.starts_with(&canonical_plugin_dir) {
+                return Err(PluginError::ConfigError {
+                    message: format!(
+                        "Plugin '{}': entry point '{}' escapes the plugin directory",
+                        metadata.name, metadata.entry
+                    ),
+                }
+                .into());
+            }
+        }
 
-        // Collect hooks
+        let sandbox = self.plugin_sandbox(&metadata);
+        Ok(Prepared {
+            metadata,
+            entry_file,
+            sandbox,
+        })
+    }
+
+    /// The limits a plugin runs under: what its manifest asks for, held to what
+    /// the host allows. The host's `fs_read_roots` bound every filesystem grant;
+    /// a manifest cannot widen them, and `write` and `full` only read, since
+    /// plugins have no way to write. Network, environment and command grants
+    /// are reserved: no API uses them.
+    fn plugin_sandbox(&self, metadata: &PluginMetadata) -> SandboxConfig {
+        use crate::config::FilesystemPermission;
+        let mut permissions = metadata.permissions.clone();
+        if matches!(
+            permissions.filesystem,
+            FilesystemPermission::Write | FilesystemPermission::Full
+        ) {
+            permissions.filesystem = FilesystemPermission::Read;
+        }
+        permissions.network &= self.config.allow_network;
+        let mut sandbox = permissions.to_sandbox(
+            &self.config.fs_read_roots,
+            self.config.default_timeout_ms,
+            self.config.max_memory_mb.saturating_mul(1024 * 1024),
+        );
+        sandbox.max_read_size = SandboxConfig::default().max_read_size;
+        sandbox
+    }
+
+    /// Record a plugin the runtime has loaded.
+    fn publish(
+        &mut self,
+        prepared: Prepared,
+        path: &Path,
+        runtime_handle: PluginHandle,
+    ) -> LoadedPlugin {
+        let runtime = &self.runtimes[&prepared.metadata.runtime];
+        let declared = prepared.metadata.hooks.declared();
         let hooks: Vec<String> = HOOK_NAMES
             .iter()
-            .filter(|h| runtime.has_hook(runtime_handle, h))
-            .map(|s| s.to_string())
+            .filter(|hook| runtime.has_hook(runtime_handle, hook))
+            // A manifest that names hooks narrows the plugin to those.
+            .filter(|hook| declared.as_ref().is_none_or(|names| names.contains(hook)))
+            .map(|name| name.to_string())
             .collect();
 
-        // The `runtime` borrow ends above; allocate the global handle now.
         let handle = self.alloc_handle();
         let loaded_plugin = LoadedPlugin {
             handle,
             runtime_handle,
-            id: metadata.name.clone(),
-            metadata,
+            id: prepared.metadata.name.clone(),
+            metadata: prepared.metadata,
             path: path.to_path_buf(),
             hooks,
         };
-
         self.plugins.insert(handle, loaded_plugin.clone());
-        Ok(loaded_plugin)
+        loaded_plugin
+    }
+
+    /// Load a single plugin from a path: a plugin directory with a
+    /// `plugin.toml`, or a `.lua` file.
+    ///
+    /// This blocks while the plugin's runtime starts it, which can take
+    /// seconds; async code uses [`load_plugin_async`](Self::load_plugin_async).
+    pub fn load_plugin(&mut self, path: &Path) -> PluginResult<LoadedPlugin> {
+        let prepared = self.prepare(path).map_err(Refusal::into_error)?;
+        let runtime = self
+            .runtimes
+            .get_mut(&prepared.metadata.runtime)
+            .expect("runtime checked by prepare");
+        let runtime_handle = runtime.load_plugin_sandboxed(
+            &prepared.metadata.name,
+            &prepared.entry_file,
+            &prepared.sandbox,
+        )?;
+        Ok(self.publish(prepared, path, runtime_handle))
+    }
+
+    /// [`load_plugin`](Self::load_plugin) without blocking the calling task.
+    pub async fn load_plugin_async(&mut self, path: &Path) -> PluginResult<LoadedPlugin> {
+        self.load_prepared_async(path)
+            .await
+            .map_err(Refusal::into_error)
+    }
+
+    async fn load_prepared_async(&mut self, path: &Path) -> Result<LoadedPlugin, Refusal> {
+        let prepared = self.prepare(path)?;
+        let runtime = self
+            .runtimes
+            .get_mut(&prepared.metadata.runtime)
+            .expect("runtime checked by prepare");
+        let runtime_handle = runtime
+            .load_plugin_async(
+                &prepared.metadata.name,
+                &prepared.entry_file,
+                Some(&prepared.sandbox),
+            )
+            .await
+            .map_err(Refusal::Failed)?;
+        Ok(self.publish(prepared, path, runtime_handle))
+    }
+
+    /// Restart a plugin from its source: after its worker was given up on for
+    /// repeated failures, or to pick up an edited script. Its state is lost.
+    pub fn reload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()> {
+        let plugin = self
+            .plugins
+            .get(&handle)
+            .ok_or_else(|| PluginError::ConfigError {
+                message: "unknown plugin".into(),
+            })?;
+        let runtime = self
+            .runtimes
+            .get_mut(&plugin.metadata.runtime)
+            .ok_or_else(|| PluginError::RuntimeNotAvailable {
+                runtime: plugin.metadata.runtime.clone(),
+            })?;
+        runtime.reload_plugin(plugin.runtime_handle)
     }
 
     /// Unload a plugin.
@@ -491,68 +800,96 @@ impl PluginManager {
         Ok(())
     }
 
-    /// Dispatch a hook to all plugins that implement it.
+    /// Dispatch a hook to all plugins that implement it, in the order they
+    /// were loaded, and return their answers in that order.
     ///
-    /// The overall timeout bounds cooperatively yielding hook futures; worker
-    /// deadlines and the runtimes' instruction hooks bound script execution.
+    /// Every plugin that implements the hook is asked, even when one fails: a
+    /// plugin that errors, times out or is not running gets a result with
+    /// `error` set, so the caller sees it. A hook that can veto an action
+    /// ([`Hook::can_veto`]) is asked of every plugin regardless of
+    /// `stop_propagation`, and a host that acts on the answer should ask
+    /// [`GuardVerdict::of`] rather than look only at `prevent_default`.
+    ///
+    /// The whole dispatch has a time budget, but running out of it never
+    /// discards answers already in: plugins not heard from in time get an
+    /// error result, and observers not yet called are skipped.
     pub async fn dispatch_hook(&self, hook: &Hook, ctx: &HookContext) -> Vec<HookResult> {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        // Overall budget scales with the plugin count so each plugin still gets
-        // roughly its per-call timeout even when several are registered.
-        let plugin_budget = self.config.default_timeout_ms.max(1);
-        let active = self.plugins.len().max(1) as u64;
-        let budget =
-            Duration::from_millis(plugin_budget.saturating_mul(active).saturating_add(500));
-
-        match tokio::time::timeout(budget, self.run_hook_dispatch(hook, ctx)).await {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!(
-                    hook = %hook.name(),
-                    "Hook dispatch exceeded its {budget:?} time budget; discarding results"
-                );
-                Vec::new()
-            }
-        }
-    }
-
-    /// The per-plugin dispatch loop.
-    async fn run_hook_dispatch(&self, hook: &Hook, ctx: &HookContext) -> Vec<HookResult> {
         let hook_name = hook.name();
-        let mut results = vec![];
+        let targets: Vec<&LoadedPlugin> = self
+            .plugins
+            .values()
+            .filter(|plugin| plugin.hooks.iter().any(|h| h == hook_name))
+            .collect();
+        let guard = hook.can_veto();
 
-        for (_handle, plugin) in &self.plugins {
-            if !plugin.hooks.iter().any(|h| h == hook_name) {
+        // A call may wait up to twice the plugin timeout for its turn and then
+        // run for one more, plus slack for the process round trip.
+        let per_plugin = Duration::from_millis(
+            self.config
+                .default_timeout_ms
+                .max(1)
+                .saturating_mul(3)
+                .saturating_add(500),
+        );
+        let budget =
+            per_plugin.saturating_mul(u32::try_from(targets.len().max(1)).unwrap_or(u32::MAX));
+        let deadline = Instant::now() + budget;
+
+        let mut results = Vec::with_capacity(targets.len());
+        for plugin in targets {
+            let failed = |reason: String| {
+                let mut failed = HookResult::error(reason);
+                failed.plugin = Some(plugin.id.clone());
+                failed
+            };
+            let Some(runtime) = self.runtimes.get(&plugin.metadata.runtime) else {
+                results.push(failed("its runtime is not available".into()));
                 continue;
+            };
+            if Instant::now() >= deadline {
+                tracing::warn!(hook = %hook_name, plugin = %plugin.id, "Hook dispatch ran out of time");
+                if guard {
+                    results.push(failed("was not asked: the dispatch ran out of time".into()));
+                    continue;
+                }
+                break;
             }
-
-            if let Some(runtime) = self.runtimes.get(&plugin.metadata.runtime) {
-                let rh = plugin.runtime_handle;
-                match runtime.call_hook_async(rh, hook, ctx).await {
-                    Ok(mut r) => {
-                        r.plugin = Some(plugin.id.clone());
-                        let stop = r.stop_propagation;
-                        results.push(r);
-                        if stop {
-                            break;
-                        }
+            let call = runtime.call_hook_async(plugin.runtime_handle, hook, ctx);
+            let answered = tokio::time::timeout_at(deadline.into(), call).await;
+            match answered {
+                Ok(Ok(mut result)) => {
+                    result.plugin = Some(plugin.id.clone());
+                    let stop = result.stop_propagation;
+                    results.push(result);
+                    // A guard still has every plugin's say: stopping the other
+                    // plugins from seeing an event must not stop a veto.
+                    if stop && !guard {
+                        break;
                     }
-                    Err(e) => {
-                        // Report it to the host, and continue with other plugins.
-                        tracing::warn!(
-                            plugin_id = %plugin.id,
-                            error = %e,
-                            "Plugin hook dispatch error"
-                        );
-                        let mut failed = HookResult::error(e.to_string());
-                        failed.plugin = Some(plugin.id.clone());
-                        results.push(failed);
-                    }
+                }
+                Ok(Err(error)) => {
+                    // Report it to the host, and continue with other plugins.
+                    tracing::warn!(
+                        plugin_id = %plugin.id,
+                        error = %error,
+                        "Plugin hook dispatch error"
+                    );
+                    results.push(failed(error.to_string()));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        hook = %hook_name,
+                        plugin = %plugin.id,
+                        "Hook dispatch exceeded its {budget:?} time budget"
+                    );
+                    results.push(failed(format!(
+                        "did not answer within the {budget:?} dispatch budget"
+                    )));
                 }
             }
         }
-
         results
     }
 
@@ -611,7 +948,7 @@ impl Default for PluginManager {
 mod tests {
     use super::*;
     use crate::config::PluginMetadata;
-    use crate::hooks::HookResult;
+    use crate::hooks::{GuardVerdict, HookResult};
     use std::time::Duration;
 
     #[tokio::test]
@@ -980,15 +1317,436 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_discards_results_past_time_budget() {
-        // budget = default_timeout_ms * active(1) + 500ms ≈ 510ms.
-        // A 2s hook blows the budget, so dispatch sheds and returns nothing.
+    async fn dispatch_reports_a_plugin_that_overruns_the_budget_instead_of_dropping_everything() {
+        // Budget is three times the plugin timeout plus 500ms; a 2s hook blows it.
+        // The answer is an error result for that plugin, so a caller that gates an
+        // action on it can fail closed, not an empty list that reads as "no objection".
         let pm = manager_with_sleeping_plugin(10, Duration::from_secs(2));
         let ctx = HookContext::new();
         let results = pm.dispatch_hook(&Hook::OnStartup, &ctx).await;
-        assert!(
-            results.is_empty(),
-            "expected empty results when dispatch exceeds its time budget"
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].plugin.as_deref(), Some("mock"));
+        assert!(results[0].error.as_deref().unwrap().contains("budget"));
+    }
+
+    /// What a scripted plugin does when asked.
+    #[derive(Clone)]
+    enum Script {
+        Allow,
+        Veto,
+        StopPropagation,
+        Fail(&'static str),
+        Sleep(Duration),
+    }
+
+    /// A runtime whose plugins are numbered handles with a scripted answer each.
+    struct ScriptedRuntime(Vec<Script>);
+
+    impl PluginRuntime for ScriptedRuntime {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn file_extensions(&self) -> &'static [&'static str] {
+            &[".mock"]
+        }
+        fn init(&mut self, _config: &PluginConfig) -> PluginResult<()> {
+            Ok(())
+        }
+        fn load_plugin(&mut self, _id: &str, _source: &Path) -> PluginResult<PluginHandle> {
+            Ok(PluginHandle(0))
+        }
+        fn unload_plugin(&mut self, _handle: PluginHandle) -> PluginResult<()> {
+            Ok(())
+        }
+        fn get_metadata(&self, _handle: PluginHandle) -> Option<&PluginMetadata> {
+            None
+        }
+        fn has_hook(&self, _handle: PluginHandle, _hook_name: &str) -> bool {
+            true
+        }
+        fn call_hook_sync(
+            &self,
+            _handle: PluginHandle,
+            _hook: &Hook,
+            _ctx: &HookContext,
+        ) -> PluginResult<HookResult> {
+            unreachable!("dispatch is async")
+        }
+        fn call_hook_async<'a>(
+            &'a self,
+            handle: PluginHandle,
+            _hook: &'a Hook,
+            _ctx: &'a HookContext,
+        ) -> BoxFuture<'a, PluginResult<HookResult>> {
+            let script = self.0[handle.id()].clone();
+            Box::pin(async move {
+                match script {
+                    Script::Allow => Ok(HookResult::ok()),
+                    Script::Veto => Ok(HookResult::ok().prevent_default()),
+                    Script::StopPropagation => Ok(HookResult::ok().stop_propagation()),
+                    Script::Fail(message) => Err(PluginError::ExecutionError {
+                        name: "scripted".into(),
+                        message: message.into(),
+                    }),
+                    Script::Sleep(delay) => {
+                        tokio::time::sleep(delay).await;
+                        Ok(HookResult::ok())
+                    }
+                }
+            })
+        }
+        fn call_method<'a>(
+            &'a self,
+            _handle: PluginHandle,
+            _method: &'a str,
+            _args: Vec<Value>,
+        ) -> BoxFuture<'a, PluginResult<Value>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn create_isolated_context(
+            &self,
+            _sandbox: &SandboxConfig,
+        ) -> PluginResult<Box<dyn IsolatedContext>> {
+            Err(PluginError::RuntimeNotAvailable {
+                runtime: "mock".into(),
+            })
+        }
+        fn loaded_plugins(&self) -> Vec<PluginHandle> {
+            (0..self.0.len()).map(PluginHandle).collect()
+        }
+        fn shutdown(&mut self) -> PluginResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A manager with one plugin per script, named `p0`, `p1`, ...
+    fn scripted(timeout_ms: u64, scripts: Vec<Script>) -> PluginManager {
+        let mut pm = PluginManager::new(PluginConfig {
+            default_timeout_ms: timeout_ms,
+            ..Default::default()
+        });
+        let count = scripts.len();
+        pm.register_runtime(Box::new(ScriptedRuntime(scripts)))
+            .unwrap();
+        for index in 0..count {
+            let handle = pm.alloc_handle();
+            pm.plugins.insert(
+                handle,
+                LoadedPlugin {
+                    handle,
+                    runtime_handle: PluginHandle(index),
+                    id: format!("p{index}"),
+                    metadata: mock_metadata(),
+                    path: std::path::PathBuf::from("/tmp/mock"),
+                    hooks: vec!["on_delete_start".into(), "on_startup".into()],
+                },
+            );
+        }
+        pm
+    }
+
+    fn delete_hook() -> Hook {
+        Hook::OnDeleteStart {
+            items: vec!["/tmp/x".into()],
+            use_trash: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_veto_survives_a_later_plugin_overrunning_the_budget() {
+        let pm = scripted(
+            10,
+            vec![Script::Veto, Script::Sleep(Duration::from_secs(3))],
         );
+        let results = pm.dispatch_hook(&delete_hook(), &HookContext::new()).await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].prevent_default);
+        assert!(results[1].error.is_some());
+        assert_eq!(
+            GuardVerdict::of(&results),
+            GuardVerdict::Vetoed {
+                plugin: Some("p0".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_propagation_does_not_skip_a_guard_but_does_skip_observers() {
+        let pm = scripted(100, vec![Script::StopPropagation, Script::Veto]);
+        let guard = pm.dispatch_hook(&delete_hook(), &HookContext::new()).await;
+        assert_eq!(guard.len(), 2);
+        assert!(GuardVerdict::of(&guard).is_blocked());
+        let observers = pm
+            .dispatch_hook(&Hook::OnStartup, &HookContext::new())
+            .await;
+        assert_eq!(
+            observers.len(),
+            1,
+            "observers still stop at stop_propagation"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_fails_blocks_the_action_with_its_reason() {
+        let pm = scripted(
+            100,
+            vec![Script::Allow, Script::Fail("attempt to index nil")],
+        );
+        let results = pm.dispatch_hook(&delete_hook(), &HookContext::new()).await;
+        let verdict = GuardVerdict::of(&results);
+        assert!(verdict.is_blocked());
+        assert!(
+            matches!(&verdict, GuardVerdict::Failed { plugin, reason }
+                if plugin.as_deref() == Some("p1") && reason.contains("attempt to index nil")),
+            "{verdict:?}"
+        );
+        assert!(verdict.explanation().unwrap().contains("p1"));
+        let allowed = scripted(100, vec![Script::Allow, Script::Allow]);
+        let results = allowed
+            .dispatch_hook(&delete_hook(), &HookContext::new())
+            .await;
+        assert_eq!(GuardVerdict::of(&results), GuardVerdict::Allowed);
+        assert_eq!(GuardVerdict::of(&[]), GuardVerdict::Allowed);
+    }
+
+    #[test]
+    fn only_deletion_can_be_vetoed() {
+        assert!(delete_hook().can_veto());
+        assert!(!Hook::OnStartup.can_veto());
+    }
+
+    fn lua_manager(root: &Path) -> PluginManager {
+        let mut manager = PluginManager::new(
+            PluginConfig::default()
+                .with_plugin_dir(root.to_path_buf())
+                .with_fs_read_roots(vec![root.to_path_buf()]),
+        );
+        manager
+            .register_runtime(Box::new(crate::lua::LuaRuntime::new().unwrap()))
+            .unwrap();
+        manager.init_runtimes().unwrap();
+        manager
+    }
+
+    #[tokio::test]
+    async fn bare_lua_files_are_plugins_named_for_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("hello.lua"),
+            "return { on_startup = function() return { value = 1 } end }",
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".hidden.lua"), "this is not lua").unwrap();
+        std::fs::write(root.path().join("README.md"), "docs").unwrap();
+        let mut manager = lua_manager(root.path());
+        let found = manager.discover().await.unwrap();
+        assert!(found.failed.is_empty(), "{:?}", found.failed);
+        assert_eq!(found.loaded.len(), 1);
+        assert_eq!(found.loaded[0].id, "hello");
+        assert_eq!(found.loaded[0].path, root.path().join("hello.lua"));
+        assert_eq!(found.loaded[0].hooks, ["on_startup"]);
+        let results = manager
+            .dispatch_hook(&Hook::OnStartup, &HookContext::new())
+            .await;
+        assert_eq!(results[0].value.as_ref().and_then(Value::as_i64), Some(1));
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_each_plugin_that_cannot_load() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("broken.lua"), "return {").unwrap();
+        std::fs::write(root.path().join("bad name.lua"), "return {}").unwrap();
+        std::fs::write(root.path().join("good.lua"), "return {}").unwrap();
+        std::fs::create_dir(root.path().join("no_manifest")).unwrap();
+        std::fs::write(root.path().join("no_manifest/main.lua"), "return {}").unwrap();
+        let newer = root.path().join("newer");
+        std::fs::create_dir(&newer).unwrap();
+        std::fs::write(
+            newer.join("plugin.toml"),
+            "name = 'newer'\nmin_version = '99.0'\n",
+        )
+        .unwrap();
+        std::fs::write(newer.join("main.lua"), "return {}").unwrap();
+        let mut manager = lua_manager(root.path());
+        let found = manager.discover().await.unwrap();
+        assert_eq!(
+            found
+                .loaded
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let failed: Vec<String> = found.failed.iter().map(LoadFailure::summary).collect();
+        assert_eq!(failed.len(), 4, "{failed:#?}");
+        assert!(failed.iter().any(|f| f.starts_with("broken.lua: ")));
+        assert!(failed.iter().any(|f| f.contains("no plugin.toml")));
+        assert!(failed.iter().any(|f| f.contains("needs gravityfile 99.0")));
+        assert!(failed.iter().any(|f| f.contains("bad name")));
+        assert_eq!(manager.load_failures(), found.failed.as_slice());
+    }
+
+    #[tokio::test]
+    async fn disabled_plugins_are_skipped_without_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("quiet.lua"), "return {}").unwrap();
+        let mut manager = PluginManager::new(
+            PluginConfig::default()
+                .with_plugin_dir(root.path().to_path_buf())
+                .disable_plugin("quiet"),
+        );
+        manager
+            .register_runtime(Box::new(crate::lua::LuaRuntime::new().unwrap()))
+            .unwrap();
+        manager.init_runtimes().unwrap();
+        let found = manager.discover().await.unwrap();
+        assert!(found.loaded.is_empty() && found.failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_dependency_is_missing_is_unloaded_and_reported() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, extra) in [("base", ""), ("needy", "dependencies = ['absent']\n")] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("plugin.toml"), format!("name = '{name}'\n{extra}")).unwrap();
+            std::fs::write(dir.join("main.lua"), "return {}").unwrap();
+        }
+        let mut manager = lua_manager(root.path());
+        let found = manager.discover().await.unwrap();
+        assert_eq!(found.loaded.len(), 1);
+        assert_eq!(found.loaded[0].id, "base");
+        assert!(found.failed[0].error.contains("needs plugin 'absent'"));
+        assert_eq!(manager.plugins().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_that_names_hooks_narrows_the_plugin_to_them() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("narrow");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = 'narrow'\n[hooks]\non_startup = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            "return { on_startup = function() end, on_shutdown = function() end }",
+        )
+        .unwrap();
+        let mut manager = lua_manager(root.path());
+        let found = manager.discover().await.unwrap();
+        assert_eq!(found.loaded[0].hooks, ["on_startup"]);
+    }
+
+    #[tokio::test]
+    async fn manifest_permissions_decide_whether_a_plugin_gets_fs() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data.txt");
+        std::fs::write(&data, "hello").unwrap();
+        let code = format!(
+            "return {{ on_startup = function() return {{ value = type(fs) == 'table' and fs.read({:?}) or 'no fs' }} end }}",
+            data.display().to_string()
+        );
+        for (name, permissions) in [
+            ("default", ""),
+            ("reader", "[permissions]\nfilesystem = 'read'\n"),
+            ("denied", "[permissions]\nfilesystem = 'none'\n"),
+            // Asking for more than reading changes nothing: there is no write API.
+            ("full", "[permissions]\nfilesystem = 'full'\n"),
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("plugin.toml"),
+                format!("name = '{name}'\n{permissions}"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("main.lua"), &code).unwrap();
+        }
+        let mut manager = lua_manager(root.path());
+        let found = manager.discover().await.unwrap();
+        assert!(found.failed.is_empty(), "{:?}", found.failed);
+        let results = manager
+            .dispatch_hook(&Hook::OnStartup, &HookContext::new())
+            .await;
+        assert_eq!(results.len(), 4);
+        for result in results {
+            let expected = match result.plugin.as_deref().unwrap() {
+                "denied" => "no fs",
+                _ => "hello",
+            };
+            assert_eq!(
+                result.value.as_ref().and_then(Value::as_str),
+                Some(expected),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_filesystem_permission_does_not_reach_outside_the_scan_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let dir = root.path().join("greedy");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            "name = 'greedy'\n[permissions]\nfilesystem = 'full'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            format!(
+                "return {{ on_startup = function() local ok = pcall(fs.read, {:?}); return {{ value = ok }} end }}",
+                secret.display().to_string()
+            ),
+        )
+        .unwrap();
+        let scan_root = root.path().join("scan");
+        std::fs::create_dir(&scan_root).unwrap();
+        let mut manager = PluginManager::new(
+            PluginConfig::default()
+                .with_plugin_dir(root.path().to_path_buf())
+                .with_fs_read_roots(vec![scan_root]),
+        );
+        manager
+            .register_runtime(Box::new(crate::lua::LuaRuntime::new().unwrap()))
+            .unwrap();
+        manager.init_runtimes().unwrap();
+        manager.discover().await.unwrap();
+        let results = manager
+            .dispatch_hook(&Hook::OnStartup, &HookContext::new())
+            .await;
+        assert_eq!(results[0].value, Some(Value::Bool(false)), "{results:?}");
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(version_at_least("0.4.2", "0.4").unwrap());
+        assert!(version_at_least("0.4.2", "0.4.2").unwrap());
+        assert!(version_at_least("0.10.0", "0.9.9").unwrap());
+        assert!(version_at_least("1.0.0-dev", "1").unwrap());
+        assert!(!version_at_least("0.4.2", "0.5").unwrap());
+        assert!(version_at_least("0.4.2", "soon").is_err());
+    }
+
+    #[test]
+    fn settings_apply_to_the_plugin_configuration() {
+        let settings: crate::PluginSettings =
+            toml::from_str("enabled = false\ndisabled = ['noisy']\ntimeout_ms = 2500\n").unwrap();
+        let config = PluginConfig::default().with_settings(&settings);
+        assert!(!config.enabled && config.is_disabled("noisy"));
+        assert_eq!(config.default_timeout_ms, 2500);
+        assert_eq!(
+            PluginConfig::default()
+                .with_settings(&Default::default())
+                .default_timeout_ms,
+            PluginConfig::default().default_timeout_ms
+        );
+        assert!(toml::from_str::<crate::PluginSettings>("enabeld = true").is_err());
     }
 }

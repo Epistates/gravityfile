@@ -88,6 +88,47 @@ impl PluginConfig {
     }
 }
 
+/// The part of the plugin configuration a person sets, in a settings file:
+///
+/// ```toml
+/// [plugins]
+/// enabled = true
+/// disabled = ["noisy"]
+/// timeout_ms = 2000
+/// ```
+///
+/// Everything is optional; what is left out keeps its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginSettings {
+    /// Turn the whole plugin system off with `false`.
+    pub enabled: Option<bool>,
+    /// Plugins, by name, that are not loaded.
+    pub disabled: Vec<String>,
+    /// How long, in milliseconds, one plugin call may take.
+    pub timeout_ms: Option<u64>,
+    /// How much memory, in megabytes, one plugin may use; 0 is unlimited.
+    pub max_memory_mb: Option<usize>,
+}
+
+impl PluginConfig {
+    /// Apply what a person set in their settings.
+    pub fn with_settings(mut self, settings: &PluginSettings) -> Self {
+        if let Some(enabled) = settings.enabled {
+            self.enabled = enabled;
+        }
+        self.disabled_plugins
+            .extend(settings.disabled.iter().cloned());
+        if let Some(timeout_ms) = settings.timeout_ms.filter(|ms| *ms > 0) {
+            self.default_timeout_ms = timeout_ms;
+        }
+        if let Some(max_memory_mb) = settings.max_memory_mb {
+            self.max_memory_mb = max_memory_mb;
+        }
+        self
+    }
+}
+
 /// Metadata about a plugin from its plugin.toml file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginMetadata {
@@ -130,8 +171,9 @@ pub struct PluginMetadata {
     #[serde(default)]
     pub hooks: PluginHooks,
 
-    /// Permissions requested by this plugin.
-    #[serde(default)]
+    /// Permissions requested by this plugin. A manifest with no
+    /// `[permissions]` table asks to read the scanned directory.
+    #[serde(default = "PluginPermissions::unspecified")]
     pub permissions: PluginPermissions,
 
     /// Plugin dependencies (other plugin names).
@@ -170,7 +212,8 @@ impl Default for PluginMetadata {
     }
 }
 
-/// Hooks that a plugin wants to receive.
+/// Hooks that a plugin wants to receive. When a manifest names none, the
+/// plugin receives every hook it defines.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginHooks {
     /// Navigation events.
@@ -218,11 +261,49 @@ pub struct PluginHooks {
     pub on_shutdown: bool,
 }
 
+impl PluginHooks {
+    /// The hooks the manifest names that the host dispatches, or `None` when
+    /// it names no hook at all, which means "every hook the plugin defines".
+    /// The manifest can name hooks the host does not dispatch; they are ignored.
+    pub fn declared(&self) -> Option<Vec<&'static str>> {
+        let named = [
+            ("on_navigate", self.on_navigate),
+            ("on_scan_start", self.on_scan_start),
+            ("on_scan_complete", self.on_scan_complete),
+            ("on_delete_start", self.on_delete_start),
+            ("on_delete_complete", self.on_delete_complete),
+            ("on_copy_complete", self.on_copy_complete),
+            ("on_move_complete", self.on_move_complete),
+            ("on_startup", self.on_startup),
+            ("on_shutdown", self.on_shutdown),
+        ];
+        let unsupported = self.on_drill_down
+            || self.on_back
+            || self.on_scan_progress
+            || self.on_copy_start
+            || self.on_move_start
+            || self.on_render
+            || self.on_action
+            || self.on_mode_change;
+        let known: Vec<&'static str> = named
+            .into_iter()
+            .filter_map(|(name, on)| on.then_some(name))
+            .collect();
+        (unsupported || !known.is_empty()).then_some(known)
+    }
+}
+
 /// Permissions requested by a plugin.
+///
+/// The manifest asks; the host decides. Filesystem access is held to the
+/// scanned directory, whatever the manifest says. `network`, `commands` and
+/// `env` are reserved: plugins have no API that uses them, so nothing is
+/// granted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginPermissions {
-    /// Filesystem access level.
-    #[serde(default)]
+    /// Filesystem access level. Left out of a manifest, it is `read`, which
+    /// is what plugins have always had; say `none` to deny it.
+    #[serde(default = "FilesystemPermission::unspecified")]
     pub filesystem: FilesystemPermission,
 
     /// Network access.
@@ -256,7 +337,23 @@ pub enum FilesystemPermission {
     Full,
 }
 
+impl FilesystemPermission {
+    /// What a manifest that does not say gets.
+    fn unspecified() -> Self {
+        Self::Read
+    }
+}
+
 impl PluginPermissions {
+    /// What a manifest that asks for nothing in particular gets: to read the
+    /// scanned directory, and nothing else.
+    pub(crate) fn unspecified() -> Self {
+        Self {
+            filesystem: FilesystemPermission::unspecified(),
+            ..Self::default()
+        }
+    }
+
     /// Check if plugin can read files.
     pub fn can_read(&self) -> bool {
         !matches!(self.filesystem, FilesystemPermission::None)
