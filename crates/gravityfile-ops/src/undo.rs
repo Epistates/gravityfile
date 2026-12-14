@@ -178,10 +178,27 @@ impl UndoLog {
         self.record(UndoableOperation::FilesCopied { created }, description)
     }
 
+    /// Record items trashed just now. Stamps the record with the current time,
+    /// which is *after* a long batch finished: use
+    /// [`record_trash_at`](Self::record_trash_at) with the time the batch began
+    /// ([`DeleteComplete::started_at`](crate::DeleteComplete::started_at)) or
+    /// restoring a batch that took more than a couple of seconds will miss its
+    /// earliest items.
     pub fn record_trash(&mut self, paths: Vec<PathBuf>) -> u64 {
+        self.record_trash_at(paths, SystemTime::now())
+    }
+
+    /// Record items trashed no earlier than `started_at`, the moment the
+    /// deletion began.
+    pub fn record_trash_at(&mut self, paths: Vec<PathBuf>, started_at: SystemTime) -> u64 {
         let description = format!("Moved {} item(s) to the Trash", paths.len());
-        let at = SystemTime::now();
-        self.record(UndoableOperation::FilesTrashed { paths, at }, description)
+        self.record(
+            UndoableOperation::FilesTrashed {
+                paths,
+                at: started_at,
+            },
+            description,
+        )
     }
 
     pub fn record_renames(&mut self, renames: Vec<(PathBuf, PathBuf)>) -> u64 {
@@ -463,25 +480,15 @@ fn remove_created(path: &Path, directory: bool) -> Result<(), String> {
     )
 ))]
 fn restore_from_trash(paths: &[PathBuf], at: SystemTime) -> Result<(), String> {
-    use std::collections::HashMap;
-    let since = at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64 - 2)
-        .unwrap_or(0);
     let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    // Newest matching trash item per original path.
-    let mut matches: HashMap<PathBuf, trash::TrashItem> = HashMap::new();
-    for item in trash::os_limited::list().map_err(|error| error.to_string())? {
-        let original = item.original_path();
-        if item.time_deleted >= since && wanted.contains(original.as_path()) {
-            match matches.get(&original) {
-                Some(existing) if existing.time_deleted >= item.time_deleted => {}
-                _ => {
-                    matches.insert(original, item);
-                }
-            }
-        }
-    }
+    let items = trash::os_limited::list().map_err(|error| error.to_string())?;
+    let matches = newest_trashed_since(
+        items
+            .into_iter()
+            .map(|item| (item.original_path(), item.time_deleted, item)),
+        &wanted,
+        trash_cutoff(at),
+    );
     if matches.len() != paths.len() {
         return Err(format!(
             "found {} of {} item(s) in the Trash",
@@ -490,6 +497,60 @@ fn restore_from_trash(paths: &[PathBuf], at: SystemTime) -> Result<(), String> {
         ));
     }
     trash::os_limited::restore_all(matches.into_values()).map_err(|error| error.to_string())
+}
+
+/// Seconds since the epoch before which a trashed item is not part of an
+/// operation that began at `started_at` (with slack for clock granularity).
+#[cfg(any(
+    test,
+    windows,
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+fn trash_cutoff(started_at: SystemTime) -> i64 {
+    started_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64 - 2)
+        .unwrap_or(0)
+}
+
+/// The newest trashed item for each wanted original path, ignoring anything
+/// deleted before `cutoff`. Items are `(original path, time deleted, item)`.
+#[cfg(any(
+    test,
+    windows,
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+fn newest_trashed_since<T>(
+    items: impl IntoIterator<Item = (PathBuf, i64, T)>,
+    wanted: &std::collections::HashSet<&Path>,
+    cutoff: i64,
+) -> std::collections::HashMap<PathBuf, T> {
+    let mut newest: std::collections::HashMap<PathBuf, (i64, T)> = std::collections::HashMap::new();
+    for (original, deleted, item) in items {
+        if deleted < cutoff || !wanted.contains(original.as_path()) {
+            continue;
+        }
+        match newest.get(&original) {
+            Some((existing, _)) if *existing >= deleted => {}
+            _ => {
+                newest.insert(original, (deleted, item));
+            }
+        }
+    }
+    newest
+        .into_iter()
+        .map(|(original, (_, item))| (original, item))
+        .collect()
 }
 
 #[cfg(not(any(
@@ -579,5 +640,54 @@ mod tests {
         let complete = undo(log.pop().unwrap()).await;
         assert_eq!(complete.inner.failed, 1);
         assert!(file.exists());
+    }
+
+    #[test]
+    fn a_long_trash_batch_is_found_when_stamped_at_its_start() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // 600 items trashed one every 100 ms: the batch spans a minute.
+        let paths: Vec<PathBuf> = (0..600)
+            .map(|n| PathBuf::from(format!("/data/f{n}")))
+            .collect();
+        let items = || {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(n, path)| (path.clone(), 1_700_000_000 + (n as i64) / 10, n))
+        };
+        let wanted: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        let mut log = UndoLog::default();
+        log.record_trash_at(paths.clone(), base);
+        let UndoableOperation::FilesTrashed { at, .. } = &log.peek().unwrap().operation else {
+            panic!("not a trash record");
+        };
+        assert_eq!(*at, base);
+        assert_eq!(
+            newest_trashed_since(items(), &wanted, trash_cutoff(*at)).len(),
+            600
+        );
+
+        // Stamped when the batch finished, the early items fall outside.
+        let finished = base + Duration::from_secs(60);
+        assert!(newest_trashed_since(items(), &wanted, trash_cutoff(finished)).len() < 600);
+    }
+
+    #[test]
+    fn restoring_prefers_the_newest_copy_of_a_path_and_ignores_older_ones() {
+        use std::collections::HashSet;
+        let path = PathBuf::from("/data/report");
+        let wanted: HashSet<&Path> = [path.as_path()].into();
+        let items = vec![
+            (path.clone(), 100, "last year"),
+            (path.clone(), 5_000, "now"),
+            (path.clone(), 4_999, "just before"),
+            (PathBuf::from("/data/other"), 5_000, "unrelated"),
+        ];
+        let found = newest_trashed_since(items, &wanted, 4_000);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&path], "now");
     }
 }
