@@ -319,7 +319,17 @@ impl App {
         let stats_span = Span::styled(stats, self.theme.header);
 
         // Show status message or selection info
-        let status = if let Some((success, msg)) = &self.operation_message {
+        let status = if let Some(pending) = &self.pending_reach {
+            Span::styled(
+                format!(
+                    " ⟳ opening {} (Esc to cancel) ",
+                    gravityfile_core::escape_filename(pending.dir.as_os_str())
+                ),
+                Style::default()
+                    .fg(self.theme.info)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if let Some((success, msg)) = &self.operation_message {
             let color = if *success {
                 self.theme.success
             } else {

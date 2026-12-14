@@ -590,9 +590,7 @@ impl App {
             }
             CommandAction::DeleteBookmark(key) => {
                 self.user_settings.bookmarks.remove(key);
-                if let Err(error) = self.user_settings.save() {
-                    self.error = Some(format!("Failed to save bookmarks: {error}"));
-                }
+                self.save_bookmarks();
             }
             CommandAction::BulkRename => {
                 self.start_bulk_rename();

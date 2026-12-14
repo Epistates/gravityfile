@@ -1020,6 +1020,333 @@ async fn closing_a_tab_returns_to_the_other_tabs_directory() {
     );
 }
 
+/// A directory outside the fixture, with a file in it.
+fn outside_dir(file: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = dunce::canonicalize(directory.path()).unwrap();
+    std::fs::write(path.join(file), "contents").unwrap();
+    (directory, path)
+}
+
+#[tokio::test]
+async fn a_destination_outside_the_tree_is_listed_without_blocking_and_esc_cancels_it() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    let before = std::sync::Arc::clone(harness.app.tree.as_ref().unwrap());
+    let root = harness.root().to_path_buf();
+
+    harness.app.go_to(far.clone());
+    let screen = harness.draw();
+    // Nothing has changed yet, and the screen says what is happening.
+    assert!(harness.app.pending_reach.is_some());
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &before
+    ));
+    assert_eq!(harness.app.nav.view_root, root);
+    assert!(screen.contains("opening"), "{screen}");
+
+    // Keys still work while it is pending.
+    let first = harness.selected();
+    harness.press_unsettled("j").await;
+    assert_ne!(harness.selected(), first);
+
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.pending_reach.is_none());
+    assert!(harness.screen().contains("Cancelled opening"));
+
+    // The listing that was already running arrives late and is ignored.
+    harness.settle().await;
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &before
+    ));
+    assert_eq!(harness.app.nav.view_root, root);
+    assert!(harness.app.nav.back.is_empty());
+}
+
+#[tokio::test]
+async fn a_newer_navigation_supersedes_an_older_one_still_listing() {
+    let mut harness = Harness::scanned().await;
+    let (_first, first) = outside_dir("first.txt");
+    let (_second, second) = outside_dir("second.txt");
+    harness.app.go_to(first);
+    harness.app.go_to(second.clone());
+    harness.settle().await;
+    assert_eq!(harness.app.nav.view_root, second);
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, second);
+    assert_eq!(harness.app.nav.back.len(), 1);
+    assert_eq!(harness.app.nav.back[0].dir, harness.root());
+    assert!(harness.screen().contains("second.txt"));
+
+    // Moving to a directory already in the tree also replaces a pending one.
+    let (_third, third) = outside_dir("third.txt");
+    harness.app.go_to(third);
+    harness.app.go_to_root();
+    harness.settle().await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, second);
+    assert!(harness.app.pending_reach.is_none());
+}
+
+#[tokio::test]
+async fn a_typed_path_is_resolved_off_the_ui_thread() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    harness.press("<c-g>").await;
+    assert_eq!(harness.app.mode, AppMode::GoingTo);
+    // The prompt is pre-filled with the current directory.
+    let filled = harness.app.nav.view_root.to_string_lossy().len();
+    harness.press(&"<bs>".repeat(filled)).await;
+    harness.type_text(&far.to_string_lossy()).await;
+    harness.press_unsettled("<enter>").await;
+    assert!(
+        harness.app.pending_reach.is_some(),
+        "resolving happens in the background"
+    );
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    harness.settle().await;
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(harness.screen().contains("far.txt"));
+
+    // A path that is not a directory reports it and goes nowhere.
+    harness.press("<c-g>").await;
+    let filled = harness.app.nav.view_root.to_string_lossy().len();
+    harness.press(&"<bs>".repeat(filled)).await;
+    harness
+        .type_text(&far.join("far.txt").to_string_lossy())
+        .await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(
+        harness
+            .app
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Not a directory")
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_tab_switch_to_an_unlisted_place_shows_the_scan_root() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    // Tab 2 goes outside the scan, replacing the tree.
+    harness.press("<c-t>").await;
+    harness.app.go_to(far.clone());
+    harness.settle().await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+
+    // Tab 1 is back at the old root, which has to be listed again (a
+    // finished scan kept for it would be shown at once).
+    harness.app.scanned_cache.as_mut().unwrap().clear();
+    harness.press_unsettled("1").await;
+    assert!(harness.app.pending_reach.is_some());
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.pending_reach.is_none());
+    harness.settle().await;
+    // It shows what the tree has, not a directory the tree lacks.
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(harness.app.get_view_root_node().is_some());
+}
+
+/// Deliver background results as the run loop does until `done` holds.
+async fn deliver_until(harness: &mut Harness, done: impl Fn(&super::App) -> bool) {
+    while !done(&harness.app) {
+        let background = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.app.next_background(),
+        )
+        .await
+        .expect("a background task stopped making progress");
+        harness.app.handle_background(background);
+    }
+    harness.draw();
+}
+
+/// A scan of the fixture root that the test finishes by hand, running on
+/// tab 1 while tab 2 sits outside the scanned tree. Returns the sender that
+/// completes it, its token, and the tab 2 directory.
+async fn running_scan_with_a_tab_outside(
+    harness: &mut Harness,
+) -> (
+    tokio::sync::mpsc::Sender<super::ScanResult>,
+    tokio_util::sync::CancellationToken,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
+    let (outside, far) = outside_dir("far.txt");
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    harness.app.scan_rx = Some(receiver);
+    harness.app.scan_progress = Some(gravityfile_scan::ScanProgress::new());
+    let token = harness.app.scan_token.clone();
+    harness.press_unsettled("<c-t>").await;
+    harness.app.nav.view_root = far.clone();
+    harness.press_unsettled("1").await;
+    assert_eq!(harness.app.nav.view_root, harness.root());
+    (sender, token, outside, far)
+}
+
+#[tokio::test]
+async fn switching_to_a_tab_outside_the_scan_keeps_the_other_tabs_scan_running() {
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let finished = harness.scan_of_fixture();
+    let (sender, token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert!(harness.screen().contains("far.txt"));
+    // The scan is still running, for a tree that is not shown, so the
+    // header does not claim this one is being scanned.
+    assert!(!token.is_cancelled());
+    assert_eq!(harness.app.parked_scans.len(), 1);
+    assert_eq!(harness.app.parked_scans[0].root, root);
+    assert!(harness.app.scan_progress.is_none());
+    assert!(harness.app.scan_rx.is_none());
+    assert!(!harness.screen().contains("scanning"));
+
+    // When it finishes, its result is kept rather than replacing this tree.
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.parked_scans.is_empty()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert!(harness.screen().contains("Scan of"), "{}", harness.screen());
+    assert!(
+        harness
+            .app
+            .scanned_cache
+            .as_ref()
+            .unwrap()
+            .contains_key(&root)
+    );
+
+    // Going back to tab 1 shows that finished scan at once.
+    harness.press_unsettled("1").await;
+    assert!(harness.app.pending_reach.is_none());
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    assert!(harness.app.has_full_scan);
+    assert!(harness.screen().contains("copy-a.bin"));
+}
+
+#[tokio::test]
+async fn coming_back_to_a_tab_whose_scan_is_still_running_resumes_it() {
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let finished = harness.scan_of_fixture();
+    let (sender, token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    assert_eq!(harness.app.parked_scans.len(), 1);
+
+    // No finished scan to show yet: tab 1's directory is listed again, and
+    // the scan that never stopped is what the header shows.
+    harness.app.scanned_cache.as_mut().unwrap().clear();
+    harness.press_unsettled("1").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    assert!(harness.app.parked_scans.is_empty());
+    assert!(harness.app.scan_rx.is_some() && harness.app.scan_progress.is_some());
+    assert!(!token.is_cancelled());
+    assert!(
+        harness.screen().contains("scanning"),
+        "{}",
+        harness.screen()
+    );
+
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.scan_rx.is_none()).await;
+    assert!(harness.app.has_full_scan);
+    assert!(harness.app.scan_progress.is_none());
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+}
+
+#[tokio::test]
+async fn bookmarks_are_written_off_the_ui_thread_one_after_another() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut harness = Harness::scanned().await;
+    let written: Arc<Mutex<Vec<(usize, std::thread::ThreadId)>>> = Arc::default();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let blocked = AtomicBool::new(false);
+    let log = Arc::clone(&written);
+    // The first write stalls, as on a slow disk, until the test lets it go.
+    harness.app.settings_writer = Arc::new(move |settings: &UserSettings| {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            gate.lock().unwrap().recv().unwrap();
+        }
+        log.lock()
+            .unwrap()
+            .push((settings.bookmarks.marks.len(), std::thread::current().id()));
+        Ok(())
+    });
+    let base = harness.app.user_settings.bookmarks.marks.len();
+    harness.app.set_bookmark('1');
+    harness.app.set_bookmark('2');
+    harness.app.set_bookmark('3');
+    // The interface carries on while the disk is stalled.
+    harness.press_unsettled("j").await;
+    assert!(written.lock().unwrap().is_empty());
+
+    release.send(()).unwrap();
+    harness.settle().await;
+    let written = written.lock().unwrap();
+    // Every change reached the disk, in the order it was made, so the last
+    // write is the newest and nothing was overwritten by an older one.
+    let sizes: Vec<usize> = written.iter().map(|(size, _)| *size).collect();
+    assert_eq!(sizes, [base + 1, base + 2, base + 3]);
+    assert!(
+        written
+            .iter()
+            .all(|(_, thread)| *thread != std::thread::current().id())
+    );
+    assert!(harness.app.error.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_bookmark_write_is_reported() {
+    let mut harness = Harness::scanned().await;
+    harness.app.settings_writer =
+        std::sync::Arc::new(|_| Err(std::io::Error::other("disk is full")));
+    harness.app.set_bookmark('x');
+    harness.settle().await;
+    let error = harness.app.error.as_ref().expect("the failure is shown");
+    assert!(
+        error.contains("Failed to save bookmarks: disk is full"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn going_up_keeps_the_finished_scan_of_the_directory_just_left() {
+    // Temporary directories are named with a leading dot.
+    let settings = UserSettings {
+        show_hidden: true,
+        ..UserSettings::default()
+    };
+    let mut harness = Harness::scanned_with(100, 30, settings).await;
+    let root = harness.root().to_path_buf();
+    harness.press("<bs>").await;
+    let parent = root.parent().unwrap().to_path_buf();
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert_eq!(tree.root_path, parent);
+    // The listing of the parent shows the directory left with its scanned
+    // contents, merged in where the listing was made (off the UI thread).
+    assert!(
+        tree.find(&root.join("src/nested")).is_some(),
+        "the scan of {} was not kept",
+        root.display()
+    );
+}
+
 #[tokio::test]
 async fn the_saved_default_layout_is_used_at_startup() {
     let settings = UserSettings {

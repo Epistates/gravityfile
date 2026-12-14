@@ -1,0 +1,7 @@
+[[keymap]]
+on = "<C-"
+run = "no_such_action"
+
+[[keymap]]
+on = ["<Q-z>", "<>", "ab", "<F99>"]
+run = "quit"

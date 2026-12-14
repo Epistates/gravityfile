@@ -16,6 +16,7 @@ libfuzzer-sys = "0.4"
 gravityfile-core = { path = "../crates/gravityfile-core" }
 gravityfile-scan = { path = "../crates/gravityfile-scan" }
 gravityfile-plugin = { path = "../crates/gravityfile-plugin" }
+gravityfile-tui = { path = "../crates/gravityfile-tui" }
 # The CLI package, for the export encoder it exposes to these targets only
 gravityfile = { path = ".." }
 serde_json = "1"
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "plugin_manifest"
 path = "fuzz_targets/plugin_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keymap"
+path = "fuzz_targets/keymap.rs"
 test = false
 doc = false
 bench = false

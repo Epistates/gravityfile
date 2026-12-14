@@ -5,12 +5,16 @@
 //! history, every layout's selection and the state derived from the view in
 //! step, so no caller has to remember which caches to refresh.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gravityfile_core::FileNode;
+use gravityfile_core::{FileNode, FileTree};
 
-use super::state::{AppMode, LayoutMode, Listed, ListingFor, View, Visit};
+use super::state::{
+    AppMode, Arrival, LayoutMode, Listed, ListingFor, PendingReach, ReachStage, Resolved, View,
+    Visit,
+};
 use super::{App, quick_list_with_settings};
 use crate::ui::{TreeState, TreeView};
 
@@ -40,11 +44,28 @@ impl SelectionMemo {
     }
 }
 
+/// Replace each directory in `node`'s children that has a finished scan in
+/// `cache` with that scan, so its sizes and contents show at once.
+fn merge_cached_scans(
+    cache: &HashMap<PathBuf, Arc<FileTree>>,
+    node: &mut FileNode,
+    node_path: &Path,
+) {
+    for child in &mut node.children {
+        if child.is_dir()
+            && let Some(cached) = cache.get(&node_path.join(child.file_name()))
+        {
+            *child = cached.root.clone();
+        }
+    }
+}
+
 impl App {
     /// Go into `dir`, recording the current place so going back returns to
     /// it. Selects `select` there; without one, entering a place that was
     /// left by going back resumes it, and anywhere else starts at the top.
     pub(super) fn enter(&mut self, dir: PathBuf, select: Option<PathBuf>) {
+        self.supersede_reach();
         let origin = self.current_visit();
         self.enter_from(origin, dir, select);
     }
@@ -54,9 +75,7 @@ impl App {
     /// scanning on startup is enabled, replacing the tree.
     pub(super) fn go_to(&mut self, dir: PathBuf) {
         let origin = self.current_visit();
-        if let Some(dir) = self.reach(&dir, true) {
-            self.enter_from(origin, dir, None);
-        }
+        self.reach(dir, true, Arrival::GoTo { origin });
     }
 
     fn enter_from(&mut self, origin: Visit, dir: PathBuf, select: Option<PathBuf>) {
@@ -93,29 +112,45 @@ impl App {
     pub(super) fn go_back(&mut self) {
         let current = self.current_visit();
         if let Some(visit) = self.nav.back.last().cloned() {
-            let Some(dir) = self.reach(&visit.dir, false) else {
-                return;
-            };
-            self.nav.back.pop();
-            self.nav.forward.push(current);
-            self.nav.tree_state.expanded = visit.expanded;
-            self.place(dir, visit.selected);
+            self.reach(visit.dir.clone(), false, Arrival::Back { visit, current });
             return;
         }
         let Some(parent) = self.nav.view_root.parent().map(Path::to_path_buf) else {
             return;
         };
         let left = self.nav.view_root.clone();
-        let Some(parent) = self.reach(&parent, false) else {
-            return;
-        };
-        self.nav.tree_state.collapse(&left);
-        self.nav.forward.push(current);
-        self.place(parent, Some(left));
+        self.reach(parent, false, Arrival::Up { left, current });
+    }
+
+    /// Finish a navigation whose destination `dir` is now in the tree.
+    fn arrive(&mut self, dir: PathBuf, then: Arrival) {
+        match then {
+            Arrival::GoTo { origin } => self.enter_from(origin, dir, None),
+            Arrival::Back { visit, current } => {
+                if self
+                    .nav
+                    .back
+                    .last()
+                    .is_some_and(|last| last.dir == visit.dir)
+                {
+                    self.nav.back.pop();
+                }
+                self.nav.forward.push(current);
+                self.nav.tree_state.expanded = visit.expanded;
+                self.place(dir, visit.selected);
+            }
+            Arrival::Up { left, current } => {
+                self.nav.tree_state.collapse(&left);
+                self.nav.forward.push(current);
+                self.place(dir, Some(left));
+            }
+            Arrival::Tab => self.place(dir, None),
+        }
     }
 
     /// Return to the scan root, forgetting the history.
     pub(super) fn go_to_root(&mut self) {
+        self.supersede_reach();
         self.nav.back.clear();
         self.nav.forward.clear();
         self.place(self.path.clone(), None);
@@ -183,11 +218,10 @@ impl App {
             .tree
             .as_ref()
             .is_some_and(|tree| !self.nav.view_root.starts_with(&tree.root_path));
+        self.supersede_reach();
         if outside_scan {
             let dir = self.nav.view_root.clone();
-            if let Some(dir) = self.reach(&dir, true) {
-                self.place(dir, None);
-            }
+            self.reach(dir, true, Arrival::Tab);
         } else {
             self.leave_vanished_view();
         }
@@ -215,6 +249,7 @@ impl App {
     /// Show `dir` without touching the history, selecting `select` there or
     /// the first entry.
     pub(super) fn place(&mut self, dir: PathBuf, select: Option<PathBuf>) {
+        self.supersede_reach();
         self.nav.view_root = dir;
         self.nav.tree_state.expand(&self.nav.view_root);
         self.select_entry(select.as_deref());
@@ -428,19 +463,23 @@ impl App {
         }
     }
 
-    /// Make sure `dir` is in the tree. When it is not, the tree is replaced
-    /// with a listing of `dir`, keeping a finished scan so its sizes show
-    /// when coming back, and `scan` starts scanning it if scanning on
-    /// startup is enabled. Returns the directory to view, or `None` when it
-    /// cannot be listed, in which case nothing changes.
-    fn reach(&mut self, dir: &Path, scan: bool) -> Option<PathBuf> {
+    /// Make sure `dir` is in the tree, then finish the navigation with
+    /// `then`. When it is not, the tree is replaced with a listing of `dir`,
+    /// keeping a finished scan so its sizes show when coming back, and `scan`
+    /// starts scanning it if scanning on startup is enabled. The listing runs
+    /// on the blocking pool, so a stalled mount cannot freeze the interface:
+    /// the navigation is pending until it arrives, and a newer one (or Esc)
+    /// replaces it. A directory that cannot be listed changes nothing.
+    fn reach(&mut self, dir: PathBuf, scan: bool, then: Arrival) {
+        self.supersede_reach();
         let loaded = self
             .tree
             .as_ref()
-            .and_then(|tree| tree.find(dir))
+            .and_then(|tree| tree.find(&dir))
             .is_some_and(FileNode::is_dir);
         if loaded {
-            return Some(dir.to_path_buf());
+            self.arrive(dir, then);
+            return;
         }
         if self.snapshot.is_some() {
             self.operation_message = Some((
@@ -450,28 +489,158 @@ impl App {
                     gravityfile_core::escape_filename(dir.as_os_str())
                 ),
             ));
-            return None;
+            self.needs_redraw = true;
+            self.abandon_arrival(&then);
+            return;
         }
-        let mut listing = self.load_directory_listing(dir)?;
+        // A finished scan of this very directory needs no listing.
+        let cached = self
+            .scanned_cache
+            .as_mut()
+            .and_then(|cache| cache.remove(&dir));
+        if let Some(cached) = cached {
+            let root = self.replace_tree(cached, true, false);
+            self.arrive(root, then);
+            return;
+        }
+        self.reach_seq += 1;
+        let id = self.reach_seq;
+        self.pending_reach = Some(PendingReach {
+            id,
+            dir: dir.clone(),
+            stage: ReachStage::Listing { scan, then },
+        });
+        self.needs_redraw = true;
+        self.request_listing(dir, ListingFor::Reach(id));
+    }
+
+    /// Drop the navigation that is waiting on the filesystem, because
+    /// another has taken its place.
+    pub(super) fn supersede_reach(&mut self) {
+        if self.pending_reach.take().is_some() {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Esc: stop waiting for the navigation in progress.
+    pub(super) fn cancel_reach(&mut self) {
+        let Some(pending) = self.pending_reach.take() else {
+            return;
+        };
+        if let ReachStage::Listing { then, .. } = &pending.stage {
+            self.abandon_arrival(then);
+        }
+        self.operation_message = Some((
+            true,
+            format!(
+                "Cancelled opening {}",
+                gravityfile_core::escape_filename(pending.dir.as_os_str())
+            ),
+        ));
+        self.needs_redraw = true;
+    }
+
+    /// A tab was activated before its place could be shown: until it can,
+    /// it shows the scan root rather than a directory the tree lacks.
+    fn abandon_arrival(&mut self, then: &Arrival) {
+        if matches!(then, Arrival::Tab) {
+            self.place(self.path.clone(), None);
+        }
+    }
+
+    /// Put the finished navigation request `id` in place, or report why it
+    /// failed. A request that was replaced or cancelled is ignored.
+    fn finish_reach(&mut self, id: u64, listing: Result<Box<gravityfile_core::FileTree>, String>) {
+        let Some(pending) = self.pending_reach.take_if(|pending| pending.id == id) else {
+            return;
+        };
+        let ReachStage::Listing { scan, then } = pending.stage else {
+            return;
+        };
+        self.needs_redraw = true;
+        match listing {
+            Ok(listing) => {
+                let root = self.replace_tree(Arc::new(*listing), false, scan);
+                self.arrive(root, then);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.abandon_arrival(&then);
+            }
+        }
+    }
+
+    /// Make `tree`, which is a full scan when `full`, the tree shown. The
+    /// old one is kept for coming back if it was a full scan, and a scan
+    /// under way for it carries on in the background. Returns the new root.
+    fn replace_tree(
+        &mut self,
+        tree: Arc<gravityfile_core::FileTree>,
+        full: bool,
+        scan: bool,
+    ) -> PathBuf {
         if let Some(tree) = &self.tree
             && self.has_full_scan
             && let Some(cache) = &mut self.scanned_cache
         {
             cache.insert(tree.root_path.clone(), Arc::clone(tree));
         }
-        let root = listing.root_path.clone();
-        self.merge_cached_scans_into_tree(&mut listing.root, &root);
-        self.cancel_scan();
+        let root = tree.root_path.clone();
+        let resumed = self.move_scan_aside(&root);
         self.path = root.clone();
-        self.install_tree(listing);
+        self.install_shared_tree(tree);
         self.nav.tree_state = TreeState::new(root.clone());
         self.duplicates = None;
         self.age_report = None;
-        self.has_full_scan = false;
-        if scan && self.scan_on_startup {
+        self.has_full_scan = full;
+        if scan && self.scan_on_startup && !resumed {
             self.start_scan();
         }
-        Some(root)
+        root
+    }
+
+    /// Resolve `work` (which turns what the user typed into a directory)
+    /// on the blocking pool, then go there. Like a listing, it is pending
+    /// until it answers, and a newer navigation or Esc replaces it.
+    pub(super) fn resolve_then_go(
+        &mut self,
+        shown: PathBuf,
+        work: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) {
+        self.reach_seq += 1;
+        let id = self.reach_seq;
+        self.pending_reach = Some(PendingReach {
+            id,
+            dir: shown,
+            stage: ReachStage::Resolving,
+        });
+        self.needs_redraw = true;
+        let run = move || Resolved { id, result: work() };
+        // Without a runtime there is no loop to report to; resolve in place.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.finish_resolve(run());
+            return;
+        };
+        self.resolves_in_flight += 1;
+        let sender = self.resolve_tx.clone();
+        runtime.spawn_blocking(move || {
+            let _ = sender.send(run());
+        });
+    }
+
+    /// Go to a resolved path, unless the request was replaced meanwhile.
+    pub(super) fn finish_resolve(&mut self, resolved: Resolved) {
+        let current = self.pending_reach.take_if(|pending| {
+            pending.id == resolved.id && matches!(pending.stage, ReachStage::Resolving)
+        });
+        if current.is_none() {
+            return;
+        }
+        self.needs_redraw = true;
+        match resolved.result {
+            Ok(path) => self.go_to(path),
+            Err(error) => self.error = Some(error),
+        }
     }
 
     /// Lazy load a directory's children using quick_list.
@@ -516,9 +685,29 @@ impl App {
         }
         let settings = self.user_settings.clone();
         let apparent = self.apparent_size;
+        // Cached scans replace the listing's directories with copies of the
+        // scanned subtrees, which is as slow as the tree is big: done here,
+        // on the blocking pool, rather than when the listing arrives.
+        let mut cache = (purpose != ListingFor::Children)
+            .then(|| self.scanned_cache.clone())
+            .flatten();
+        // Replacing the tree keeps a finished scan of it, which the new
+        // listing shows if it lists the directory that holds it.
+        if matches!(purpose, ListingFor::Reach(_))
+            && self.has_full_scan
+            && let (Some(cache), Some(tree)) = (&mut cache, &self.tree)
+        {
+            cache.insert(tree.root_path.clone(), Arc::clone(tree));
+        }
         let list = move || {
             let result = quick_list_with_settings(&dir, &settings, apparent)
-                .map(Box::new)
+                .map(|mut listing| {
+                    if let Some(cache) = &cache {
+                        let root = listing.root_path.clone();
+                        merge_cached_scans(cache, &mut listing.root, &root);
+                    }
+                    Box::new(listing)
+                })
                 .map_err(|error| format!("Cannot list {}: {error}", dir.display()));
             Listed {
                 dir,
@@ -542,16 +731,22 @@ impl App {
     /// finished meanwhile has newer data, so a stale listing is dropped.
     pub(super) fn finish_listing(&mut self, listed: Listed) {
         self.listings.remove(&(listed.purpose, listed.dir.clone()));
+        if let ListingFor::Reach(id) = listed.purpose {
+            self.finish_reach(id, listed.result);
+            return;
+        }
         let mut listing = match listed.result {
             Ok(listing) => *listing,
             Err(error) => {
-                if listed.purpose == ListingFor::Children {
-                    self.error = Some(error);
+                match listed.purpose {
+                    ListingFor::Children => self.error = Some(error),
+                    ListingFor::Parent | ListingFor::Reach(_) => {}
                 }
                 return;
             }
         };
         match listed.purpose {
+            ListingFor::Reach(_) => {}
             ListingFor::Children => {
                 let sort_mode = self.sort_mode;
                 let memo = self.capture_selection();
@@ -578,24 +773,9 @@ impl App {
                         && tree.root_path.parent() == Some(listed.dir.as_path())
                 });
                 if current {
-                    self.merge_cached_scans_into_tree(&mut listing.root, &listed.dir);
                     self.cached_parent_tree = Some(listing);
                     self.needs_redraw = true;
                 }
-            }
-        }
-    }
-
-    pub(super) fn load_directory_listing(
-        &mut self,
-        path: &Path,
-    ) -> Option<gravityfile_core::FileTree> {
-        match quick_list_with_settings(path, &self.user_settings, self.apparent_size) {
-            Ok(tree) => Some(tree),
-            Err(error) => {
-                self.error = Some(format!("Cannot list {}: {error}", path.display()));
-                self.needs_redraw = true;
-                None
             }
         }
     }
@@ -618,27 +798,6 @@ impl App {
                 .find(|child| child.file_name() == name)?;
         }
         Some(found)
-    }
-
-    /// Merge cached scan data into a tree node's children.
-    /// For each child directory in the node, if we have cached scan data,
-    /// replace the placeholder child with the fully scanned version.
-    pub(super) fn merge_cached_scans_into_tree(
-        &self,
-        node: &mut gravityfile_core::FileNode,
-        node_path: &Path,
-    ) {
-        for child in &mut node.children {
-            if child.is_dir() {
-                let child_path = node_path.join(child.file_name());
-                if let Some(cached_tree) =
-                    self.scanned_cache.as_ref().and_then(|c| c.get(&child_path))
-                {
-                    // Replace this child with the cached scan data
-                    *child = cached_tree.root.clone();
-                }
-            }
-        }
     }
 
     /// Update the cached parent tree for Miller columns display.

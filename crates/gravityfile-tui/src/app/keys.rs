@@ -219,6 +219,8 @@ impl App {
                 // or cancelling work. Subsequent Esc retains normal behavior.
                 if self.error.take().is_some() {
                     self.needs_redraw = true;
+                } else if self.pending_reach.is_some() {
+                    self.cancel_reach();
                 } else if !self.clipboard.is_empty() {
                     self.clipboard.clear();
                 } else if !self.marked.is_empty() {
@@ -541,13 +543,16 @@ impl App {
             self.nav.view_root.join(path_str)
         };
 
-        // Canonicalize to resolve .. and .
-        let path = dunce::canonicalize(&path).unwrap_or(path);
-        if path.is_dir() {
-            self.go_to(path);
-        } else {
-            self.error = Some(format!("Not a directory: {}", path.display()));
-        }
+        // Canonicalize to resolve .. and ., off the UI thread: a stalled
+        // mount would otherwise freeze the interface.
+        self.resolve_then_go(path.clone(), move || {
+            let path = dunce::canonicalize(&path).unwrap_or(path);
+            if path.is_dir() {
+                Ok(path)
+            } else {
+                Err(format!("Not a directory: {}", path.display()))
+            }
+        });
     }
 
     /// Handle key events in input modes (Renaming, CreatingFile, CreatingDirectory).
@@ -654,9 +659,7 @@ impl App {
         self.user_settings
             .bookmarks
             .set(key, self.nav.view_root.clone());
-        if let Err(error) = self.user_settings.save() {
-            self.error = Some(format!("Failed to save bookmarks: {error}"));
-        }
+        self.save_bookmarks();
     }
 
     /// Resolve and prepare a bookmark destination before changing navigation.
@@ -665,18 +668,15 @@ impl App {
             self.error = Some(format!("Bookmark '{key}' is not set"));
             return;
         };
-        let path = match dunce::canonicalize(&saved_path) {
-            Ok(path) => path,
-            Err(error) => {
-                self.error = Some(format!("Cannot open bookmark '{key}': {error}"));
-                return;
+        self.resolve_then_go(saved_path.clone(), move || {
+            let path = dunce::canonicalize(&saved_path)
+                .map_err(|error| format!("Cannot open bookmark '{key}': {error}"))?;
+            if path.is_dir() {
+                Ok(path)
+            } else {
+                Err(format!("Bookmark '{key}' is not a directory"))
             }
-        };
-        if !path.is_dir() {
-            self.error = Some(format!("Bookmark '{key}' is not a directory"));
-            return;
-        }
-        self.go_to(path);
+        });
     }
 
     /// Handle input in the bookmark list modal.
@@ -749,9 +749,7 @@ impl App {
                     if let Some((key, _)) = entries.get(state.selected) {
                         let key = *key;
                         self.user_settings.bookmarks.remove(key);
-                        if let Err(error) = self.user_settings.save() {
-                            self.error = Some(format!("Failed to save bookmarks: {error}"));
-                        }
+                        self.save_bookmarks();
                     }
                 }
                 // Update state after deletion

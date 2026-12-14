@@ -37,7 +37,7 @@ msrv:
 snapshots:
     cargo insta test --test snapshots --review
 
-# Fuzz TARGET (snapshot, units, history, glob, tree_json or plugin_manifest)
+# Fuzz TARGET (snapshot, units, history, glob, tree_json, plugin_manifest or keymap)
 # for SECONDS; needs nightly and cargo-fuzz
 fuzz TARGET="snapshot" SECONDS="60":
     mkdir -p fuzz/corpus/{{TARGET}} fuzz/seeds/{{TARGET}}

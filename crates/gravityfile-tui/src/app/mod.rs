@@ -91,10 +91,18 @@ enum Background {
     Archive(Option<ArchiveCompletion>),
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
+    Resolved(Option<state::Resolved>),
+    /// A settings write finished, with the error if it failed.
+    Saved(Option<Result<(), String>>),
+    /// A scan for a tree that is not shown, by its root.
+    Parked(PathBuf, Option<ScanResult>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
     PluginsLoaded(Option<plugins::PluginsLoad>),
 }
+
+/// Writes a settings snapshot to its file.
+type SettingsWriter = Arc<dyn Fn(&UserSettings) -> std::io::Result<()> + Send + Sync>;
 
 /// Main application state.
 pub struct App {
@@ -255,6 +263,26 @@ pub struct App {
     listing_rx: mpsc::UnboundedReceiver<state::Listed>,
     /// Listings in flight, so one directory is not listed twice at once.
     listings: HashSet<(state::ListingFor, PathBuf)>,
+    /// Paths being resolved off the UI thread report here.
+    resolve_tx: mpsc::UnboundedSender<state::Resolved>,
+    resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
+    /// Resolutions started and not yet reported, answered or not.
+    resolves_in_flight: usize,
+    /// Writes the settings file off the UI thread, one snapshot at a time in
+    /// the order they were queued. Started on first use.
+    settings_queue: Option<mpsc::UnboundedSender<UserSettings>>,
+    settings_saved_tx: mpsc::UnboundedSender<Result<(), String>>,
+    settings_saved_rx: mpsc::UnboundedReceiver<Result<(), String>>,
+    /// Snapshots queued and not yet reported as written.
+    saves_in_flight: usize,
+    /// How a snapshot reaches the disk; replaced in tests.
+    settings_writer: SettingsWriter,
+    /// Scans carrying on for trees that are not shown.
+    parked_scans: Vec<state::ParkedScan>,
+    /// The navigation waiting on the filesystem, if any.
+    pending_reach: Option<state::PendingReach>,
+    /// The id of the latest navigation request.
+    reach_seq: u64,
     /// The scan history to add full scans to; None when not recording.
     history_file: Option<PathBuf>,
     history_rx: Option<oneshot::Receiver<Option<gravityfile_core::history::Record>>>,
@@ -387,6 +415,8 @@ impl App {
 
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
+        let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
+        let (settings_saved_tx, settings_saved_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
         let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
         // Unit tests must never write to the user's real history.
@@ -487,6 +517,17 @@ impl App {
             listing_tx,
             listing_rx,
             listings: HashSet::new(),
+            resolve_tx,
+            resolve_rx,
+            resolves_in_flight: 0,
+            settings_queue: None,
+            settings_saved_tx,
+            settings_saved_rx,
+            saves_in_flight: 0,
+            settings_writer: Arc::new(UserSettings::save),
+            parked_scans: Vec::new(),
+            pending_reach: None,
+            reach_seq: 0,
             cached_parent_tree: None,
             pending_suspend_command: None,
             pending_deletion: None,
@@ -666,8 +707,12 @@ impl App {
 
         self.dispatch_and_wait(gravityfile_plugin::Hook::OnShutdown)
             .await;
+        self.flush_settings_saves().await;
 
         self.scan_token.cancel();
+        for parked in &self.parked_scans {
+            parked.token.cancel();
+        }
         self.op_token.cancel();
         self.cancel_archive_operation();
 
@@ -1402,9 +1447,11 @@ mod tests {
             let origin = app.path.clone();
             app.user_settings.bookmarks.set('d', destination);
             app.jump_to_bookmark('d');
+            finish_navigation(&mut app).await;
             let current = app.nav.view_root.clone();
             let token = app.scan_token.clone();
             app.go_back();
+            finish_navigation(&mut app).await;
             assert!(token.is_cancelled());
             assert_eq!(app.nav.view_root, origin);
             assert_eq!(app.tree.as_ref().unwrap().root_path, origin);
@@ -1419,11 +1466,13 @@ mod tests {
             assert!(app.nav.back.is_empty());
             assert_eq!(app.nav.forward.last().unwrap().dir, current);
             app.jump_to_bookmark('d');
+            finish_navigation(&mut app).await;
             let before = Arc::clone(app.tree.as_ref().unwrap());
             let history = app.nav.back.clone();
             let forward = app.nav.forward.clone();
             std::fs::rename(&origin, fixture.path().join("moved-origin")).unwrap();
             app.go_back();
+            finish_navigation(&mut app).await;
             assert_eq!(app.nav.view_root, current);
             assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &before));
             assert_eq!(app.nav.back, history);
@@ -2725,6 +2774,7 @@ mod tests {
             .to_path_buf();
 
         app.go_back();
+        finish_navigation(&mut app).await;
         assert_eq!(app.nav.view_root, parent);
     }
 
@@ -3514,6 +3564,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
+                finish_navigation(&mut app).await;
                 assert_eq!(app.nav.view_root, destination, "{action}");
                 assert!(app.nav.forward.is_empty(), "{action}");
                 let origin = app.nav.back.last().unwrap();
@@ -4409,6 +4460,20 @@ mod tests {
             if done {
                 return;
             }
+        }
+    }
+
+    /// Deliver results until the navigation waiting on the filesystem, if
+    /// any, and the listings it started have finished. Unlike [`pump`], it
+    /// does not wait for unrelated work such as plugin hooks.
+    async fn finish_navigation(app: &mut App) {
+        while app.pending_reach.is_some() || app.resolves_in_flight > 0 || !app.listings.is_empty()
+        {
+            let background =
+                tokio::time::timeout(std::time::Duration::from_secs(10), app.next_background())
+                    .await
+                    .expect("the navigation stopped making progress");
+            app.handle_background(background);
         }
     }
 

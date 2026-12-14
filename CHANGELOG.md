@@ -63,6 +63,20 @@ behaviour changes before upgrading.
 - The cursor and a Visual selection stay on the same entry when a scan
   finishes, a refresh lands, a rename happens or the sort changes, and lists
   are clamped after rows are deleted.
+- Going to a directory outside the scanned tree (a typed path, a bookmark,
+  going up past the scan root, or switching to a tab there) no longer freezes
+  the interface on a slow or hung mount. The path is resolved and the directory
+  listed in the background, the header shows "opening ..." and Esc cancels it,
+  and a newer navigation replaces an older one still waiting.
+- Switching to a tab that is outside the scanned tree no longer cancels the
+  scan running for another tab. It carries on in the background, its result is
+  kept and shown when you go back, and going back while it still runs picks it
+  up again.
+- Saving or deleting a bookmark no longer writes the settings file on the UI
+  thread. Writes are queued in order, so a quick second change cannot be
+  overwritten by an older one, a failure shows as an error, and quitting waits
+  briefly for them. Showing a directory above the scan root also copies the
+  finished scans of its subdirectories off the UI thread now.
 - Esc and `q` cancel a running delete, and Ctrl-C quits from every mode after
   stopping the work. A panic, SIGTERM or SIGHUP no longer leaves the shell in
   raw mode with mouse reporting on.
@@ -141,6 +155,10 @@ behaviour changes before upgrading.
   Enter on a program, installer or shortcut (`.command`, `.app`, `.dmg` and
   similar) asks for a second Enter. `$EDITOR` and `$VISUAL` may carry arguments
   such as `code -w`.
+- Going to a directory whose finished scan was kept, because you left it by
+  going up past the scan root or by switching tab, shows that scan at once
+  instead of listing the directory again and rescanning it. Press `R` to
+  rescan.
 - Snapshots no longer preview local files, and `x` and `:cut` are refused in
   one.
 - `grav duplicates SNAPSHOT` warns that it compares the live files at the
@@ -177,6 +195,7 @@ behaviour changes before upgrading.
   literal needs `nlink: 0`.
 - `GitStatusCache::initialize_filtered`, which loads git status only for what
   a scan with a given `ScanConfig` keeps.
+- A fuzz target for key notation and `keymap.toml`.
 - Public API: `gravityfile_core::time_serde`, `Timestamps::unknown` and
   `known_modified`, `FileNode::is_truncated`, `FileTree::{remove_all,
   is_truncated}`, `NodeBudget`, `FileTree::deserialize_with_budget`;
