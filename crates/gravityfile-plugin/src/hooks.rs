@@ -577,4 +577,40 @@ mod tests {
         assert_eq!(NoticeLevel::parse("warning"), NoticeLevel::Warn);
         assert_eq!(NoticeLevel::parse("loud"), NoticeLevel::Info);
     }
+
+    #[test]
+    fn the_fields_a_plugin_sees_match_the_serialised_hook() {
+        for hook in every_hook() {
+            let json = serde_json::to_value(&hook).unwrap();
+            let mut serialised: Vec<&str> = json
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|key| *key != "type")
+                .collect();
+            let mut fields: Vec<&str> = hook.fields().iter().map(|(key, _)| *key).collect();
+            serialised.sort_unstable();
+            fields.sort_unstable();
+            assert_eq!(fields, serialised, "{}", hook.name());
+            assert_eq!(json["type"], hook.name());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_with_paths_that_are_not_utf8_survive_serialisation() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/data/\xff\xfe".to_vec()));
+        let hook = Hook::OnDeleteStart {
+            items: vec![odd.clone(), PathBuf::from("/plain")],
+            use_trash: true,
+        };
+        let json = serde_json::to_string(&hook).unwrap();
+        let Hook::OnDeleteStart { items, use_trash } = serde_json::from_str(&json).unwrap() else {
+            panic!("wrong hook");
+        };
+        assert_eq!(items, [odd, PathBuf::from("/plain")]);
+        assert!(use_trash);
+    }
 }

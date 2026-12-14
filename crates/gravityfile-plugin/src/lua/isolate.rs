@@ -375,4 +375,98 @@ mod tests {
 
         assert!(matches!(value, Value::Integer(42)));
     }
+
+    #[tokio::test]
+    async fn pcall_and_coroutines_cannot_outlive_the_deadline() {
+        for code in [
+            "while true do pcall(function() while true do end end) end",
+            "coroutine.wrap(function() while true do end end)()",
+            "while true do xpcall(function() error('x') end, function() while true do end end) end",
+        ] {
+            let context = context(100);
+            let started = Instant::now();
+            let error = context
+                .execute(code.as_bytes(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, PluginError::Timeout { .. }),
+                "{code}: {error:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_context_is_abandoned() {
+        let context = context(50);
+        let error = context
+            .execute(b"while true do end", CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PluginError::Timeout { .. }));
+        // Nothing else runs in it, and nothing waits on it.
+        let started = Instant::now();
+        for _ in 0..3 {
+            let error = context
+                .execute(b"return 1", CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("abandoned"), "{error}");
+        }
+        assert!(context.get_global("x").is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_call_queued_behind_another_returns_at_once() {
+        let context = Arc::new(context(5_000));
+        let busy = {
+            let context = Arc::clone(&context);
+            tokio::spawn(async move {
+                context
+                    .execute(b"while true do end", CancellationToken::new())
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cancel = CancellationToken::new();
+        let waiting = context.execute(b"return 1", cancel.clone());
+        tokio::pin!(waiting);
+        let started = Instant::now();
+        tokio::select! {
+            _ = &mut waiting => panic!("must wait for the running call"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => cancel.cancel(),
+        }
+        let error = waiting.await.unwrap_err();
+        assert!(matches!(error, PluginError::Cancelled { .. }), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Reading a global does not wait for the running call either.
+        assert!(
+            context
+                .get_global("x")
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        busy.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_call_stops_the_code_it_started() {
+        let context = context(10_000);
+        {
+            let call = context.execute(b"while true do end", CancellationToken::new());
+            let _ = tokio::time::timeout(Duration::from_millis(100), call).await;
+        }
+        // The abandoned loop is cancelled; the VM frees up promptly.
+        let value = tokio::time::timeout(
+            Duration::from_secs(3),
+            context.execute(b"return 7", CancellationToken::new()),
+        )
+        .await
+        .expect("the abandoned call released the VM")
+        .unwrap();
+        assert!(matches!(value, Value::Integer(7)));
+    }
 }

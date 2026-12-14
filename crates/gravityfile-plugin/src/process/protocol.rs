@@ -434,4 +434,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn only_errors_in_the_plugins_own_code_leave_the_worker_in_use() {
+        let named = |error: PluginError| Failure::from(error);
+        let ordinary = named(PluginError::ExecutionError {
+            name: "guard".into(),
+            message: "attempt to index a nil value".into(),
+        });
+        assert!(ordinary.recoverable);
+        assert_eq!(ordinary.plugin.as_deref(), Some("guard"));
+        assert_eq!(ordinary.message, "attempt to index a nil value");
+        assert!(
+            named(PluginError::LoadError {
+                name: "x".into(),
+                message: "y".into()
+            })
+            .recoverable
+        );
+        for error in [
+            PluginError::Timeout {
+                name: "x".into(),
+                timeout_ms: 5,
+            },
+            PluginError::Cancelled { name: "x".into() },
+            PluginError::Serialization("bad".into()),
+            PluginError::Io(io::Error::other("pipe")),
+        ] {
+            assert!(!named(error).recoverable);
+        }
+    }
 }

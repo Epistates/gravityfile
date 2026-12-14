@@ -85,7 +85,9 @@ fn open_readable_file(
     let limit = match sandbox {
         Some(sb) => {
             let wanted = requested_limit.unwrap_or(sb.max_read_size);
-            if wanted > sb.max_read_size && length > sb.max_read_size as u64 {
+            // No limit asks for the whole file.
+            let over = requested_limit.is_none() || wanted > sb.max_read_size;
+            if over && length > sb.max_read_size as u64 {
                 return Err(mlua::Error::external(format!(
                     "Read denied: file too large ({length} bytes > {} limit)",
                     sb.max_read_size
@@ -371,5 +373,145 @@ mod tests {
             .eval::<bool>()
             .unwrap();
         assert!(is_symlink);
+    }
+
+    /// A Lua state with `fs` limited to `root`, `max_read_size` bytes.
+    fn fs_lua(root: &std::path::Path, max_read_size: usize) -> Lua {
+        let mut sandbox = SandboxConfig::minimal().allow_read(root);
+        sandbox.max_read_size = max_read_size;
+        let lua = Lua::new();
+        let fs = create_fs_api(&lua, Some(sandbox)).unwrap();
+        lua.globals().set("fs", fs).unwrap();
+        lua
+    }
+
+    fn read(lua: &Lua, call: &str, path: &std::path::Path) -> mlua::Result<Option<Vec<u8>>> {
+        lua.globals()
+            .set("path", path.to_string_lossy().as_ref())
+            .unwrap();
+        let value: LuaValue = lua.load(format!("return {call}")).eval()?;
+        Ok(match value {
+            LuaValue::String(text) => Some(text.as_bytes().to_vec()),
+            _ => None,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_fifo_fails_at_once_instead_of_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe");
+        let native = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the NUL-terminated path is valid for this call, in our private fixture.
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+        let root = temp.path().to_path_buf();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lua = fs_lua(&root, 1024);
+            for call in ["fs.read(path)", "fs.read_bytes(path)"] {
+                let outcome = read(&lua, call, &root.join("pipe"));
+                let _ = done.send(outcome.map_err(|e| e.to_string()));
+            }
+        });
+        for _ in 0..2 {
+            let outcome = result
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("opening a FIFO must not block");
+            assert!(outcome.unwrap_err().contains("not a regular file"));
+        }
+    }
+
+    #[test]
+    fn a_small_limit_reads_the_start_of_a_file_larger_than_the_sandbox_allows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.txt");
+        std::fs::write(&path, "0123456789abcdef").unwrap();
+        let lua = fs_lua(temp.path(), 8);
+        assert_eq!(
+            read(&lua, "fs.read(path, 4)", &path).unwrap().unwrap(),
+            b"0123"
+        );
+        assert_eq!(
+            read(&lua, "fs.read(path, 8)", &path).unwrap().unwrap(),
+            b"01234567"
+        );
+        // Without a limit, or with a larger one, the sandbox's cap applies and
+        // a file over it is refused rather than silently cut.
+        assert!(read(&lua, "fs.read(path)", &path).is_err());
+        assert!(read(&lua, "fs.read(path, 100)", &path).is_err());
+    }
+
+    #[test]
+    fn binary_files_and_cut_characters_do_not_raise_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("bin");
+        std::fs::write(&binary, [b'a', 0xff, 0xfe, b'b']).unwrap();
+        let text = temp.path().join("text");
+        std::fs::write(&text, "ééé").unwrap(); // six bytes
+        let lua = fs_lua(temp.path(), 1024);
+        assert_eq!(
+            read(&lua, "fs.read(path)", &binary).unwrap().unwrap(),
+            "a\u{fffd}\u{fffd}b".as_bytes()
+        );
+        assert_eq!(
+            read(&lua, "fs.read_bytes(path)", &binary).unwrap().unwrap(),
+            [b'a', 0xff, 0xfe, b'b']
+        );
+        // A limit of three bytes cuts the second é in half: it is dropped.
+        assert_eq!(
+            read(&lua, "fs.read(path, 3)", &text).unwrap().unwrap(),
+            "é".as_bytes()
+        );
+        assert_eq!(
+            read(&lua, "fs.read(path, 4)", &text).unwrap().unwrap(),
+            "éé".as_bytes()
+        );
+        assert_eq!(read(&lua, "fs.read(path, 0)", &text).unwrap().unwrap(), b"");
+    }
+
+    #[test]
+    fn a_sibling_directory_named_like_the_root_is_outside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("scan");
+        let sibling = temp.path().join("scan-secrets");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(root.join("in.txt"), "inside").unwrap();
+        std::fs::write(sibling.join("out.txt"), "outside").unwrap();
+        let lua = fs_lua(&root, 1024);
+        assert_eq!(
+            read(&lua, "fs.read(path)", &root.join("in.txt"))
+                .unwrap()
+                .unwrap(),
+            b"inside"
+        );
+        let error = read(&lua, "fs.read(path)", &sibling.join("out.txt")).unwrap_err();
+        assert!(error.to_string().contains("denied"));
+        // A `..` out of the root, and a missing file under it, behave the same.
+        let dotted = root.join("..").join("scan-secrets").join("out.txt");
+        assert!(read(&lua, "fs.read(path)", &dotted).is_err());
+        assert_eq!(
+            read(&lua, "fs.exists(path)", &sibling.join("out.txt")).unwrap(),
+            None
+        );
+        assert!(
+            read(&lua, "fs.read(path)", &root.join("absent.txt"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_root_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let lua = fs_lua(&root, 1024);
+        assert!(read(&lua, "fs.read(path)", &root.join("link")).is_err());
     }
 }

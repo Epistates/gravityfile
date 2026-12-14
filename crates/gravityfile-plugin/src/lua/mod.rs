@@ -57,7 +57,11 @@ pub(crate) fn harden(lua: &Lua, log: fn(&str)) -> PluginResult<()> {
                 .iter()
                 .map(|value| match value {
                     LuaValue::String(text) => text.to_string_lossy().to_string(),
-                    other => format!("{other:?}"),
+                    LuaValue::Nil => "nil".to_string(),
+                    LuaValue::Boolean(flag) => flag.to_string(),
+                    LuaValue::Integer(number) => number.to_string(),
+                    LuaValue::Number(number) => number.to_string(),
+                    other => format!("<{}>", other.type_name()),
                 })
                 .collect::<Vec<_>>()
                 .join("\t");

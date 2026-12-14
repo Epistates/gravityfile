@@ -79,7 +79,19 @@ local function check(...)
   return ...
 end
 pcall = function(f, ...) return check(pcall_(f, ...)) end
-xpcall = function(f, handler, ...) return check(xpcall_(f, handler, ...)) end
+-- A message handler runs with hooks disabled when the error came from the
+-- interruption itself, so a handler that loops would never be interrupted.
+-- Once interrupted, the handler is not called.
+xpcall = function(f, handler, ...)
+  if type(handler) == "function" then
+    local plugin_handler = handler
+    handler = function(message)
+      if interrupted() then return message end
+      return plugin_handler(message)
+    end
+  end
+  return check(xpcall_(f, handler, ...))
+end
 coroutine.resume = function(co, ...) return check(resume_(co, ...)) end
 coroutine.close = function(co) return check(close_(co)) end
 "#;

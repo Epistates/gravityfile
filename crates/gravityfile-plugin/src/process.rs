@@ -949,6 +949,36 @@ fn execute_request(
     }
 }
 
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn notices_from_a_worker_are_held_to_the_limits_again() {
+        let forged = |count: usize| Response::Hook {
+            handled: true,
+            prevent_default: false,
+            stop_propagation: false,
+            value: None,
+            error: None,
+            notices: (0..count)
+                .map(|_| Notice {
+                    level: crate::NoticeLevel::Error,
+                    message: "x".repeat(10_000),
+                })
+                .collect(),
+        };
+        let result = hook_response(forged(200)).unwrap();
+        assert_eq!(result.notices.len(), Notice::MAX_PER_CALL);
+        assert!(
+            result
+                .notices
+                .iter()
+                .all(|n| n.message.len() == Notice::MAX_BYTES)
+        );
+    }
+}
+
 // The workers these tests drive are shell scripts.
 #[cfg(all(test, unix))]
 mod tests {
