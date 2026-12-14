@@ -643,37 +643,16 @@ impl App {
         }
     }
 
-    /// Lazy load a directory's children using quick_list.
-    /// This updates the tree in-place with the new children.
+    /// Load the entries of a directory the tree has without them, off the UI
+    /// thread: a finished scan of it that is kept is copied in (with its
+    /// sizes), otherwise it is listed. A full scan replaces either with
+    /// accurate data.
     pub(super) fn lazy_load_directory(&mut self, path: &Path) {
-        // Captured up front: the mutable borrow taken by `Arc::make_mut` below
-        // rules out reading the tree's own root path at the same time.
-        let Some(root_path) = self.tree.as_ref().map(|tree| tree.root_path.clone()) else {
-            return;
-        };
-        let sort_mode = self.sort_mode;
-
-        // First check if we have cached scan data for this directory
-        if let Some(cached_tree) = self
-            .scanned_cache
-            .as_ref()
-            .and_then(|c| c.get(path))
-            .cloned()
-        {
-            // Use cached scan data - it has full size/structure information
-            if let Some(tree) = &mut self.tree
-                && let Some(node) =
-                    Self::find_node_mut(&mut Arc::make_mut(tree).root, path, &root_path)
-            {
-                // Replace with the cached node (preserves all scan data)
-                *node = cached_tree.root.clone();
-                Self::order_new_subtree(node, sort_mode);
-            }
+        if self.tree.is_none() {
             return;
         }
-
-        // List it off the UI thread; a slow disk or network mount must not
-        // freeze the explorer. A full scan replaces this with accurate data.
+        // The directory shows as loading until the result arrives, and a
+        // result that no longer applies is dropped: see `finish_listing`.
         self.request_listing(path.to_path_buf(), ListingFor::Children);
     }
 
@@ -699,7 +678,25 @@ impl App {
         {
             cache.insert(tree.root_path.clone(), Arc::clone(tree));
         }
+        // A finished scan of the directory itself is copied rather than
+        // listed, ordered as the explorer shows it.
+        let sort_mode = self.sort_mode;
+        let scanned = (purpose == ListingFor::Children)
+            .then(|| self.scanned_cache.as_ref().and_then(|c| c.get(&dir)))
+            .flatten()
+            .map(Arc::clone);
         let list = move || {
+            if let Some(scanned) = scanned {
+                // The nodes own their children, so this is a deep copy.
+                let mut copy = FileTree::clone(&scanned);
+                Self::sort_node_tree(&mut copy.root, sort_mode);
+                return Listed {
+                    dir,
+                    purpose,
+                    result: Ok(Box::new(copy)),
+                    scanned: Some(sort_mode),
+                };
+            }
             let result = quick_list_with_settings(&dir, &settings, apparent)
                 .map(|mut listing| {
                     if let Some(cache) = &cache {
@@ -713,6 +710,7 @@ impl App {
                 dir,
                 purpose,
                 result,
+                scanned: None,
             }
         };
         // Without a runtime there is no loop to report to; list in place.
@@ -762,8 +760,17 @@ impl App {
                 if !node.is_dir() || !node.children.is_empty() {
                     return;
                 }
-                node.children = std::mem::take(&mut listing.root.children);
-                Self::order_new_subtree(node, sort_mode);
+                if let Some(ordered) = listed.scanned {
+                    // Replace the node (preserves all scan data), in the
+                    // order chosen since the copy was ordered, if it changed.
+                    *node = listing.root;
+                    if ordered != sort_mode {
+                        Self::sort_node_tree(node, sort_mode);
+                    }
+                } else {
+                    node.children = std::mem::take(&mut listing.root.children);
+                    Self::order_new_subtree(node, sort_mode);
+                }
                 // New rows can shift the selection; keep the same entry.
                 self.restore_selection(memo);
             }

@@ -1738,6 +1738,137 @@ async fn unread_directories_are_listed_in_the_background() {
     );
 }
 
+/// The quick listing of the fixture, as before a scan finishes, with a finished
+/// scan of `src` kept in the cache. Returns that scan's size for `src`.
+async fn quick_listing_with_a_cached_scan_of_src() -> (Harness, u64) {
+    let mut harness = Harness::scanned().await;
+    let quick = gravityfile_scan::quick_list(harness.root(), None).unwrap();
+    harness.app.install_tree(quick);
+    harness.app.has_full_scan = false;
+    harness.app.view_changed();
+    let src = harness.path("src");
+    let scan = gravityfile_scan::JwalkScanner::new()
+        .scan(
+            &gravityfile_core::ScanConfig::new(&src),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("scan src");
+    let size = scan.root.size;
+    assert!(size > 0);
+    harness
+        .app
+        .scanned_cache
+        .as_mut()
+        .unwrap()
+        .insert(src, std::sync::Arc::new(scan));
+    (harness, size)
+}
+
+#[tokio::test]
+async fn entering_a_directory_with_a_cached_scan_copies_it_off_the_ui_thread() {
+    let (mut harness, size) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, src);
+    // Nothing was copied while handling the key: the directory is still
+    // empty, loading, and the copy is running on the blocking pool.
+    let node = harness.app.tree.as_ref().unwrap().find(&src).unwrap();
+    assert!(node.children.is_empty());
+    assert!(
+        harness
+            .app
+            .listings
+            .contains(&(super::state::ListingFor::Children, src.clone()))
+    );
+    assert!(
+        harness.screen().contains("(loading…)"),
+        "{}",
+        harness.screen()
+    );
+
+    // The result arrives through the listing channel, with the scan's data.
+    harness.settle().await;
+    assert!(harness.app.listings.is_empty());
+    let tree = harness.app.tree.as_ref().unwrap();
+    let node = tree.find(&src).unwrap();
+    assert_eq!(node.size, size);
+    assert!(tree.find(&src.join("nested/deep.txt")).is_some());
+    assert!(
+        harness.screen().contains("modified.rs"),
+        "{}",
+        harness.screen()
+    );
+    // The cache still holds the scan for other visits.
+    assert!(
+        harness
+            .app
+            .scanned_cache
+            .as_ref()
+            .unwrap()
+            .contains_key(&src)
+    );
+}
+
+#[tokio::test]
+async fn a_cached_scan_is_ordered_as_chosen_even_when_the_order_changes_meanwhile() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // The order changes while the copy, made in the previous one, is on its way.
+    harness.app.sort_mode = SortMode::NameDescending;
+    harness.settle().await;
+    let node = harness.app.tree.as_ref().unwrap().find(&src).unwrap();
+    let names: Vec<_> = node.children.iter().map(|c| c.file_name()).collect();
+    assert_eq!(names, ["nested", "modified.rs"]);
+}
+
+#[tokio::test]
+async fn a_cached_scan_arriving_after_the_tree_moved_on_is_not_applied() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    let (_outside, far) = outside_dir("far.txt");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // Navigation moves on before the copy is delivered.
+    harness.app.go_to(far.clone());
+    harness.settle().await;
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert_eq!(tree.root_path, far);
+    assert!(tree.find(&src).is_none());
+    assert!(harness.screen().contains("far.txt"), "{}", harness.screen());
+    assert!(harness.app.error.is_none());
+}
+
+#[tokio::test]
+async fn a_cached_scan_does_not_replace_newer_scan_data_that_arrived_first() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // The directory changes and a full scan reports before the copy of the
+    // older scan is delivered.
+    std::fs::write(src.join("added.bin"), vec![0u8; 20_000]).unwrap();
+    let newer = harness.scan_of_fixture();
+    harness
+        .app
+        .handle_scan_result(super::ScanResult::ScanComplete(Ok(Box::new(newer))));
+    harness.settle().await;
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert!(
+        tree.find(&src.join("added.bin")).is_some(),
+        "the older copy replaced the newer scan"
+    );
+}
+
 #[tokio::test]
 async fn full_scans_are_recorded_and_the_header_shows_growth_since_the_last() {
     use gravityfile_core::history::{self, Record};
