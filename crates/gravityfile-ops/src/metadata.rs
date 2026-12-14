@@ -149,7 +149,8 @@ mod platform {
         let flags = libc::COPYFILE_ACL | libc::COPYFILE_XATTR | libc::COPYFILE_NOFOLLOW;
         // SAFETY: both strings are NUL-terminated and outlive the call; a null
         // state asks for a temporary one.
-        let result = unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
+        let result =
+            unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
         if result == 0 {
             return Vec::new();
         }

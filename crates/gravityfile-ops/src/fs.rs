@@ -123,57 +123,37 @@ fn rename_noreplace_fallback(source: &Path, destination: &Path) -> Result<(), Re
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod platform {
-    use std::ffi::CString;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
     /// `None` when the filesystem does not support an atomic no-replace rename.
+    ///
+    /// `rustix` makes the `renameat2` call itself, so the static musl build,
+    /// whose libc has no wrapper, and Apple's `renamex_np` are covered.
     pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> Option<io::Result<()>> {
-        let (Ok(source), Ok(destination)) = (
-            CString::new(source.as_os_str().as_bytes()),
-            CString::new(destination.as_os_str().as_bytes()),
-        ) else {
+        if source.as_os_str().as_bytes().contains(&0)
+            || destination.as_os_str().as_bytes().contains(&0)
+        {
             return Some(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "path contains a NUL byte",
             )));
-        };
-        // SAFETY: both C strings are NUL-terminated and outlive the call.
-        let result = unsafe {
-            // The system call itself: musl, which the static Linux build
-            // uses, has no renameat2 wrapper. A kernel without the call
-            // reports ENOSYS, which falls back below.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    source.as_ptr(),
-                    libc::AT_FDCWD,
-                    destination.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                ) as libc::c_int
-            }
-            #[cfg(target_vendor = "apple")]
-            {
-                libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL)
-            }
-        };
-        if result == 0 {
-            return Some(Ok(()));
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(code)
-                if code == libc::ENOSYS
-                    || code == libc::EINVAL
-                    || code == libc::ENOTSUP
-                    || code == libc::EOPNOTSUPP =>
+        match renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE) {
+            Ok(()) => Some(Ok(())),
+            // A kernel without the call (ENOSYS) or a filesystem that rejects
+            // the flag (EINVAL, ENOTSUP): the caller falls back.
+            Err(error)
+                if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP]
+                    .contains(&error) =>
             {
                 None
             }
-            _ => Some(Err(error)),
+            Err(error) => Some(Err(error.into())),
         }
     }
 }
