@@ -282,6 +282,9 @@ pub struct App {
     hooks_in_flight: usize,
     /// The clipboard of the move in progress, to restore what it leaves behind.
     active_cut: Option<ClipboardState>,
+    /// A file the person was asked to confirm opening, because opening it
+    /// would run or install it.
+    armed_open: Option<PathBuf>,
     /// Entries renamed since the last refresh, so a cursor on one follows it.
     renamed: Vec<(PathBuf, PathBuf)>,
     /// Quitting was asked for while work was still stopping; the app exits
@@ -478,6 +481,7 @@ impl App {
             hook_rx,
             hooks_in_flight: 0,
             active_cut: None,
+            armed_open: None,
             renamed: Vec::new(),
             pending_quit: false,
             viewport_height: 40, // reasonable default before first render
@@ -711,9 +715,16 @@ impl App {
         let openers = &self.user_settings.openers;
         let editor_config = &self.user_settings.editor;
 
-        match crate::opener::open_file(&path, openers, editor_config) {
+        // Asked once already about this file, and asked again to go ahead.
+        let confirmed = self.armed_open.as_deref() == Some(path.as_path());
+        self.armed_open = None;
+        match crate::opener::open_file(&path, openers, editor_config, confirmed) {
             crate::opener::OpenResult::Opened => {
                 // File opened with system command (non-blocking)
+            }
+            crate::opener::OpenResult::Confirm(message) => {
+                self.armed_open = Some(path);
+                self.operation_message = Some((false, message));
             }
             crate::opener::OpenResult::NeedsSuspend(cmd) => {
                 // Need to suspend terminal and run command

@@ -24,6 +24,9 @@ impl App {
             self.force_quit();
             return;
         }
+        if self.mode != AppMode::Normal {
+            self.armed_open = None;
+        }
         if self.mode == AppMode::Command {
             self.handle_command_input(key_event);
         } else if self.mode == AppMode::Search {
@@ -90,6 +93,10 @@ impl App {
     pub(super) fn handle_action(&mut self, action: KeyAction) {
         // Clear deletion message on any action
         self.deletion_message = None;
+        // Only asking to open the same file again confirms opening it.
+        if action != KeyAction::DrillDown || self.mode != AppMode::Normal {
+            self.armed_open = None;
+        }
 
         if action == KeyAction::ForceQuit {
             self.force_quit();

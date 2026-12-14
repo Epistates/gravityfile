@@ -25,6 +25,9 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 which = "8"
 
+# Splitting a configured editor or opener command line into words
+shlex = "2"
+
 # Fuzzy search
 nucleo = "0.5"
 regex = "1"

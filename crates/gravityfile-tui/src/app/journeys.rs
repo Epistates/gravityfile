@@ -708,6 +708,20 @@ async fn the_marked_total_counts_each_mark_once_wherever_it_is() {
 }
 
 #[tokio::test]
+async fn opening_a_program_asks_first_and_moving_on_withdraws_the_question() {
+    let mut harness = Harness::scanned().await;
+    std::fs::write(harness.path("run.command"), "#!/bin/sh\n").unwrap();
+    harness.press("R").await;
+    harness.select("run.command").await;
+    harness.press("<enter>").await;
+    let (ok, message) = harness.app.operation_message.clone().unwrap();
+    assert!(!ok && message.contains("run or installed"), "{message}");
+    assert_eq!(harness.app.armed_open, Some(harness.path("run.command")));
+    harness.press("j").await;
+    assert!(harness.app.armed_open.is_none());
+}
+
+#[tokio::test]
 async fn page_down_moves_by_a_screenful() {
     let mut harness = Harness::scanned_sized(100, 20).await;
     for n in 0..60 {

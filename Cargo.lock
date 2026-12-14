@@ -1368,6 +1368,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "shlex",
  "strum",
  "syntect",
  "tar",
