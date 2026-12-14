@@ -40,7 +40,10 @@ mod tests {
     fn wrappers_invoke_the_binary_not_themselves() {
         for shell in InitShell::value_variants() {
             let script = init_script(*shell);
-            assert!(script.contains("command grav --cwd-file="), "{shell:?}");
+            assert!(
+                script.contains("GRAVITYFILE_CWD_FILE=\"$tmp\" command grav "),
+                "{shell:?}"
+            );
             assert!(!script.contains("gravityfile --cwd-file"), "{shell:?}");
         }
     }

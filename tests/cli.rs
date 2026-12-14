@@ -505,7 +505,7 @@ fn init_and_completions_print_scripts() {
         let output = run(&["init", shell]);
         assert!(output.status.success());
         let script = String::from_utf8(output.stdout).unwrap();
-        assert!(script.contains("command grav --cwd-file="), "{shell}");
+        assert!(script.contains("command grav "), "{shell}");
     }
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
         let output = run(&["completions", shell]);
@@ -556,6 +556,103 @@ fn snapshots_in_every_format_reproduce_the_scan() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("sub")).unwrap();
     std::fs::write(directory.path().join("sub/data"), vec![7u8; 5000]).unwrap();
+/// The wrapper `grav init` prints, loaded into a real shell, running the real
+/// binary: subcommands and their options must reach it untouched.
+#[cfg(unix)]
+#[test]
+fn shell_wrappers_pass_every_command_through() {
+    use std::process::Stdio;
+    let binary_directory = std::path::Path::new(GRAV).parent().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(binary_directory.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut qualified = 0;
+    for (shell, flags, status) in [
+        ("bash", &["--norc"][..], "$?"),
+        ("zsh", &["-f"][..], "$?"),
+        ("fish", &["--no-config"][..], "$status"),
+    ] {
+        let Some(shell_path) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join(shell))
+            .find(|candidate| candidate.is_file())
+        else {
+            eprintln!("skipping {shell}: not installed");
+            continue;
+        };
+        qualified += 1;
+        let work = tempfile::tempdir().unwrap();
+        let temporary = work.path().join("tmp");
+        let tree = work.path().join("tree");
+        std::fs::create_dir_all(&temporary).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("big-file"), vec![b'x'; 8192]).unwrap();
+        let wrapper = work.path().join(format!("grav.{shell}"));
+        std::fs::write(&wrapper, run(&["init", shell]).stdout).unwrap();
+        let script = format!(
+            "source \"$WRAPPER\"\n\
+             grav scan --top 2 \"$TREE\"\n\
+             echo \"scan-status={status}\"\n\
+             grav scan \"$TREE\" -f json --limit 1\n\
+             echo \"json-status={status}\"\n\
+             grav completions bash | head -c 20 >/dev/null\n\
+             grav export \"$TREE\" -f ncdu\n\
+             echo \"export-status={status}\"\n\
+             grav scan \"$TREE/missing\"\n\
+             echo \"missing-status={status}\"\n\
+             grav --version\n\
+             pwd\n"
+        );
+        let output = Command::new(&shell_path)
+            .args(flags)
+            .arg("-c")
+            .arg(script)
+            .current_dir(work.path())
+            .env("PATH", &path)
+            .env("TMPDIR", &temporary)
+            .env("WRAPPER", &wrapper)
+            .env("TREE", &tree)
+            .env_remove("GRAVITYFILE_CWD_FILE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in [
+            "big-file",
+            "scan-status=0",
+            "\"schema_version\"",
+            "json-status=0",
+            "\"progname\"",
+            "export-status=0",
+            "missing-status=1",
+            "grav ",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "{shell}: {expected:?} missing\n{stdout}\n{stderr}"
+            );
+        }
+        assert!(stderr.contains("cannot open"), "{shell}: {stderr}");
+        assert!(!stderr.contains("unexpected argument"), "{shell}: {stderr}");
+        assert!(
+            stdout.trim_end().ends_with(&*work.path().to_string_lossy())
+                || stdout.trim_end().ends_with(
+                    &*work
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                ),
+            "{shell}: the working directory moved\n{stdout}"
+        );
+        // The wrapper's handoff file is removed again.
+        assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0, "{shell}");
+    }
+    assert!(qualified > 0, "no shell to test with");
+}
+
     std::fs::write(directory.path().join("small"), b"x").unwrap();
     let saved = tempfile::tempdir().unwrap();
     let path = directory.path().to_str().unwrap();

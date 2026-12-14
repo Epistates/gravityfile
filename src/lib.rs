@@ -61,6 +61,13 @@ pub fn main_entry() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return parse_failure(&error),
     };
+    // Only this process was meant to see the file the shell wrapper named;
+    // programs it starts must not write the wrapper's directory handoff.
+    if std::env::var_os(cli::CWD_FILE_ENV).is_some() {
+        // SAFETY: nothing else is running yet, so no other thread can read or
+        // write the environment while it changes.
+        unsafe { std::env::remove_var(cli::CWD_FILE_ENV) };
+    }
     let (out, err) = Styles::for_streams(cli.global.color);
     match run(cli, out, err) {
         Ok(status) => status,

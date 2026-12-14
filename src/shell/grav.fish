@@ -3,9 +3,11 @@
 #   command grav init fish | source
 
 function grav
-    set -l tmp (mktemp -t "gravityfile-cwd.XXXXXX")
+    set -l dir /tmp
+    test -n "$TMPDIR"; and set dir "$TMPDIR"
+    set -l tmp (mktemp "$dir/gravityfile-cwd.XXXXXX")
     or return $status
-    command grav --cwd-file="$tmp" $argv
+    GRAVITYFILE_CWD_FILE="$tmp" command grav $argv
     set -l exit_code $status
     if test $exit_code -eq 0; and test -f "$tmp"
         set -l cwd
