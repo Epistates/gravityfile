@@ -25,6 +25,8 @@ pub struct Palette {
     pub info: Color,
     /// Text drawn on a cell filled with a status or size colour.
     pub ink: Color,
+    /// The other extreme, for fills `ink` cannot be read on.
+    pub ink_alt: Color,
     pub truecolor: bool,
 }
 
@@ -48,6 +50,7 @@ impl Palette {
         error: rgb(0xf38ba8),
         info: rgb(0x89b4fa),
         ink: rgb(0x11111b),
+        ink_alt: rgb(0xcdd6f4),
         truecolor: true,
     };
 
@@ -55,17 +58,18 @@ impl Palette {
     pub const LATTE: Self = Self {
         name: "latte",
         text: rgb(0x4c4f69),
-        subtle: rgb(0x6c6f85),
-        muted: rgb(0x9ca0b0),
+        subtle: rgb(0x5c5f77),
+        muted: rgb(0x7c7f93),
         surface: rgb(0xccd0da),
         border: rgb(0xbcc0cc),
-        accent: rgb(0x7287fd),
+        accent: rgb(0x2f45d1),
         accent2: rgb(0x8839ef),
         success: rgb(0x40a02b),
         warning: rgb(0xdf8e1d),
         error: rgb(0xd20f39),
         info: rgb(0x1e66f5),
         ink: rgb(0xeff1f5),
+        ink_alt: rgb(0x11111b),
         truecolor: true,
     };
 
@@ -73,7 +77,7 @@ impl Palette {
         name: "nord",
         text: rgb(0xeceff4),
         subtle: rgb(0xd8dee9),
-        muted: rgb(0x616e88),
+        muted: rgb(0x7b88a1),
         surface: rgb(0x3b4252),
         border: rgb(0x434c5e),
         accent: rgb(0x88c0d0),
@@ -83,6 +87,7 @@ impl Palette {
         error: rgb(0xbf616a),
         info: rgb(0x5e81ac),
         ink: rgb(0x2e3440),
+        ink_alt: rgb(0xeceff4),
         truecolor: true,
     };
 
@@ -90,7 +95,7 @@ impl Palette {
         name: "dracula",
         text: rgb(0xf8f8f2),
         subtle: rgb(0xd6d6d0),
-        muted: rgb(0x6272a4),
+        muted: rgb(0x7787bd),
         surface: rgb(0x44475a),
         border: rgb(0x44475a),
         accent: rgb(0xbd93f9),
@@ -100,6 +105,7 @@ impl Palette {
         error: rgb(0xff5555),
         info: rgb(0x8be9fd),
         ink: rgb(0x282a36),
+        ink_alt: rgb(0xf8f8f2),
         truecolor: true,
     };
 
@@ -118,6 +124,7 @@ impl Palette {
         error: Color::Red,
         info: Color::Blue,
         ink: Color::Black,
+        ink_alt: Color::White,
         truecolor: false,
     };
 
@@ -151,6 +158,30 @@ fn supports_truecolor() -> bool {
         })
 }
 
+/// WCAG relative luminance of a colour, or `None` for the terminal's own.
+fn relative_luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    let linear = |channel: u8| {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b))
+}
+
+/// WCAG contrast ratio between two truecolour colours (1.0 if either is not).
+fn contrast_ratio(a: Color, b: Color) -> f64 {
+    match (relative_luminance(a), relative_luminance(b)) {
+        (Some(a), Some(b)) => (a.max(b) + 0.05) / (a.min(b) + 0.05),
+        _ => 1.0,
+    }
+}
+
 /// Styles for every part of the interface, derived from a [`Palette`].
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -181,6 +212,8 @@ pub struct Theme {
     pub info: Color,
     /// Text on a cell filled with a status or size colour.
     pub ink: Color,
+    /// The other extreme, for fills `ink` cannot be read on.
+    pub ink_alt: Color,
 
     // UI elements
     pub border: Style,
@@ -269,6 +302,7 @@ impl Theme {
             error: p.error,
             info: p.info,
             ink: p.ink,
+            ink_alt: p.ink_alt,
 
             border: Style::new().fg(p.border),
             title: Style::new().fg(p.accent).add_modifier(Modifier::BOLD),
@@ -305,6 +339,35 @@ impl Theme {
             r if r > 0.10 => self.size_medium,
             r if r > 0.01 => self.size_small,
             _ => self.size_tiny,
+        }
+    }
+
+    /// The text colour to draw on a cell filled with `fill`: `ink` or
+    /// `ink_alt`, whichever reads better. The terminal's own colours cannot be
+    /// measured, so those use a fixed choice.
+    pub fn ink_on(&self, fill: Color) -> Color {
+        match fill {
+            Color::Rgb(..) => {
+                if contrast_ratio(self.ink, fill) >= contrast_ratio(self.ink_alt, fill) {
+                    self.ink
+                } else {
+                    self.ink_alt
+                }
+            }
+            // Dark fills take light text; the rest take the theme's ink.
+            Color::Black
+            | Color::Red
+            | Color::Blue
+            | Color::Magenta
+            | Color::DarkGray
+            | Color::Indexed(0..=4 | 8 | 16..=21 | 52..=57 | 232..=243) => {
+                if self.ink == Color::Black {
+                    self.ink_alt
+                } else {
+                    self.ink
+                }
+            }
+            _ => self.ink,
         }
     }
 
@@ -380,5 +443,104 @@ mod tests {
         for palette in Palette::ALL {
             assert_eq!(Theme::from_palette(palette).background, Color::Reset);
         }
+    }
+
+    fn contrast(a: Color, b: Color) -> f64 {
+        super::contrast_ratio(a, b)
+    }
+
+    /// The terminal background each truecolour palette is designed for. The
+    /// theme itself leaves the background to the terminal.
+    fn design_background(name: &str) -> Color {
+        match name {
+            "gestalt" => rgb(0x1e1e2e),
+            "latte" => rgb(0xeff1f5),
+            "nord" => rgb(0x2e3440),
+            "dracula" => rgb(0x282a36),
+            other => panic!("no design background for {other}"),
+        }
+    }
+
+    fn truecolor_palettes() -> impl Iterator<Item = Palette> {
+        Palette::ALL.into_iter().filter(|palette| palette.truecolor)
+    }
+
+    #[test]
+    fn body_text_meets_wcag_aa_and_muted_text_stays_legible() {
+        for palette in truecolor_palettes() {
+            let bg = design_background(palette.name);
+            for (what, color, floor) in [
+                ("text", palette.text, 4.5),
+                ("subtle", palette.subtle, 4.5),
+                ("muted", palette.muted, 3.0),
+            ] {
+                let ratio = contrast(color, bg);
+                assert!(
+                    ratio >= floor,
+                    "{} {what} is {ratio:.2}:1 on its background, needs {floor}",
+                    palette.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_filled_cells_is_readable() {
+        for palette in truecolor_palettes() {
+            let theme = Theme::from_palette(palette);
+            for (what, fill) in [
+                ("size_huge", theme.size_huge),
+                ("size_large", theme.size_large),
+                ("size_medium", theme.size_medium),
+                ("size_small", theme.size_small),
+                ("size_tiny", theme.size_tiny),
+                ("info", theme.info),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+            ] {
+                let ratio = contrast(theme.ink_on(fill), fill);
+                assert!(
+                    ratio >= 3.0,
+                    "{} text on {what} is {ratio:.2}:1, needs 3",
+                    palette.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn highlighted_rows_and_key_pills_are_readable() {
+        for palette in truecolor_palettes() {
+            let on_surface = [("text", palette.text, 4.5), ("subtle", palette.subtle, 3.0)];
+            for (what, color, floor) in on_surface {
+                let ratio = contrast(color, palette.surface);
+                assert!(
+                    ratio >= floor,
+                    "{} {what} on surface is {ratio:.2}:1, needs {floor}",
+                    palette.name
+                );
+            }
+            let ratio = contrast(palette.accent, palette.border);
+            assert!(
+                ratio >= 3.0,
+                "{} accent on border is {ratio:.2}:1, needs 3",
+                palette.name
+            );
+        }
+    }
+
+    #[test]
+    fn ink_on_picks_by_contrast_and_handles_terminal_colours() {
+        let theme = Theme::from_palette(Palette::LATTE);
+        // Light ink on a dark fill, dark ink on a light one.
+        assert_eq!(theme.ink_on(rgb(0x11111b)), theme.ink);
+        assert_eq!(theme.ink_on(rgb(0xffffff)), theme.ink_alt);
+
+        let ansi = Theme::from_palette(Palette::ANSI);
+        assert_eq!(ansi.ink_on(Color::Yellow), Color::Black);
+        assert_eq!(ansi.ink_on(Color::Green), Color::Black);
+        assert_eq!(ansi.ink_on(Color::DarkGray), Color::White);
+        assert_eq!(ansi.ink_on(Color::Red), Color::White);
     }
 }

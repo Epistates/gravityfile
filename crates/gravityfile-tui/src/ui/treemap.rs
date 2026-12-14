@@ -606,7 +606,7 @@ impl Widget for TreemapView<'_> {
             // Base style - highlight selected with reversed colors or a distinct style
             let style = if is_selected {
                 Style::default()
-                    .fg(self.theme.ink)
+                    .fg(self.theme.ink_on(color))
                     .bg(color)
                     .add_modifier(Modifier::BOLD)
             } else if is_marked {
