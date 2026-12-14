@@ -77,6 +77,19 @@ behaviour changes before upgrading.
   overwritten by an older one, a failure shows as an error, and quitting waits
   briefly for them. Showing a directory above the scan root also copies the
   finished scans of its subdirectories off the UI thread now.
+- Saving the settings (`s` in the settings modal) goes through the same
+  ordered write queue, so it no longer waits on the disk and a bookmark made at
+  the same moment cannot overwrite it with older settings; the last write holds
+  the latest state. A failed save shows "Failed to save settings" and the edits
+  stay applied for the session (the modal no longer stays open to retry; the
+  next successful write saves them).
+- Entering a directory whose finished scan is kept copies that scan in off the
+  UI thread, as it already did for a listing: the directory shows "(loading...)"
+  for a moment. A result that arrives after the tree moved on, or after a newer
+  scan filled the directory in, is dropped.
+- A scan that finishes in the background after you switched away is now added
+  to the scan history, as one that finishes on screen is. The growth shown for
+  the displayed tree is unaffected.
 - Esc and `q` cancel a running delete, and Ctrl-C quits from every mode after
   stopping the work. A panic, SIGTERM or SIGHUP no longer leaves the shell in
   raw mode with mouse reporting on.
