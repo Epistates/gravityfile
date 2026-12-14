@@ -391,13 +391,14 @@ impl FileTree {
         let chain = locate(&self.root, &names).expect("checked above");
         let added = Contribution::of(&node);
         let links = holds_link(&node);
+        // Place the new entry among its siblings before the ancestors are
+        // resized: moving the directory itself among its own siblings would
+        // leave `chain` pointing elsewhere.
         let directory = node_at_mut(&mut self.root, &chain);
         directory.children.push(node);
         let last = directory.children.len() - 1;
+        reposition(&mut directory.children, last);
         adjust_chain(&mut self.root, &chain, added, true);
-        // `adjust_chain` leaves the parent's own order alone: place the new
-        // entry within it.
-        reposition(&mut node_at_mut(&mut self.root, &chain).children, last);
         if links && !self.config.count_hard_links {
             self.root
                 .remeasure(self.config.apparent_size, self.config.count_hard_links);
@@ -649,6 +650,44 @@ mod tests {
         assert!(tree.remove(Path::new("/root")).is_none());
         assert!(tree.remove(Path::new("/elsewhere/c")).is_none());
         assert!(tree.remove(Path::new("/root/missing")).is_none());
+    }
+
+    #[test]
+    fn inserting_into_a_directory_that_then_outgrows_its_siblings_keeps_everything_in_order() {
+        let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
+        let file = |name: &str, size| FileNode::new_file(name, size, 0, time, false);
+        let mut small = FileNode::new_directory("small", time);
+        small.children = vec![file("a", 100), file("b", 90)];
+        let mut other = FileNode::new_directory("other", time);
+        other.children = vec![file("c", 250)];
+        let mut root = FileNode::new_directory("root", time);
+        root.children = vec![other, small];
+        let mut tree = FileTree::new(
+            root,
+            PathBuf::from("/root"),
+            ScanConfig::new("/root"),
+            TreeStats::new(),
+            Duration::ZERO,
+            Vec::new(),
+        );
+        tree.root.update_counts();
+        tree.root.size = 440;
+        tree.root.children[0].size = 250;
+        tree.root.children[1].size = 190;
+        tree.recount();
+        // Large enough that `small` (190) overtakes `other` (250).
+        assert!(tree.insert(Path::new("/root/small"), file("big", 200)));
+        let names: Vec<_> = tree.root.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["small", "other"]);
+        assert_eq!(tree.root.children[0].size, 390);
+        let inner: Vec<_> = tree.root.children[0]
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(inner, ["big", "a", "b"]);
+        assert_eq!(tree.root.size, 640);
+        assert_eq!(tree.root.children[0].file_count(), 3);
     }
 
     #[test]
