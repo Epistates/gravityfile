@@ -35,7 +35,7 @@ syntect = { version = "5", default-features = false, features = ["default-syntax
 # Terminal image previews (sixel / kitty / iTerm2, with a halfblocks fallback)
 # Keep image/default codecs disabled; enable only the formats we preview below.
 # Dependency changes must continue to pass the Rust 1.90 and supply-chain gates.
-ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "qoi", "pnm", "tga"] }
 
 # Path utilities
