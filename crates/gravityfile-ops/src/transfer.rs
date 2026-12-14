@@ -573,21 +573,22 @@ fn link_count(_metadata: &fs::Metadata) -> u64 {
 /// Whether a failed clone says the filesystem pair cannot clone at all, as
 /// opposed to a problem with this one file.
 fn is_reflink_unsupported(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::Unsupported {
-        return true;
-    }
+    let unsupported = error.kind() == io::ErrorKind::Unsupported;
     #[cfg(unix)]
-    {
-        matches!(
+    let unsupported = unsupported
+        || matches!(
             error.raw_os_error(),
-            Some(code) if [libc::EOPNOTSUPP, libc::ENOTSUP, libc::EXDEV, libc::ENOTTY, libc::EINVAL, libc::ENOSYS]
-                .contains(&code)
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+            Some(code) if [
+                libc::EOPNOTSUPP,
+                libc::ENOTSUP,
+                libc::EXDEV,
+                libc::ENOTTY,
+                libc::EINVAL,
+                libc::ENOSYS,
+            ]
+            .contains(&code)
+        );
+    unsupported
 }
 
 #[cfg(test)]

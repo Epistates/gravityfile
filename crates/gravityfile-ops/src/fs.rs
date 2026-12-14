@@ -327,6 +327,7 @@ fn find_mount_point(_root: &Path, _metadata: &fs::Metadata) -> io::Result<Option
     Ok(None)
 }
 
+#[cfg(unix)]
 /// The first real (non-symlink) directory beneath `root` whose metadata
 /// satisfies `matches`. Unreadable directories are skipped: removal reports
 /// them.
@@ -595,24 +596,19 @@ fn file_id(_path: &Path) -> io::Result<(u64, u64)> {
 
 /// True when a regular file still matches an earlier observation.
 pub(crate) fn unchanged_file(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    if !after.is_file()
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return false;
-    }
+    let unchanged = after.is_file()
+        && before.len() == after.len()
+        && before.modified().ok() == after.modified().ok();
     #[cfg(unix)]
-    {
+    let unchanged = {
         use std::os::unix::fs::MetadataExt;
-        if before.ino() != after.ino()
-            || before.dev() != after.dev()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
-            return false;
-        }
-    }
-    true
+        unchanged
+            && before.ino() == after.ino()
+            && before.dev() == after.dev()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+    };
+    unchanged
 }
 
 /// Resolve `path` component by component, following symlinks the way the
@@ -813,6 +809,7 @@ mod tests {
         assert!(available_space(&dir.path().join("missing")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_search_finds_a_flagged_subdirectory_without_following_links() {
         use std::os::unix::fs::MetadataExt;
