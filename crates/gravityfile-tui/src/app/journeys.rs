@@ -1233,6 +1233,56 @@ async fn switching_to_a_tab_outside_the_scan_keeps_the_other_tabs_scan_running()
 }
 
 #[tokio::test]
+async fn a_scan_that_finishes_in_the_background_is_recorded_in_the_history() {
+    use gravityfile_core::history;
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("history.jsonl");
+    harness.app.history_file = Some(file.clone());
+    let finished = harness.scan_of_fixture();
+    let expected = finished.stats.total_size;
+    let (sender, _token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    let shown = std::sync::Arc::clone(harness.app.tree.as_ref().unwrap());
+    assert!(!file.exists());
+
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.parked_scans.is_empty()).await;
+    // The write runs on the blocking pool; wait for it to land.
+    let mut records = Vec::new();
+    for _ in 0..500 {
+        records = history::read(&file, Some(&root)).unwrap_or_default();
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(records.len(), 1, "recorded once, as the scan's own tree");
+    assert_eq!(records[0].root, root);
+    assert_eq!(records[0].size, expected);
+    // The tree on show, and what is known about it, are untouched.
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &shown
+    ));
+    assert!(harness.app.history_rx.is_none());
+    assert!(harness.app.history_baseline.is_none());
+
+    // Showing the finished scan again is not a second scan.
+    harness.press_unsettled("1").await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    harness.settle().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(history::read(&file, Some(&root)).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn coming_back_to_a_tab_whose_scan_is_still_running_resumes_it() {
     let mut harness = Harness::scanned().await;
     let root = harness.root().to_path_buf();

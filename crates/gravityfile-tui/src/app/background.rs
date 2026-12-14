@@ -423,6 +423,15 @@ impl App {
                     total_dirs: tree.stats.total_dirs,
                     total_size: tree.stats.total_size,
                 });
+                // The scan is history whether or not it is ever shown: record
+                // its own tree, and leave the baseline of the displayed one.
+                if let Some(file) = self.history_file.clone() {
+                    drop(spawn_history_write(
+                        file,
+                        gravityfile_core::history::Record::of(&tree),
+                        false,
+                    ));
+                }
                 if let Some(cache) = &mut self.scanned_cache {
                     cache.insert(tree.root_path.clone(), Arc::new(*tree));
                 }
