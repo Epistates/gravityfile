@@ -101,10 +101,10 @@ fn run(cli: Cli, out: Styles, err: Styles) -> Result<ExitCode> {
         );
     };
     let mut stdout = std::io::stdout().lock();
-    match command {
-        Command::Init { shell } => commands::shell::init(shell, &mut stdout)?,
-        Command::Completions { shell } => commands::shell::completions(shell, &mut stdout)?,
-        Command::Man => commands::shell::man(&mut stdout)?,
+    let printed = match command {
+        Command::Init { shell } => commands::shell::init(shell, &mut stdout),
+        Command::Completions { shell } => commands::shell::completions(shell, &mut stdout),
+        Command::Man => commands::shell::man(&mut stdout),
         Command::Scan(_)
         | Command::Duplicates(_)
         | Command::Age(_)
@@ -114,8 +114,13 @@ fn run(cli: Cli, out: Styles, err: Styles) -> Result<ExitCode> {
             drop(stdout);
             return report(&command, &global, out, err);
         }
+    };
+    match printed {
+        // A reader that stops early (`grav completions fish | head`) is not a
+        // failure, as with the report commands.
+        Err(error) if !is_broken_pipe(&error) => Err(error),
+        _ => Ok(ExitCode::SUCCESS),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// Serve one plugin runtime over stdin/stdout for the plugin host.

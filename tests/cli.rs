@@ -383,6 +383,45 @@ fn closed_stdout_does_not_panic() {
     }
 }
 
+/// Standard output whose reader is gone: every write fails with a broken pipe,
+/// however early the child writes. The reader is returned to keep the peer
+/// alive for the duration of the test.
+#[cfg(unix)]
+fn closed_stdout() -> (std::process::Stdio, std::os::unix::net::UnixStream) {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (writer, reader) = UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    (std::process::Stdio::from(OwnedFd::from(writer)), reader)
+}
+
+#[cfg(unix)]
+#[test]
+fn printing_commands_treat_a_closed_stdout_as_success() {
+    use std::process::Stdio;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    for arguments in [
+        vec!["init", "bash"],
+        vec!["init", "fish"],
+        vec!["completions", "fish"],
+        vec!["completions", "bash"],
+        vec!["man"],
+        vec!["scan", path],
+        vec!["export", path],
+    ] {
+        let (stdout, _reader) = closed_stdout();
+        let output = grav()
+            .args(&arguments)
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+        assert!(stderr.is_empty(), "{arguments:?}: {stderr}");
+    }
+}
+
 #[test]
 fn strict_mode_does_not_report_success_when_stdout_is_closed() {
     use std::process::Stdio;
@@ -517,45 +556,6 @@ fn init_and_completions_print_scripts() {
     assert!(String::from_utf8_lossy(&output.stdout).contains(".TH grav"));
 }
 
-#[test]
-fn logging_is_opt_in() {
-    let fixture = tempfile::tempdir().unwrap();
-    std::fs::write(fixture.path().join("file"), b"data").unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let run = |extra: &[&std::ffi::OsStr]| {
-        grav()
-            .arg("scan")
-            .arg(fixture.path())
-            .args(extra)
-            .env("TMPDIR", temp.path())
-            .env_remove("RUST_LOG")
-            .env_remove("GRAVITYFILE_LOG_FILE")
-            .output()
-            .unwrap()
-    };
-    let output = run(&[]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        std::fs::read_dir(temp.path()).unwrap().count(),
-        0,
-        "no stray log files"
-    );
-
-    let log = temp.path().join("grav.log");
-    let output = run(&["--log-file".as_ref(), log.as_os_str()]);
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        std::fs::read_to_string(&log)
-            .unwrap()
-            .contains(concat!("gravityfile v", env!("CARGO_PKG_VERSION")))
-    );
-}
-
-#[test]
-fn snapshots_in_every_format_reproduce_the_scan() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::create_dir(directory.path().join("sub")).unwrap();
-    std::fs::write(directory.path().join("sub/data"), vec![7u8; 5000]).unwrap();
 /// The wrapper `grav init` prints, loaded into a real shell, running the real
 /// binary: subcommands and their options must reach it untouched.
 #[cfg(unix)]
@@ -653,6 +653,45 @@ fn shell_wrappers_pass_every_command_through() {
     assert!(qualified > 0, "no shell to test with");
 }
 
+#[test]
+fn logging_is_opt_in() {
+    let fixture = tempfile::tempdir().unwrap();
+    std::fs::write(fixture.path().join("file"), b"data").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let run = |extra: &[&std::ffi::OsStr]| {
+        grav()
+            .arg("scan")
+            .arg(fixture.path())
+            .args(extra)
+            .env("TMPDIR", temp.path())
+            .env_remove("RUST_LOG")
+            .env_remove("GRAVITYFILE_LOG_FILE")
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_dir(temp.path()).unwrap().count(),
+        0,
+        "no stray log files"
+    );
+
+    let log = temp.path().join("grav.log");
+    let output = run(&["--log-file".as_ref(), log.as_os_str()]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains(concat!("gravityfile v", env!("CARGO_PKG_VERSION")))
+    );
+}
+
+#[test]
+fn snapshots_in_every_format_reproduce_the_scan() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("sub")).unwrap();
+    std::fs::write(directory.path().join("sub/data"), vec![7u8; 5000]).unwrap();
     std::fs::write(directory.path().join("small"), b"x").unwrap();
     let saved = tempfile::tempdir().unwrap();
     let path = directory.path().to_str().unwrap();
