@@ -91,6 +91,7 @@ enum Background {
     Archive(Option<ArchiveCompletion>),
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
+    Resolved(Option<state::Resolved>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
     PluginsLoaded(Option<plugins::PluginsLoad>),
@@ -255,6 +256,15 @@ pub struct App {
     listing_rx: mpsc::UnboundedReceiver<state::Listed>,
     /// Listings in flight, so one directory is not listed twice at once.
     listings: HashSet<(state::ListingFor, PathBuf)>,
+    /// Paths being resolved off the UI thread report here.
+    resolve_tx: mpsc::UnboundedSender<state::Resolved>,
+    resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
+    /// Resolutions started and not yet reported, answered or not.
+    resolves_in_flight: usize,
+    /// The navigation waiting on the filesystem, if any.
+    pending_reach: Option<state::PendingReach>,
+    /// The id of the latest navigation request.
+    reach_seq: u64,
     /// The scan history to add full scans to; None when not recording.
     history_file: Option<PathBuf>,
     history_rx: Option<oneshot::Receiver<Option<gravityfile_core::history::Record>>>,
@@ -387,6 +397,7 @@ impl App {
 
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
+        let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
         let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
         // Unit tests must never write to the user's real history.
@@ -487,6 +498,11 @@ impl App {
             listing_tx,
             listing_rx,
             listings: HashSet::new(),
+            resolve_tx,
+            resolve_rx,
+            resolves_in_flight: 0,
+            pending_reach: None,
+            reach_seq: 0,
             cached_parent_tree: None,
             pending_suspend_command: None,
             pending_deletion: None,
@@ -1402,9 +1418,11 @@ mod tests {
             let origin = app.path.clone();
             app.user_settings.bookmarks.set('d', destination);
             app.jump_to_bookmark('d');
+            pump(&mut app, |_| false).await;
             let current = app.nav.view_root.clone();
             let token = app.scan_token.clone();
             app.go_back();
+            pump(&mut app, |_| false).await;
             assert!(token.is_cancelled());
             assert_eq!(app.nav.view_root, origin);
             assert_eq!(app.tree.as_ref().unwrap().root_path, origin);
@@ -1419,11 +1437,13 @@ mod tests {
             assert!(app.nav.back.is_empty());
             assert_eq!(app.nav.forward.last().unwrap().dir, current);
             app.jump_to_bookmark('d');
+            pump(&mut app, |_| false).await;
             let before = Arc::clone(app.tree.as_ref().unwrap());
             let history = app.nav.back.clone();
             let forward = app.nav.forward.clone();
             std::fs::rename(&origin, fixture.path().join("moved-origin")).unwrap();
             app.go_back();
+            pump(&mut app, |_| false).await;
             assert_eq!(app.nav.view_root, current);
             assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &before));
             assert_eq!(app.nav.back, history);
@@ -2725,6 +2745,7 @@ mod tests {
             .to_path_buf();
 
         app.go_back();
+        pump(&mut app, |_| false).await;
         assert_eq!(app.nav.view_root, parent);
     }
 
@@ -3514,6 +3535,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
+                pump(&mut app, |_| false).await;
                 assert_eq!(app.nav.view_root, destination, "{action}");
                 assert!(app.nav.forward.is_empty(), "{action}");
                 let origin = app.nav.back.last().unwrap();

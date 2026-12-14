@@ -1020,6 +1020,136 @@ async fn closing_a_tab_returns_to_the_other_tabs_directory() {
     );
 }
 
+/// A directory outside the fixture, with a file in it.
+fn outside_dir(file: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = dunce::canonicalize(directory.path()).unwrap();
+    std::fs::write(path.join(file), "contents").unwrap();
+    (directory, path)
+}
+
+#[tokio::test]
+async fn a_destination_outside_the_tree_is_listed_without_blocking_and_esc_cancels_it() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    let before = std::sync::Arc::clone(harness.app.tree.as_ref().unwrap());
+    let root = harness.root().to_path_buf();
+
+    harness.app.go_to(far.clone());
+    let screen = harness.draw();
+    // Nothing has changed yet, and the screen says what is happening.
+    assert!(harness.app.pending_reach.is_some());
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &before
+    ));
+    assert_eq!(harness.app.nav.view_root, root);
+    assert!(screen.contains("opening"), "{screen}");
+
+    // Keys still work while it is pending.
+    let first = harness.selected();
+    harness.press_unsettled("j").await;
+    assert_ne!(harness.selected(), first);
+
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.pending_reach.is_none());
+    assert!(harness.screen().contains("Cancelled opening"));
+
+    // The listing that was already running arrives late and is ignored.
+    harness.settle().await;
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &before
+    ));
+    assert_eq!(harness.app.nav.view_root, root);
+    assert!(harness.app.nav.back.is_empty());
+}
+
+#[tokio::test]
+async fn a_newer_navigation_supersedes_an_older_one_still_listing() {
+    let mut harness = Harness::scanned().await;
+    let (_first, first) = outside_dir("first.txt");
+    let (_second, second) = outside_dir("second.txt");
+    harness.app.go_to(first);
+    harness.app.go_to(second.clone());
+    harness.settle().await;
+    assert_eq!(harness.app.nav.view_root, second);
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, second);
+    assert_eq!(harness.app.nav.back.len(), 1);
+    assert_eq!(harness.app.nav.back[0].dir, harness.root());
+    assert!(harness.screen().contains("second.txt"));
+
+    // Moving to a directory already in the tree also replaces a pending one.
+    let (_third, third) = outside_dir("third.txt");
+    harness.app.go_to(third);
+    harness.app.go_to_root();
+    harness.settle().await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, second);
+    assert!(harness.app.pending_reach.is_none());
+}
+
+#[tokio::test]
+async fn a_typed_path_is_resolved_off_the_ui_thread() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    harness.press("<c-g>").await;
+    assert_eq!(harness.app.mode, AppMode::GoingTo);
+    // The prompt is pre-filled with the current directory.
+    let filled = harness.app.nav.view_root.to_string_lossy().len();
+    harness.press(&"<bs>".repeat(filled)).await;
+    harness.type_text(&far.to_string_lossy()).await;
+    harness.press_unsettled("<enter>").await;
+    assert!(
+        harness.app.pending_reach.is_some(),
+        "resolving happens in the background"
+    );
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    harness.settle().await;
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(harness.screen().contains("far.txt"));
+
+    // A path that is not a directory reports it and goes nowhere.
+    harness.press("<c-g>").await;
+    let filled = harness.app.nav.view_root.to_string_lossy().len();
+    harness.press(&"<bs>".repeat(filled)).await;
+    harness
+        .type_text(&far.join("far.txt").to_string_lossy())
+        .await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(
+        harness
+            .app
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("Not a directory")
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_tab_switch_to_an_unlisted_place_shows_the_scan_root() {
+    let mut harness = Harness::scanned().await;
+    let (_outside, far) = outside_dir("far.txt");
+    // Tab 2 goes outside the scan, replacing the tree.
+    harness.press("<c-t>").await;
+    harness.app.go_to(far.clone());
+    harness.settle().await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+
+    // Tab 1 is back at the old root, which has to be listed again (a
+    // finished scan kept for it would be shown at once).
+    harness.app.scanned_cache.as_mut().unwrap().clear();
+    harness.press_unsettled("1").await;
+    assert!(harness.app.pending_reach.is_some());
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.pending_reach.is_none());
+    harness.settle().await;
+    // It shows what the tree has, not a directory the tree lacks.
+    assert_eq!(harness.app.nav.view_root, far);
+    assert!(harness.app.get_view_root_node().is_some());
+}
+
 #[tokio::test]
 async fn the_saved_default_layout_is_used_at_startup() {
     let settings = UserSettings {

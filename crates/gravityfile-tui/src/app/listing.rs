@@ -149,9 +149,17 @@ impl App {
 
     /// Display `tree`, ordered by the current sort mode. Every new tree goes
     /// through here so a chosen order survives rescans and navigation.
-    pub(super) fn install_tree(&mut self, mut tree: gravityfile_core::FileTree) {
-        Self::order_new_subtree(&mut tree.root, self.sort_mode);
-        self.tree = Some(Arc::new(tree));
+    pub(super) fn install_tree(&mut self, tree: gravityfile_core::FileTree) {
+        self.install_shared_tree(Arc::new(tree));
+    }
+
+    /// [`Self::install_tree`] for a tree that is already shared, such as a
+    /// cached scan. It is only copied when the sort order has to change.
+    pub(super) fn install_shared_tree(&mut self, mut tree: Arc<gravityfile_core::FileTree>) {
+        if self.sort_mode != SortMode::SizeDescending {
+            Self::sort_node_tree(&mut Arc::make_mut(&mut tree).root, self.sort_mode);
+        }
+        self.tree = Some(tree);
     }
 
     /// Order a subtree that just arrived from a scan, listing or cache.

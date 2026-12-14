@@ -423,6 +423,9 @@ pub enum ListingFor {
     Children,
     /// The Miller parent column at the scan root.
     Parent,
+    /// A destination outside the tree, for the navigation request with this
+    /// id; see [`PendingReach`].
+    Reach(u64),
 }
 
 /// A directory listed off the UI thread.
@@ -431,6 +434,45 @@ pub struct Listed {
     pub purpose: ListingFor,
     /// Boxed for the same reason as [`ScanResult::ScanComplete`].
     pub result: Result<Box<FileTree>, String>,
+}
+
+/// A path resolved off the UI thread, for the navigation request `id`.
+pub struct Resolved {
+    pub id: u64,
+    /// The directory to go to, or what is wrong with the path.
+    pub result: Result<PathBuf, String>,
+}
+
+/// What to do once a destination outside the loaded tree is ready.
+#[derive(Debug, Clone)]
+pub enum Arrival {
+    /// Go there from `origin`, a typed path, bookmark or search result.
+    GoTo { origin: Visit },
+    /// Return to `visit`, the last place in the back history.
+    Back { visit: Visit, current: Visit },
+    /// Go up past the scan root, having left `left`.
+    Up { left: PathBuf, current: Visit },
+    /// Show the tab that was just activated.
+    Tab,
+}
+
+/// How far a navigation to a place that is not loaded has got.
+#[derive(Debug, Clone)]
+pub enum ReachStage {
+    /// The path is being resolved and checked on the blocking pool.
+    Resolving,
+    /// The directory is being listed on the blocking pool.
+    Listing { scan: bool, then: Arrival },
+}
+
+/// A navigation waiting on the filesystem, the only one at a time: a newer
+/// navigation replaces it, so a slow answer to the older request is ignored.
+#[derive(Debug, Clone)]
+pub struct PendingReach {
+    pub id: u64,
+    /// The place being opened, as the user asked for it.
+    pub dir: PathBuf,
+    pub stage: ReachStage,
 }
 
 /// Information about the currently selected item.

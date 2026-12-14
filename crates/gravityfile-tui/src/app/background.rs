@@ -24,6 +24,7 @@ impl App {
             || self.archive_rx.is_some()
             || self.refresh_rx.is_some()
             || !self.listings.is_empty()
+            || self.resolves_in_flight > 0
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -51,6 +52,7 @@ impl App {
                 self.refresh_rx.as_mut().expect("guarded refresh receiver").await.ok()
             }, if self.refresh_rx.is_some() => Background::Refresh(refreshed),
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
+            resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
@@ -99,6 +101,12 @@ impl App {
                 self.history_baseline = previous.flatten();
             }
             // The App holds a sender, so the channel never closes.
+            Background::Resolved(resolved) => {
+                self.resolves_in_flight = self.resolves_in_flight.saturating_sub(1);
+                if let Some(resolved) = resolved {
+                    self.finish_resolve(resolved);
+                }
+            }
             Background::Listed(listed) => {
                 if let Some(listed) = listed {
                     self.finish_listing(listed);
