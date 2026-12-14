@@ -262,12 +262,125 @@ mod platform {
 }
 
 /// Remove a file, symlink or directory tree without following symlinks.
+///
+/// A directory tree that is, or contains, a mount point is refused: removing
+/// it would wipe the mounted volume, not just the user's directory.
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
+    remove_path_with(path, false)
+}
+
+/// Like [`remove_path`], but directories that block their own removal for
+/// lack of permission (mode `0o555`, `0o000`...) are made accessible first.
+/// For trees the operation itself owns or has already copied elsewhere:
+/// staging directories, the source of a completed cross-filesystem move, an
+/// item the user chose to replace.
+pub(crate) fn remove_path_forced(path: &Path) -> io::Result<()> {
+    remove_path_with(path, true)
+}
+
+fn remove_path_with(path: &Path, force: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(metadata) if metadata.is_dir() => {
+            if let Some(mount) = find_mount_point(path, &metadata)? {
+                return Err(io::Error::other(format!(
+                    "'{}' is a mount point; not deleting across filesystems",
+                    mount.display()
+                )));
+            }
+            match fs::remove_dir_all(path) {
+                Err(error) if force && error.kind() == io::ErrorKind::PermissionDenied => {
+                    make_tree_accessible(path);
+                    fs::remove_dir_all(path)
+                }
+                result => result,
+            }
+        }
         Ok(_) => remove_link_or_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// The first directory at or beneath `root` that lies on another filesystem
+/// than `root`'s parent. `root`'s own filesystem is judged against its parent,
+/// so a mount point given as `root` is caught.
+#[cfg(unix)]
+fn find_mount_point(root: &Path, metadata: &fs::Metadata) -> io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = root.parent() else {
+        return Ok(Some(root.to_path_buf()));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let outside = fs::metadata(parent)?.dev();
+    if metadata.dev() != outside {
+        return Ok(Some(root.to_path_buf()));
+    }
+    Ok(find_directory_where(root, |entry| entry.dev() != outside))
+}
+
+#[cfg(not(unix))]
+fn find_mount_point(_root: &Path, _metadata: &fs::Metadata) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The first real (non-symlink) directory beneath `root` whose metadata
+/// satisfies `matches`. Unreadable directories are skipped: removal reports
+/// them.
+fn find_directory_where(root: &Path, matches: impl Fn(&fs::Metadata) -> bool) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    if matches(&metadata) {
+                        return Some(path);
+                    }
+                    pending.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Give the owner full access to every directory beneath (and including)
+/// `root`, so the tree can be unlinked. Best effort; symlinks are not followed.
+fn make_tree_accessible(root: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            let Ok(metadata) = fs::symlink_metadata(&directory) else {
+                continue;
+            };
+            if !metadata.is_dir() {
+                continue;
+            }
+            let mode = metadata.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(entries) = fs::read_dir(&directory) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
     }
 }
 
@@ -320,9 +433,54 @@ pub(crate) fn set_symlink_times(path: &Path, metadata: &fs::Metadata) -> io::Res
     fs::set_times_nofollow(path, recorded_times(metadata)?)
 }
 
+/// A private directory beside its destination, removed on drop even when it
+/// holds read-only directories.
+pub(crate) struct Staging(Option<tempfile::TempDir>);
+
+impl Staging {
+    pub fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .map_or(Path::new(""), tempfile::TempDir::path)
+    }
+
+    /// Remove the directory and everything in it, reporting failure.
+    pub fn close(mut self) -> io::Result<()> {
+        match self.0.take() {
+            Some(dir) => {
+                remove_path_forced(dir.path())?;
+                // Already unlinked above.
+                match dir.close() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Leave the directory on disk and return its path.
+    pub fn keep(mut self) -> PathBuf {
+        self.0
+            .take()
+            .map(tempfile::TempDir::keep)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            // `TempDir` alone cannot unlink inside a `0o555` directory, which
+            // would leak a full hidden copy.
+            let _ = remove_path_forced(dir.path());
+        }
+    }
+}
+
 /// Reserve an owner-only directory beside `sibling`, on the same filesystem,
 /// so its contents can later be published with a single rename.
-pub(crate) fn staging_dir(sibling: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+pub(crate) fn staging_dir(sibling: &Path, prefix: &str) -> io::Result<Staging> {
     let parent = parent_or_current(sibling);
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
@@ -331,7 +489,7 @@ pub(crate) fn staging_dir(sibling: &Path, prefix: &str) -> io::Result<tempfile::
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir_in(parent)
+    builder.tempdir_in(parent).map(|dir| Staging(Some(dir)))
 }
 
 /// Prefix of every staging directory this crate creates.
@@ -580,5 +738,72 @@ mod tests {
         assert!(resolves_within(&root, &root.join("d/l1")).unwrap());
         assert!(!resolves_within(&root, &root.join("d/esc")).unwrap());
         assert!(resolves_within(&root, &root.join("d/missing/file")).unwrap());
+    }
+
+    #[test]
+    fn directory_search_finds_a_flagged_subdirectory_without_following_links() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
+        fs::create_dir_all(dir.path().join("elsewhere/deep")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("a/link"))
+            .unwrap();
+        let wanted = fs::metadata(dir.path().join("a/b/c")).unwrap().ino();
+        let found = find_directory_where(&dir.path().join("a"), |m| m.ino() == wanted);
+        assert_eq!(found, Some(dir.path().join("a/b/c")));
+        let deep = fs::metadata(dir.path().join("elsewhere/deep"))
+            .unwrap()
+            .ino();
+        assert_eq!(
+            find_directory_where(&dir.path().join("a"), |m| m.ino() == deep),
+            None,
+            "a symlinked directory must not be entered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_tree_is_not_a_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("t/x/y")).unwrap();
+        fs::write(dir.path().join("t/x/y/f"), "x").unwrap();
+        remove_path(&dir.path().join("t")).unwrap();
+        assert!(!dir.path().join("t").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filesystem_root_is_refused() {
+        let root = fs::symlink_metadata("/").unwrap();
+        assert_eq!(
+            find_mount_point(Path::new("/"), &root).unwrap(),
+            Some(PathBuf::from("/"))
+        );
+        assert!(remove_path(Path::new("/")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_removal_unlinks_read_only_trees_and_staging_drop_cleans_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = |path: &Path| {
+            fs::create_dir_all(path.join("inner")).unwrap();
+            fs::write(path.join("inner/file"), "x").unwrap();
+            fs::set_permissions(path.join("inner"), fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        let tree = dir.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        locked(&tree);
+        remove_path_forced(&tree).unwrap();
+        assert!(!tree.exists());
+
+        let staging = staging_dir(&dir.path().join("dest"), ".gravityfile-test-").unwrap();
+        let staged = staging.path().to_path_buf();
+        fs::create_dir(staged.join("payload")).unwrap();
+        locked(&staged.join("payload"));
+        drop(staging);
+        assert!(!staged.exists(), "read-only staging must not leak");
     }
 }
