@@ -2312,6 +2312,16 @@ fn tar_creation_rejects_a_source_that_grows_or_shrinks_while_archived() {
         std::fs::create_dir(&tree).unwrap();
         let victim = tree.join("a-victim");
         std::fs::write(&victim, [1u8; 1024]).unwrap();
+        // A rewrite of the same length is seen by its new modified time. File
+        // times tick every few milliseconds on Linux, and this test is faster
+        // than that, so start from a time long past.
+        std::fs::set_times(
+            &victim,
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+            ),
+        )
+        .unwrap();
         std::fs::write(tree.join("z-after"), "later entry").unwrap();
         let output = MutatingTarOutput {
             path: victim,
