@@ -1767,3 +1767,105 @@ fn hidden_names_that_are_not_utf8_are_hidden_in_full_and_quick_scans() {
         assert_eq!(quick.root.children.len(), expected);
     }
 }
+
+#[cfg(feature = "git")]
+mod git_lookup_tests {
+    use gravityfile_core::{FileNode, GitStatus, ScanConfig};
+    use gravityfile_scan::GitStatusCache;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    fn commit_all(repo: &git2::Repository, paths: &[&str]) {
+        let mut index = repo.index().unwrap();
+        for path in paths {
+            index.add_path(Path::new(path)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .unwrap();
+    }
+
+    fn walk(node: &FileNode, path: &Path, visit: &mut impl FnMut(&Path, &FileNode)) {
+        visit(path, node);
+        for child in &node.children {
+            walk(child, &path.join(child.file_name()), visit);
+        }
+    }
+
+    #[test]
+    fn annotating_a_tree_agrees_with_asking_about_each_path() {
+        let temp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("ignored/deep/er")).unwrap();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("ignored/tracked"), "t").unwrap();
+        fs::write(root.join("src/lib"), "t").unwrap();
+        fs::write(root.join("src/nested/mod"), "t").unwrap();
+        commit_all(&repo, &["ignored/tracked", "src/lib", "src/nested/mod"]);
+        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        fs::write(root.join("ignored/deep/er/junk"), "j").unwrap();
+        fs::write(root.join("ignored/other"), "j").unwrap();
+        fs::write(root.join("src/lib"), "changed contents").unwrap();
+        fs::write(root.join("src/nested/new"), "n").unwrap();
+        let mut config = ScanConfig::new(&root);
+        config.git_status = true;
+        let tree = super::scanner()
+            .scan(&config, CancellationToken::new())
+            .unwrap();
+        let mut cache = GitStatusCache::new();
+        assert!(cache.initialize(&root));
+        let mut checked = 0;
+        walk(&tree.root, &root, &mut |path, node| {
+            assert_eq!(
+                node.git_status,
+                cache.get_status_canonical(path),
+                "{}",
+                path.display()
+            );
+            checked += 1;
+        });
+        assert!(checked >= 10);
+        let status = |relative: &str| {
+            let mut found = None;
+            walk(&tree.root, &root, &mut |path, node| {
+                if path == root.join(relative) {
+                    found = Some(node.git_status);
+                }
+            });
+            found.unwrap()
+        };
+        assert_eq!(status("ignored/deep/er/junk"), Some(GitStatus::Ignored));
+        assert_eq!(status("ignored/tracked"), None);
+        assert_eq!(status("src/lib"), Some(GitStatus::Modified));
+        assert_eq!(status("src/nested/new"), Some(GitStatus::Untracked));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn decomposed_file_names_match_the_composed_names_git_reports() {
+        let temp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let on_disk = "cafe\u{301}.txt";
+        let composed = "caf\u{e9}.txt";
+        fs::write(temp.path().join(on_disk), "a").unwrap();
+        commit_all(&repo, &[composed]);
+        fs::write(temp.path().join(on_disk), "changed").unwrap();
+        let mut config = ScanConfig::new(temp.path());
+        config.git_status = true;
+        let tree = super::scanner()
+            .scan(&config, CancellationToken::new())
+            .unwrap();
+        let file = tree
+            .root
+            .children
+            .iter()
+            .find(|node| node.name.as_str() == on_disk)
+            .expect("the file keeps the name it has on disk");
+        assert_eq!(file.git_status, Some(GitStatus::Modified));
+    }
+}
