@@ -16,7 +16,7 @@ gravityfile-plugin.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 color-eyre.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
 chrono.workspace = true
 strum.workspace = true
@@ -24,6 +24,9 @@ tracing.workspace = true
 unicode-width = "0.2"
 unicode-segmentation = "1"
 which = "8"
+
+# Splitting a configured editor or opener command line into words
+shlex = "2"
 
 # Fuzzy search
 nucleo = "0.5"

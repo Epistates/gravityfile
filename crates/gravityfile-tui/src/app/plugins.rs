@@ -6,8 +6,32 @@
 //! `on_shutdown` is awaited so plugins can finish before the explorer exits.
 
 use gravityfile_plugin::{Hook, HookContext, HookResult, NoticeLevel};
+use tokio::sync::mpsc;
 
 use super::App;
+
+/// Reports a fired hook's results when its task ends, with none if it ended
+/// without any (a panic), so the count of hooks in flight always comes back
+/// down.
+struct HookReport {
+    sender: mpsc::UnboundedSender<Vec<HookResult>>,
+    sent: bool,
+}
+
+impl HookReport {
+    fn send(mut self, results: Vec<HookResult>) {
+        self.sent = true;
+        let _ = self.sender.send(results);
+    }
+}
+
+impl Drop for HookReport {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.sender.send(Vec::new());
+        }
+    }
+}
 
 impl App {
     /// Start the plugin runtimes and load the installed plugins, reporting
@@ -71,11 +95,13 @@ impl App {
             return;
         };
         let context = self.hook_context();
-        let sender = self.hook_tx.clone();
+        let report = HookReport {
+            sender: self.hook_tx.clone(),
+            sent: false,
+        };
         self.hooks_in_flight += 1;
         tokio::spawn(async move {
-            let results = pm.read().await.dispatch_hook(&hook, &context).await;
-            let _ = sender.send(results);
+            report.send(pm.read().await.dispatch_hook(&hook, &context).await);
         });
     }
 
@@ -120,5 +146,25 @@ impl App {
                 to: self.nav.view_root.clone(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_hook_task_that_panics_still_reports_so_the_count_comes_down() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let report = HookReport {
+            sender,
+            sent: false,
+        };
+        let task = tokio::spawn(async move {
+            let _report = report;
+            panic!("plugin runtime failed");
+        });
+        assert!(task.await.is_err());
+        assert_eq!(receiver.recv().await.unwrap().len(), 0);
     }
 }

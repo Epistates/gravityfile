@@ -120,6 +120,7 @@ impl KeyAction {
         matches!(
             self,
             Self::Paste
+                | Self::Cut
                 | Self::Delete
                 | Self::Rename
                 | Self::CreateFile

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gravityfile_core::FileNode;
 
 use super::App;
-use super::state::{LayoutMode, SortMode, View};
+use super::state::SortMode;
 use crate::ui::TreeView;
 
 impl App {
@@ -166,7 +166,6 @@ impl App {
             let count_hard_links = tree.config.count_hard_links;
             tree.remeasure(apparent, count_hard_links);
         };
-        let selected = self.get_selected_path();
         if let Some(tree) = &mut self.tree {
             remeasure(Arc::make_mut(tree));
         }
@@ -181,8 +180,6 @@ impl App {
             remeasure(parent);
         }
         self.apply_sort();
-        self.select_entry(selected.as_deref());
-        self.view_changed();
         let measure = if apparent {
             "apparent sizes"
         } else {
@@ -192,42 +189,75 @@ impl App {
     }
 
     /// Apply the current sort mode to the file tree.
+    ///
+    /// Sorting moves rows, so each layout's cursor follows its entry, and the
+    /// preview is shown for the entry the cursor is on now.
     pub(super) fn apply_sort(&mut self) {
+        let memo = self.capture_selection();
         if let Some(ref mut tree) = self.tree {
             Self::sort_node_tree(&mut Arc::make_mut(tree).root, self.sort_mode);
-            // Update cached lengths after sorting
-            match self.layout_mode {
-                LayoutMode::Tree => self.update_cached_tree_len(),
-                LayoutMode::Miller => self.update_cached_miller_len(),
-            }
-            if self.view == View::Treemap {
-                self.update_cached_treemap_len();
-            }
+        }
+        self.restore_selection(memo);
+    }
+
+    /// Compare two entries as `mode` orders them.
+    pub(super) fn compare_entries(
+        mode: SortMode,
+        a: &gravityfile_core::FileNode,
+        b: &gravityfile_core::FileNode,
+    ) -> std::cmp::Ordering {
+        (match mode {
+            SortMode::SizeDescending => b.size.cmp(&a.size),
+            SortMode::SizeAscending => a.size.cmp(&b.size),
+            SortMode::NameAscending => a.compare_name(b),
+            SortMode::NameDescending => b.compare_name(a),
+            SortMode::ModifiedDescending => b.timestamps.modified.cmp(&a.timestamps.modified),
+            SortMode::ModifiedAscending => a.timestamps.modified.cmp(&b.timestamps.modified),
+            SortMode::CountDescending => b.children.len().cmp(&a.children.len()),
+            SortMode::CountAscending => a.children.len().cmp(&b.children.len()),
+        })
+        .then_with(|| a.compare_name(b))
+    }
+
+    /// Put the directories on the way down to `target`'s parent back in
+    /// `mode`'s order, after a change re-sorted them by size.
+    pub(super) fn resort_ancestors(
+        root: &mut gravityfile_core::FileNode,
+        root_path: &Path,
+        target: &Path,
+        mode: SortMode,
+    ) {
+        let Some(parent) = target.parent() else {
+            return;
+        };
+        let Ok(relative) = parent.strip_prefix(root_path) else {
+            return;
+        };
+        let mut node = root;
+        node.children
+            .sort_by(|a, b| Self::compare_entries(mode, a, b));
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return;
+            };
+            let Some(child) = node
+                .children
+                .iter_mut()
+                .find(|child| child.file_name() == name)
+            else {
+                return;
+            };
+            child
+                .children
+                .sort_by(|a, b| Self::compare_entries(mode, a, b));
+            node = child;
         }
     }
 
     /// Sort a tree using one child iterator per depth instead of recursive calls.
     pub(super) fn sort_node_tree(node: &mut gravityfile_core::FileNode, mode: SortMode) {
         let compare = |a: &gravityfile_core::FileNode, b: &gravityfile_core::FileNode| {
-            (match mode {
-                SortMode::SizeDescending => b.size.cmp(&a.size),
-                SortMode::SizeAscending => a.size.cmp(&b.size),
-                SortMode::NameAscending => a.compare_name(b),
-                SortMode::NameDescending => b.compare_name(a),
-                SortMode::ModifiedDescending => b.timestamps.modified.cmp(&a.timestamps.modified),
-                SortMode::ModifiedAscending => a.timestamps.modified.cmp(&b.timestamps.modified),
-                SortMode::CountDescending => {
-                    let a_count = a.children.len();
-                    let b_count = b.children.len();
-                    b_count.cmp(&a_count)
-                }
-                SortMode::CountAscending => {
-                    let a_count = a.children.len();
-                    let b_count = b.children.len();
-                    a_count.cmp(&b_count)
-                }
-            })
-            .then_with(|| a.compare_name(b))
+            Self::compare_entries(mode, a, b)
         };
         node.children.sort_by(compare);
         let mut stack = vec![node.children.iter_mut()];

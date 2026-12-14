@@ -1,6 +1,8 @@
 //! End-to-end journeys: key presses and clicks on a real scanned directory,
 //! asserting on what a person would see and on the filesystem.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 use super::harness::Harness;
 use super::state::{LayoutMode, SortMode};
 use super::{AppMode, UserSettings};
@@ -153,6 +155,570 @@ async fn a_snapshot_is_browsed_read_only_without_touching_the_filesystem() {
         "{}",
         harness.screen()
     );
+}
+
+#[tokio::test]
+async fn visual_mode_in_a_snapshot_cannot_delete_or_cut_files_that_exist_here() {
+    let mut harness = Harness::snapshot_of_existing_files().await;
+    harness.select("copy-a.bin").await;
+    for keys in ["Vjd", "Vjx", "Vjd<enter>", "Vjdy"] {
+        harness.app.operation_message = None;
+        harness.press(keys).await;
+        assert_eq!(harness.app.mode, AppMode::Normal, "{keys}");
+        assert!(harness.app.marked.is_empty(), "{keys}");
+        // A trailing y is the ordinary copy of the entry under the cursor.
+        assert_ne!(
+            harness.app.clipboard.mode,
+            super::state::ClipboardMode::Cut,
+            "{keys}"
+        );
+        assert!(harness.app.visual_state.is_none(), "{keys}");
+        harness.app.clipboard.clear();
+        harness.select("copy-a.bin").await;
+    }
+    assert!(harness.path("copy-a.bin").exists());
+    assert!(harness.path("copy-b.bin").exists());
+
+    // The deletion itself refuses too, whatever route led to it.
+    harness.app.marked.insert(harness.path("copy-a.bin"));
+    harness.app.mode = AppMode::ConfirmDelete;
+    harness.press("y").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.path("copy-a.bin").exists());
+    assert!(harness.app.marked.is_empty());
+}
+
+// --- Cancelling and quitting ---------------------------------------------
+
+#[tokio::test]
+async fn escape_cancels_a_running_deletion_and_leaves_the_files() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    assert_eq!(harness.app.mode, AppMode::ConfirmDelete);
+    harness.press_unsettled("y").await;
+    assert_eq!(harness.app.mode, AppMode::Deleting);
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.op_token.is_cancelled());
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.path("copy-a.bin").exists());
+    let (ok, message) = harness.app.deletion_message.clone().unwrap();
+    assert!(!ok && message.contains("cancelled"), "{message}");
+}
+
+#[tokio::test]
+async fn force_quit_exits_from_every_mode() {
+    // Modes that read their keys directly, and prompts that take text.
+    for keys in [
+        "d", "V", "/", ":", "a", "r", "m", "?", "'", "B", ",", "<tab>d",
+    ] {
+        let mut harness = Harness::scanned().await;
+        harness.select("copy-a.bin").await;
+        harness.press(keys).await;
+        harness.press("<c-c>").await;
+        assert_eq!(harness.app.mode, AppMode::Quit, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn force_quit_during_a_deletion_cancels_it_and_exits_once_it_stops() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    harness.press_unsettled("y").await;
+    assert_eq!(harness.app.mode, AppMode::Deleting);
+    harness.press_unsettled("<c-c>").await;
+    assert!(harness.app.op_token.is_cancelled());
+    assert_ne!(harness.app.mode, AppMode::Quit, "waits for the worker");
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+    assert!(harness.path("copy-a.bin").exists());
+}
+
+#[tokio::test]
+async fn a_second_force_quit_exits_without_waiting() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    harness.press_unsettled("y").await;
+    harness.press_unsettled("<c-c>").await;
+    assert_ne!(harness.app.mode, AppMode::Quit);
+    harness.press_unsettled("<c-c>").await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+}
+
+#[tokio::test]
+async fn force_quit_while_an_entry_is_being_created_exits_when_it_finishes() {
+    let mut harness = Harness::scanned().await;
+    harness.press_unsettled("a").await;
+    for character in "fresh.txt".chars() {
+        harness.press_unsettled(&character.to_string()).await;
+    }
+    harness.press_unsettled("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::UpdatingEntry);
+    harness.press_unsettled("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::UpdatingEntry, "esc only reports");
+    harness.press_unsettled("<c-c>").await;
+    assert_ne!(harness.app.mode, AppMode::Quit);
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+    assert!(harness.path("fresh.txt").exists());
+}
+
+#[tokio::test]
+async fn q_leaves_visual_mode() {
+    let mut harness = Harness::scanned().await;
+    harness.press("Vjq").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.app.visual_state.is_none());
+    assert!(harness.app.marked.is_empty());
+}
+
+// --- Prompts and lists ----------------------------------------------------
+
+#[tokio::test]
+async fn a_bookmark_on_d_is_jumped_to_not_deleted_from_the_bookmark_list() {
+    let mut harness = Harness::scanned().await;
+    let src = harness.path("src");
+    harness.app.user_settings.bookmarks.set('d', src.clone());
+    let before = harness.app.user_settings.bookmarks.marks.len();
+    harness.press("B").await;
+    assert_eq!(harness.app.mode, AppMode::BookmarkList);
+    harness.press("d").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.nav.view_root, src);
+    assert_eq!(harness.app.user_settings.bookmarks.marks.len(), before);
+
+    // Delete still removes the highlighted bookmark.
+    harness.press("B").await;
+    assert_eq!(harness.app.mode, AppMode::BookmarkList);
+    harness.press("<del>").await;
+    assert_eq!(harness.app.user_settings.bookmarks.marks.len(), before - 1);
+}
+
+#[tokio::test]
+async fn declining_a_delete_keeps_marks_when_d_marked_nothing_and_for_the_delete_command() {
+    let mut harness = Harness::scanned().await;
+    // `d` on the scan root marks nothing, so nothing is auto-marked.
+    harness.app.nav.tree_state.selected = 0;
+    harness.press("d").await;
+    assert!(!harness.app.delete_auto_marked);
+
+    // Marks made by hand, then :rm and a decline, are kept.
+    harness.select("copy-a.bin").await;
+    harness.press(" ").await;
+    harness.press("j").await;
+    harness.press(" ").await;
+    assert_eq!(harness.app.marked.len(), 2);
+    harness.press(":").await;
+    harness.type_text("rm").await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::ConfirmDelete);
+    harness.press("n").await;
+    assert_eq!(harness.app.marked.len(), 2);
+}
+
+#[tokio::test]
+async fn settings_save_with_a_fixed_key_and_ask_before_discarding_edits() {
+    let mut harness = Harness::scanned().await;
+    let file: crate::keymap::KeymapFile = toml::from_str(
+        r#"
+        [[keymap]]
+        on = "s"
+        run = "none"
+        "#,
+    )
+    .unwrap();
+    assert!(harness.app.keymap.apply(&file).is_empty());
+
+    // Saving does not depend on the sort binding.
+    harness.app.settings_state = Some(super::state::SettingsState::new(
+        harness.app.user_settings.clone(),
+    ));
+    harness.app.mode = AppMode::Settings;
+    harness.press("s").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+
+    // Closing with edits asks once, then discards.
+    harness.app.settings_state = Some(super::state::SettingsState::new(
+        harness.app.user_settings.clone(),
+    ));
+    harness.app.mode = AppMode::Settings;
+    harness.press("<space>").await;
+    assert!(harness.app.settings_state.as_ref().unwrap().dirty);
+    harness.press("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Settings);
+    let (_, message) = harness.app.operation_message.clone().unwrap();
+    assert!(message.contains("Unsaved"), "{message}");
+    harness.press("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+}
+
+// --- Redraw coalescing ------------------------------------------------------
+
+#[tokio::test]
+async fn progress_reports_wait_for_the_tick_instead_of_forcing_a_redraw() {
+    use super::{Background, ScanResult};
+    let mut harness = Harness::scanned().await;
+    for background in [
+        Background::Scan(Some(ScanResult::Progress(
+            gravityfile_scan::ScanProgress::new(),
+        ))),
+        Background::Operation(Some(ScanResult::DeletionProgress(
+            super::state::DeletionProgress::new(3),
+        ))),
+        Background::Operation(Some(ScanResult::OperationProgress(
+            gravityfile_ops::OperationProgress::new(gravityfile_ops::OperationType::Copy, 1, 1),
+        ))),
+    ] {
+        harness.app.needs_redraw = false;
+        harness.app.handle_background(background);
+        assert!(!harness.app.needs_redraw);
+    }
+    assert!(harness.app.scan_progress.is_some());
+    assert!(harness.app.deletion_progress.is_some());
+    assert!(harness.app.operation_progress.is_some());
+
+    // Anything else still draws at once.
+    harness.app.needs_redraw = false;
+    harness
+        .app
+        .handle_background(Background::Hooks(Some(Vec::new())));
+    assert!(harness.app.needs_redraw);
+}
+
+#[test]
+fn pointer_movement_and_key_releases_do_not_redraw() {
+    use crossterm::event::{Event, KeyEventKind, MouseEvent, MouseEventKind};
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    assert!(!super::App::event_may_change_view(&mouse(
+        MouseEventKind::Moved
+    )));
+    assert!(super::App::event_may_change_view(&mouse(
+        MouseEventKind::ScrollDown
+    )));
+    let mut release = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+    release.kind = KeyEventKind::Release;
+    assert!(!super::App::event_may_change_view(&Event::Key(release)));
+    assert!(super::App::event_may_change_view(&Event::Resize(80, 24)));
+}
+
+// --- The cursor stays on its entry ----------------------------------------------
+
+#[tokio::test]
+async fn a_finished_scan_keeps_the_cursor_on_its_entry_when_the_order_differs() {
+    let mut harness = Harness::listed().await;
+    harness.select("copy-b.bin").await;
+    let mut tree = harness.scan_of_fixture();
+    tree.root.children.reverse();
+    harness
+        .app
+        .handle_scan_result(super::ScanResult::ScanComplete(Ok(Box::new(tree))));
+    harness.settle().await;
+    assert_eq!(harness.selected(), Some(harness.path("copy-b.bin")));
+    harness.press("d").await;
+    assert!(harness.app.marked.contains(&harness.path("copy-b.bin")));
+    assert_eq!(harness.app.marked.len(), 1);
+}
+
+#[tokio::test]
+async fn a_finished_scan_keeps_a_visual_selection_on_the_same_entries() {
+    for miller in [false, true] {
+        let mut harness = Harness::listed().await;
+        if miller {
+            harness.app.toggle_layout();
+        }
+        harness.select("copy-a.bin").await;
+        harness.press("Vj").await;
+        let first = harness.path("copy-a.bin");
+        let second = harness.selected().unwrap();
+        assert_ne!(first, second);
+        let mut tree = harness.scan_of_fixture();
+        tree.root.children.reverse();
+        harness
+            .app
+            .handle_scan_result(super::ScanResult::ScanComplete(Ok(Box::new(tree))));
+        harness.settle().await;
+        harness.press("d").await;
+        assert_eq!(harness.app.mode, AppMode::ConfirmDelete, "{miller}");
+        let marked: std::collections::HashSet<_> = harness.app.marked.iter().cloned().collect();
+        assert_eq!(marked, [first, second].into(), "{miller}");
+    }
+}
+
+#[tokio::test]
+async fn visual_selection_ends_when_its_start_is_removed() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("Vj").await;
+    std::fs::remove_file(harness.path("copy-a.bin")).unwrap();
+    harness.app.refresh_paths(vec![harness.path("copy-a.bin")]);
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.app.visual_state.is_none());
+    assert!(harness.app.marked.is_empty());
+}
+
+#[tokio::test]
+async fn renaming_moves_the_cursor_with_the_entry() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("r<c-u>").await;
+    harness.type_text("zzz.bin").await;
+    harness.press("<enter>").await;
+    // Equal sizes sort by name, so the renamed entry moves below its twin.
+    assert_eq!(harness.selected(), Some(harness.path("zzz.bin")));
+    harness.press("d").await;
+    assert!(harness.app.marked.contains(&harness.path("zzz.bin")));
+}
+
+#[tokio::test]
+async fn creating_an_entry_does_not_move_the_cursor_off_its_entry() {
+    for miller in [false, true] {
+        let mut harness = Harness::scanned().await;
+        if miller {
+            harness.app.toggle_layout();
+        }
+        harness.select("empty").await;
+        harness.press("a").await;
+        harness.type_text("big").await;
+        harness.press("<enter>").await;
+        assert_eq!(harness.selected(), Some(harness.path("empty")), "{miller}");
+    }
+}
+
+#[tokio::test]
+async fn sorting_keeps_the_cursor_on_its_entry_and_updates_the_preview() {
+    let mut harness = Harness::scanned().await;
+    harness.app.toggle_layout();
+    harness.select("copy-b.bin").await;
+    for _ in 0..3 {
+        harness.press("s").await;
+        assert_eq!(harness.selected(), Some(harness.path("copy-b.bin")));
+        assert_eq!(
+            harness.app.preview_state.path,
+            Some(harness.path("copy-b.bin")),
+            "the preview follows the entry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_trailing_rows_leaves_the_cursor_in_range() {
+    for miller in [false, true] {
+        let mut harness = Harness::scanned().await;
+        if miller {
+            harness.app.toggle_layout();
+        }
+        harness.press("G").await;
+        harness.press("Vkk").await;
+        harness.press("dy").await;
+        let selected = harness.selected();
+        assert!(selected.is_some(), "{miller}: {}", harness.screen());
+        let len = if miller {
+            harness.app.cached_miller_len
+        } else {
+            harness.app.cached_tree_len
+        };
+        let index = if miller {
+            harness.app.nav.miller_state.selected
+        } else {
+            harness.app.nav.tree_state.selected
+        };
+        assert!(index < len, "{miller}: {index} of {len}");
+        assert!(harness.app.nav.treemap_state.selected < harness.app.cached_treemap_len.max(1));
+        // The cursor still acts on an entry.
+        harness.press("d").await;
+        assert_eq!(harness.app.mode, AppMode::ConfirmDelete, "{miller}");
+    }
+}
+
+#[tokio::test]
+async fn a_shrunken_list_does_not_keep_a_scroll_position_past_its_end() {
+    let mut harness = Harness::scanned().await;
+    harness.app.nav.tree_state.offset = 40;
+    harness.app.nav.miller_state.offset = 40;
+    harness.app.apply_refresh(Vec::new());
+    assert_eq!(harness.app.nav.tree_state.offset, 0);
+    assert_eq!(harness.app.nav.miller_state.offset, 0);
+}
+
+#[tokio::test]
+async fn a_failed_rescan_keeps_what_the_tree_showed() {
+    let mut harness = Harness::scanned().await;
+    let before = harness.app.tree.as_ref().unwrap().root.file_count();
+    harness.app.apply_refresh(vec![super::state::Refreshed {
+        path: harness.path("src"),
+        entry: Err("transient failure".into()),
+    }]);
+    assert_eq!(harness.app.tree.as_ref().unwrap().root.file_count(), before);
+    assert!(
+        harness
+            .app
+            .tree
+            .as_ref()
+            .unwrap()
+            .find(&harness.path("src"))
+            .is_some()
+    );
+    assert!(
+        harness
+            .app
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("transient failure")
+    );
+}
+
+#[tokio::test]
+async fn totals_and_order_stay_exact_across_changes_in_any_sort_order() {
+    let mut harness = Harness::scanned().await;
+    for round in 0..6 {
+        harness.press("s").await;
+        let name = format!("added-{round}.txt");
+        std::fs::write(
+            harness.path("src").join(&name),
+            vec![b'x'; 100 * (round + 1)],
+        )
+        .unwrap();
+        harness.app.refresh_paths(vec![harness.path("src")]);
+        harness.settle().await;
+        std::fs::remove_file(harness.path("copy-a.bin")).ok();
+        harness.app.refresh_paths(vec![harness.path("copy-a.bin")]);
+        harness.settle().await;
+        let tree = harness.app.tree.as_ref().unwrap();
+        let counted = gravityfile_core::TreeStats::collect(&tree.root, &tree.root_path);
+        assert_eq!(
+            format!("{:?}", tree.stats),
+            format!("{counted:?}"),
+            "{round}"
+        );
+        let mode = harness.app.sort_mode;
+        for dir in [&tree.root, tree.find(&harness.path("src")).unwrap()] {
+            assert!(
+                dir.children
+                    .windows(2)
+                    .all(|pair| { super::App::compare_entries(mode, &pair[0], &pair[1]).is_le() }),
+                "{round} {mode:?} not in order"
+            );
+        }
+    }
+}
+
+// --- Analysis views ------------------------------------------------------
+
+#[tokio::test]
+async fn the_duplicates_view_is_analysed_again_after_a_delete() {
+    let mut harness = Harness::scanned().await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.view, super::View::Duplicates);
+    assert!(harness.app.duplicates.is_some(), "{}", harness.screen());
+    // Delete the marked duplicate from the view itself.
+    harness.press("dy").await;
+    assert!(!harness.path("copy-b.bin").exists() || !harness.path("copy-a.bin").exists());
+    let screen = harness.screen();
+    assert!(!screen.contains("not running"), "{screen}");
+    assert!(harness.app.duplicates.is_some(), "{screen}");
+    assert_eq!(harness.app.duplicates_state.selected_group, 0);
+}
+
+#[tokio::test]
+async fn duplicate_selection_starts_over_for_another_directory() {
+    let mut harness = Harness::scanned().await;
+    harness.press("<tab>").await;
+    harness.app.duplicates_state.selected_group = 3;
+    harness.app.selected_stale_dir = 3;
+    harness.app.go_to(harness.path("src"));
+    assert_eq!(harness.app.duplicates_state.selected_group, 0);
+    assert_eq!(harness.app.selected_stale_dir, 0);
+}
+
+#[tokio::test]
+async fn age_view_selection_is_the_row_that_marking_marks() {
+    let mut harness = Harness::scanned().await;
+    harness.press("<tab><tab>").await;
+    assert_eq!(harness.app.view, super::View::Age);
+    harness.app.selected_stale_dir = 99;
+    let seen = harness.app.get_selected_path();
+    harness.press(" ").await;
+    if let Some(seen) = seen {
+        assert!(harness.app.marked.contains(&seen));
+    } else {
+        assert!(harness.app.marked.is_empty());
+    }
+}
+
+// --- Clipboard and totals --------------------------------------------------
+
+#[tokio::test]
+async fn a_cancelled_move_leaves_its_items_cut_for_another_try() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("x").await;
+    harness.select("src").await;
+    harness.press_unsettled("p").await;
+    assert_eq!(harness.app.mode, AppMode::Moving);
+    assert!(harness.app.clipboard.is_empty(), "empty while it runs");
+    harness.press_unsettled("<esc>").await;
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.clipboard.mode, super::state::ClipboardMode::Cut);
+    assert_eq!(harness.app.clipboard.paths, [harness.path("copy-a.bin")]);
+    assert!(harness.path("copy-a.bin").exists());
+
+    // Pasting again completes the move and empties the clipboard.
+    harness.press("p").await;
+    assert!(harness.path("src/copy-a.bin").exists());
+    assert!(!harness.path("copy-a.bin").exists());
+    assert!(harness.app.clipboard.is_empty());
+}
+
+#[tokio::test]
+async fn the_marked_total_counts_each_mark_once_wherever_it_is() {
+    let mut harness = Harness::scanned().await;
+    let size_of = |harness: &Harness, name: &str| {
+        harness
+            .app
+            .tree
+            .as_ref()
+            .unwrap()
+            .find(&harness.path(name))
+            .unwrap()
+            .size
+    };
+    let expected = ["copy-a.bin", "copy-b.bin", "src/modified.rs"]
+        .iter()
+        .map(|name| size_of(&harness, name))
+        .sum::<u64>();
+    assert!(expected > 0);
+    harness.app.marked.insert(harness.path("copy-a.bin"));
+    harness.app.marked.insert(harness.path("copy-b.bin"));
+    harness.app.marked.insert(harness.path("src/modified.rs"));
+    harness.app.marked.insert(harness.path("src/missing.rs"));
+    assert_eq!(harness.app.marked_total_size(), expected);
+}
+
+#[tokio::test]
+async fn opening_a_program_asks_first_and_moving_on_withdraws_the_question() {
+    let mut harness = Harness::scanned().await;
+    std::fs::write(harness.path("run.command"), "#!/bin/sh\n").unwrap();
+    harness.press("R").await;
+    harness.select("run.command").await;
+    harness.press("<enter>").await;
+    let (ok, message) = harness.app.operation_message.clone().unwrap();
+    assert!(!ok && message.contains("run or installed"), "{message}");
+    assert_eq!(harness.app.armed_open, Some(harness.path("run.command")));
+    harness.press("j").await;
+    assert!(harness.app.armed_open.is_none());
 }
 
 #[tokio::test]
@@ -507,6 +1073,44 @@ async fn right_clicking_marks_the_row_under_the_pointer_after_scrolling() {
     harness.right_click(10, row).await;
     assert!(harness.app.marked.contains(&harness.path("copy-b.bin")));
     assert_eq!(harness.app.marked.len(), 1);
+}
+
+#[tokio::test]
+async fn clicks_outside_the_list_rows_do_nothing() {
+    for miller in [false, true] {
+        let mut harness = Harness::scanned().await;
+        if miller {
+            harness.app.toggle_layout();
+        }
+        harness.draw();
+        let row = harness.row_of("copy-a.bin");
+        let selected = harness.selected();
+        // Beside the list: the details panel, or Miller's preview column.
+        harness.right_click(98, row).await;
+        assert!(harness.app.marked.is_empty(), "{miller} right click aside");
+        harness.click(98, row + 1).await;
+        assert_eq!(harness.selected(), selected, "{miller} click aside");
+        // The border under the list and the footer below it.
+        let rows = harness.app.list_rows.get();
+        let inside = rows.x + 2;
+        for y in [rows.bottom(), 29] {
+            harness.click(inside, y).await;
+            harness.click(inside, y).await;
+            harness.right_click(inside, y).await;
+            assert_eq!(harness.selected(), selected, "{miller} row {y}");
+            assert_eq!(harness.app.nav.view_root, harness.root(), "{miller} {y}");
+            assert!(harness.app.marked.is_empty(), "{miller} {y}");
+        }
+        // A row inside the list still works.
+        harness.right_click(inside, row).await;
+        assert_eq!(harness.app.marked.len(), 1, "{miller}");
+        // The parent column beside Miller's list is not the list either.
+        if miller {
+            harness.app.marked.clear();
+            harness.right_click(rows.x - 2, row).await;
+            assert!(harness.app.marked.is_empty());
+        }
+    }
 }
 
 // --- Changing files keeps the rest of the scan --------------------------

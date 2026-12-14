@@ -142,6 +142,7 @@ impl CommandAction {
             self,
             Self::Refresh
                 | Self::Paste
+                | Self::Cut
                 | Self::Delete
                 | Self::Rename(_)
                 | Self::CreateFile(_)
@@ -520,6 +521,9 @@ impl App {
                 self.paste_clipboard();
             }
             CommandAction::Delete => {
+                // These marks were made by hand, or by an earlier `d` whose
+                // prompt is gone; either way a decline must not clear them.
+                self.delete_auto_marked = false;
                 if !self.marked.is_empty() {
                     self.mode = AppMode::ConfirmDelete;
                 }

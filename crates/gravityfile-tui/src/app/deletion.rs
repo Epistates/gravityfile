@@ -9,10 +9,13 @@ use super::constants::SCAN_CHANNEL_SIZE;
 use super::state::{DeletionProgress, ScanResult};
 
 /// Delete `(path, size)` items in the background.
-/// Dropping the receiver stops after the current item.
-pub fn start_deletion(items: Vec<(PathBuf, u64)>, mode: DeleteMode) -> mpsc::Receiver<ScanResult> {
+/// Cancelling `token`, or dropping the receiver, stops after the current item.
+pub fn start_deletion(
+    items: Vec<(PathBuf, u64)>,
+    mode: DeleteMode,
+    token: CancellationToken,
+) -> mpsc::Receiver<ScanResult> {
     let total = items.len();
-    let token = CancellationToken::new();
     let mut rx = gravityfile_ops::start_delete(items, mode, token.clone());
     let (tx, result_rx) = mpsc::channel(SCAN_CHANNEL_SIZE);
     tokio::spawn(async move {
@@ -109,7 +112,12 @@ mod tests {
         }
         let mut items: Vec<_> = paths.iter().cloned().map(|path| (path, 10)).collect();
         items.push((temp.path().join("missing"), 5));
-        let (deleted, failed, bytes) = complete(start_deletion(items, DeleteMode::Permanent)).await;
+        let (deleted, failed, bytes) = complete(start_deletion(
+            items,
+            DeleteMode::Permanent,
+            CancellationToken::new(),
+        ))
+        .await;
         assert_eq!(deleted, paths);
         assert_eq!((failed, bytes), (1, 40));
         assert!(paths.iter().all(|path| !path.exists()));
@@ -117,8 +125,12 @@ mod tests {
 
     #[tokio::test]
     async fn empty_batches_complete() {
-        let (deleted, failed, _) =
-            complete(start_deletion(Vec::new(), DeleteMode::Permanent)).await;
+        let (deleted, failed, _) = complete(start_deletion(
+            Vec::new(),
+            DeleteMode::Permanent,
+            CancellationToken::new(),
+        ))
+        .await;
         assert!(deleted.is_empty() && failed == 0);
     }
 

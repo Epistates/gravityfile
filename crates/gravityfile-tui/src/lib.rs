@@ -123,9 +123,6 @@ pub fn run(path: std::path::PathBuf) -> AppResult<()> {
 
 /// Run the TUI application with custom configuration.
 pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult<()> {
-    use crossterm::event::EnableMouseCapture;
-    use crossterm::execute;
-
     ui::set_units(config.units);
 
     // Create tokio runtime for async operations - setup services BEFORE terminal
@@ -135,13 +132,18 @@ pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult
     let cwd_file = config.cwd_file.clone();
     let print_cwd = config.print_cwd;
 
-    // Initialize terminal with Ratatui's high-level API
-    // This automatically installs a panic hook that restores the terminal.
-    let mut session = terminal_session::TerminalSession::new();
-    let terminal = ratatui::try_init()?;
+    // The release profile aborts on panic, which skips the guard below, and a
+    // SIGTERM or SIGHUP would end the process in raw mode. Restore the
+    // terminal in both cases before anything is drawn.
+    terminal_session::install_panic_hook();
+    {
+        let _runtime = rt.enter();
+        terminal_session::restore_on_termination_signals()?;
+    }
 
     // The guard also restores partially initialized state on this error path.
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    let mut session = terminal_session::TerminalSession::new();
+    let terminal = terminal_session::init_terminal()?;
 
     // Detect the terminal's graphics protocol and font size.
     //

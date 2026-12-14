@@ -30,8 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::EnableMouseCapture;
-use crossterm::execute;
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -126,6 +124,10 @@ pub struct App {
     /// Images are encoded to fit this, so it is captured during draw and used
     /// by the next preview load. `Cell` because rendering takes `&self`.
     preview_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The rows of the explorer's list as drawn by the last render: inside
+    /// its border, and for Miller only the current column. Empty when no list
+    /// was drawn. Mouse hit testing uses this rather than guessing the layout.
+    list_rows: std::cell::Cell<ratatui::layout::Rect>,
     /// Scroll offsets computed by the last render (tree, miller). Rendering
     /// is `&self`, so these are adopted into the view states after each frame;
     /// mouse hit-testing depends on them matching what is on screen.
@@ -278,6 +280,16 @@ pub struct App {
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
     /// Hooks fired and not yet reported back.
     hooks_in_flight: usize,
+    /// The clipboard of the move in progress, to restore what it leaves behind.
+    active_cut: Option<ClipboardState>,
+    /// A file the person was asked to confirm opening, because opening it
+    /// would run or install it.
+    armed_open: Option<PathBuf>,
+    /// Entries renamed since the last refresh, so a cursor on one follows it.
+    renamed: Vec<(PathBuf, PathBuf)>,
+    /// Quitting was asked for while work was still stopping; the app exits
+    /// once that work has reported back, or at the next request to quit.
+    pending_quit: bool,
     /// Last known terminal content-area height (rows available for the file list).
     /// Updated on every render; used for scroll/ensure_visible calculations.
     viewport_height: usize,
@@ -390,6 +402,7 @@ impl App {
             theme,
             image_picker: None,
             preview_area: std::cell::Cell::new(ratatui::layout::Rect::new(0, 0, 40, 20)),
+            list_rows: std::cell::Cell::new(ratatui::layout::Rect::default()),
             rendered_offsets: std::cell::Cell::new((0, 0)),
             help_scroll: 0,
             help_max_scroll: std::cell::Cell::new(0),
@@ -467,6 +480,10 @@ impl App {
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
+            active_cut: None,
+            armed_open: None,
+            renamed: Vec::new(),
+            pending_quit: false,
             viewport_height: 40, // reasonable default before first render
         };
 
@@ -534,6 +551,7 @@ impl App {
                 event = events.next() => {
                     let event = event
                         .ok_or_else(|| color_eyre::eyre::eyre!("terminal event stream closed"))??;
+                    let mut changed = Self::event_may_change_view(&event);
                     self.handle_terminal_event(event);
 
                     // Drain a bounded batch. An unbounded drain can starve scan,
@@ -543,7 +561,10 @@ impl App {
                             break;
                         }
                         match events.try_next() {
-                            Ok(Ok(event)) => self.handle_terminal_event(event),
+                            Ok(Ok(event)) => {
+                                changed |= Self::event_may_change_view(&event);
+                                self.handle_terminal_event(event);
+                            }
                             Ok(Err(error)) => return Err(error.into()),
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                 return Err(color_eyre::eyre::eyre!(
@@ -553,14 +574,16 @@ impl App {
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                         }
                     }
-                    self.needs_redraw = true;
+                    // A pointer merely moving over the window, which the
+                    // terminal reports continuously, changes nothing to draw.
+                    self.needs_redraw |= changed;
                 }
 
                 background = self.next_background(), if self.has_background() => {
                     self.handle_background(background);
                 }
 
-                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.search_state.has_background_work() => {
+                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.operation_progress.is_some() || self.search_state.has_background_work() => {
                     // Poll search completions without blocking input or accumulating queries.
                     self.search_state.poll_background();
                     self.needs_redraw = true;
@@ -589,8 +612,7 @@ impl App {
                 let command_result = cmd.status();
 
                 // Reinitialize terminal
-                terminal = ratatui::try_init()?;
-                execute!(std::io::stdout(), EnableMouseCapture)?;
+                terminal = crate::terminal_session::init_terminal()?;
                 events = crate::event_source::EventSource::new()?;
 
                 let command_succeeded =
@@ -693,9 +715,16 @@ impl App {
         let openers = &self.user_settings.openers;
         let editor_config = &self.user_settings.editor;
 
-        match crate::opener::open_file(&path, openers, editor_config) {
+        // Asked once already about this file, and asked again to go ahead.
+        let confirmed = self.armed_open.as_deref() == Some(path.as_path());
+        self.armed_open = None;
+        match crate::opener::open_file(&path, openers, editor_config, confirmed) {
             crate::opener::OpenResult::Opened => {
                 // File opened with system command (non-blocking)
+            }
+            crate::opener::OpenResult::Confirm(message) => {
+                self.armed_open = Some(path);
+                self.operation_message = Some((false, message));
             }
             crate::opener::OpenResult::NeedsSuspend(cmd) => {
                 // Need to suspend terminal and run command
@@ -1207,7 +1236,14 @@ mod tests {
             touched: Vec::new(),
         });
         assert_eq!(app.undo_log.peek().unwrap().id, 7);
-        assert!(app.error.as_deref().unwrap().contains("press u to retry"));
+        let error = app.error.as_deref().unwrap();
+        let key = app.keymap.hint(&[KeyAction::Undo]);
+        assert!(!key.is_empty(), "undo has a default key");
+        assert!(
+            error.contains(&format!("press {key} or run :undo to retry")),
+            "{error}"
+        );
+        assert!(!error.contains("press u "), "{error}");
         let (success, message) = app.operation_message.clone().unwrap();
         assert!(!success && message.contains("undo incomplete"));
     }
@@ -2698,6 +2734,7 @@ mod tests {
         let mut rx = deletion::start_deletion(
             vec![(missing.clone(), 0), (removed.clone(), 9)],
             gravityfile_ops::DeleteMode::Permanent,
+            CancellationToken::new(),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {

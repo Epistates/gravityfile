@@ -18,6 +18,15 @@ impl App {
     /// and to ensure all modes (including Visual and ConfirmBulkRename) are
     /// handled consistently everywhere.
     pub(super) fn dispatch_key_event(&mut self, key_event: crossterm::event::KeyEvent) {
+        // Quitting at once works from every mode, including the ones that
+        // read their keys directly.
+        if self.keymap.action(key_event) == KeyAction::ForceQuit {
+            self.force_quit();
+            return;
+        }
+        if self.mode != AppMode::Normal {
+            self.armed_open = None;
+        }
         if self.mode == AppMode::Command {
             self.handle_command_input(key_event);
         } else if self.mode == AppMode::Search {
@@ -42,6 +51,8 @@ impl App {
             self.handle_bookmark_list_input(key_event);
         } else if self.mode == AppMode::ConfirmBulkRename {
             self.handle_bulk_rename_input(key_event);
+        } else if self.mode == AppMode::Settings {
+            self.handle_settings_key(key_event);
         } else if self.mode == AppMode::Visual {
             self.handle_visual_mode_input(key_event);
         } else if self.mode == AppMode::ConfirmDelete {
@@ -49,6 +60,16 @@ impl App {
         } else {
             let action = self.keymap.action(key_event);
             self.handle_action(action);
+        }
+    }
+
+    /// Whether `event` can change what is on screen. Pointer movement and
+    /// key releases, which terminals report in volume, cannot.
+    pub(super) fn event_may_change_view(event: &Event) -> bool {
+        match event {
+            Event::Mouse(mouse) => !matches!(mouse.kind, crossterm::event::MouseEventKind::Moved),
+            Event::Key(key) => key.kind == crossterm::event::KeyEventKind::Press,
+            _ => true,
         }
     }
 
@@ -72,14 +93,20 @@ impl App {
     pub(super) fn handle_action(&mut self, action: KeyAction) {
         // Clear deletion message on any action
         self.deletion_message = None;
+        // Only asking to open the same file again confirms opening it.
+        if action != KeyAction::DrillDown || self.mode != AppMode::Normal {
+            self.armed_open = None;
+        }
+
+        if action == KeyAction::ForceQuit {
+            self.force_quit();
+            return;
+        }
 
         // Handle special modes
         match self.mode {
             AppMode::BulkRenaming => {
-                if matches!(
-                    action,
-                    KeyAction::Cancel | KeyAction::Quit | KeyAction::ForceQuit
-                ) {
+                if matches!(action, KeyAction::Cancel | KeyAction::Quit) {
                     self.op_token.cancel();
                     self.operation_message =
                         Some((false, "Cancelling bulk rename; waiting for rollback".into()));
@@ -111,7 +138,18 @@ impl App {
             }
             // The confirmation reads its keys directly; no action applies
             // behind it.
-            AppMode::ConfirmDelete | AppMode::Deleting => {
+            AppMode::ConfirmDelete => {
+                return;
+            }
+            AppMode::Deleting => {
+                if matches!(action, KeyAction::Cancel | KeyAction::Quit) {
+                    self.op_token.cancel();
+                    self.operation_message = Some((
+                        false,
+                        "Cancelling deletion; stopping after the current item".into(),
+                    ));
+                    self.needs_redraw = true;
+                }
                 return;
             }
             AppMode::Command => {
@@ -129,10 +167,7 @@ impl App {
                 return;
             }
             AppMode::Undoing => {
-                if matches!(
-                    action,
-                    KeyAction::Cancel | KeyAction::Quit | KeyAction::ForceQuit
-                ) {
+                if matches!(action, KeyAction::Cancel | KeyAction::Quit) {
                     self.op_token.cancel();
                     self.operation_message =
                         Some((false, "Cancelling undo; waiting for completion".into()));
@@ -141,10 +176,7 @@ impl App {
                 return;
             }
             AppMode::UpdatingEntry => {
-                if matches!(
-                    action,
-                    KeyAction::Cancel | KeyAction::Quit | KeyAction::ForceQuit
-                ) {
+                if matches!(action, KeyAction::Cancel | KeyAction::Quit) {
                     self.operation_message = Some((
                         false,
                         "Waiting for the filesystem operation to finish".into(),
@@ -154,10 +186,7 @@ impl App {
                 return;
             }
             AppMode::Copying | AppMode::Moving => {
-                if matches!(
-                    action,
-                    KeyAction::Cancel | KeyAction::Quit | KeyAction::ForceQuit
-                ) {
+                if matches!(action, KeyAction::Cancel | KeyAction::Quit) {
                     self.op_token.cancel();
                     self.operation_message =
                         Some((false, "Cancelling operation; waiting for completion".into()));
@@ -172,9 +201,6 @@ impl App {
         {
             return;
         }
-        if matches!(action, KeyAction::ForceQuit) {
-            self.cancel_archive_operation();
-        }
         if action.changes_files() && self.refuse_in_snapshot() {
             return;
         }
@@ -187,9 +213,6 @@ impl App {
                 } else {
                     self.mode = AppMode::Quit;
                 }
-            }
-            KeyAction::ForceQuit => {
-                self.mode = AppMode::Quit;
             }
             KeyAction::Cancel => {
                 // Acknowledge a visible error without also clearing selection
@@ -318,7 +341,9 @@ impl App {
                     LayoutMode::Tree => self.nav.tree_state.selected,
                     LayoutMode::Miller => self.nav.miller_state.selected,
                 };
-                self.visual_state = Some(state::VisualState::new(start_index));
+                self.visual_state = Some(
+                    state::VisualState::new(start_index).anchored_at(self.explorer_selected_path()),
+                );
                 self.mode = AppMode::Visual;
             }
             KeyAction::EnterVisual => {}
@@ -337,8 +362,8 @@ impl App {
             // File operations
             KeyAction::Delete => {
                 // If nothing marked, auto-mark items for deletion based on current view
-                self.delete_auto_marked = self.marked.is_empty();
-                if self.marked.is_empty() {
+                let had_marks = !self.marked.is_empty();
+                if !had_marks {
                     if self.view == View::Duplicates {
                         // In duplicates view, special handling
                         // Collect paths first to avoid borrow issues
@@ -390,6 +415,9 @@ impl App {
                         ));
                     }
                 }
+                // Declining removes only marks `d` itself added, so nothing
+                // added means nothing for a later decline to remove.
+                self.delete_auto_marked = !had_marks && !self.marked.is_empty();
                 if !self.marked.is_empty() {
                     self.mode = AppMode::ConfirmDelete;
                 }
@@ -652,11 +680,42 @@ impl App {
     }
 
     /// Handle input in the bookmark list modal.
+    ///
+    /// A bookmark's own key jumps to it and takes precedence over the list's
+    /// letter shortcuts, so a bookmark bound to `d` (Downloads, by default) is
+    /// never deleted by reaching for it. Delete and Ctrl-D always remove the
+    /// highlighted bookmark.
     pub(super) fn handle_bookmark_list_input(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
 
+        if key.code == KeyCode::Esc {
+            self.bookmark_list_state = None;
+            self.mode = AppMode::Normal;
+            return;
+        }
+        if let KeyCode::Char(c) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && state::Bookmarks::is_valid_key(c)
+            && self.user_settings.bookmarks.get(c).is_some()
+        {
+            self.bookmark_list_state = None;
+            self.mode = AppMode::Normal;
+            self.jump_to_bookmark(c);
+            return;
+        }
+        // A bare `d` only gets here when no bookmark is bound to it.
+        let delete = matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Delete, _)
+                | (
+                    KeyCode::Char('d'),
+                    KeyModifiers::CONTROL | KeyModifiers::NONE
+                )
+        );
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Char('q') => {
                 self.bookmark_list_state = None;
                 self.mode = AppMode::Normal;
             }
@@ -683,7 +742,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('d') | KeyCode::Delete => {
+            _ if delete => {
                 // Delete selected bookmark
                 if let Some(state) = &self.bookmark_list_state {
                     let entries = self.user_settings.bookmarks.sorted_entries();
@@ -699,15 +758,6 @@ impl App {
                 if let Some(state) = &mut self.bookmark_list_state {
                     state.update_count(&self.user_settings.bookmarks);
                 }
-            }
-            // Allow jumping directly by pressing the bookmark key
-            KeyCode::Char(c)
-                if state::Bookmarks::is_valid_key(c)
-                    && self.user_settings.bookmarks.get(c).is_some() =>
-            {
-                self.bookmark_list_state = None;
-                self.mode = AppMode::Normal;
-                self.jump_to_bookmark(c);
             }
             _ => {}
         }
@@ -777,6 +827,18 @@ impl App {
         }
     }
 
+    /// In a snapshot, say it is read-only and leave visual mode without
+    /// marking anything. Returns whether it did.
+    fn leave_visual_if_snapshot(&mut self) -> bool {
+        if !self.refuse_in_snapshot() {
+            return false;
+        }
+        self.visual_state = None;
+        self.mode = AppMode::Normal;
+        self.needs_redraw = true;
+        true
+    }
+
     /// Handle input in visual selection mode.
     pub(super) fn handle_visual_mode_input(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -789,7 +851,7 @@ impl App {
 
         match (key.code, key.modifiers) {
             // Exit visual mode with Esc - cancel selection
-            (KeyCode::Esc, _) => {
+            (KeyCode::Esc, _) | (KeyCode::Char('q'), KeyModifiers::NONE) => {
                 self.visual_state = None;
                 self.mode = AppMode::Normal;
             }
@@ -844,6 +906,9 @@ impl App {
             // Quick actions while in visual mode
             (KeyCode::Char('d'), KeyModifiers::NONE)
             | (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
+                if self.leave_visual_if_snapshot() {
+                    return;
+                }
                 // Delete selected range; the user chose these marks.
                 self.apply_visual_selection_as_marks();
                 self.delete_auto_marked = false;
@@ -862,6 +927,9 @@ impl App {
                 self.yank_selection();
             }
             (KeyCode::Char('x'), KeyModifiers::NONE) => {
+                if self.leave_visual_if_snapshot() {
+                    return;
+                }
                 // Cut selected range
                 self.apply_visual_selection_as_marks();
                 self.visual_state = None;
@@ -873,11 +941,43 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Handle a key in the settings modal. Saving has a fixed key, as the
+    /// modal's footer shows, so rebinding another action cannot take it away.
+    pub(super) fn handle_settings_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('s'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
+                self.save_settings_with(UserSettings::save);
+            }
+            _ => {
+                let action = self.keymap.action(key);
+                self.handle_settings_input(action);
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     /// Handle key input during settings mode.
     pub(super) fn handle_settings_input(&mut self, action: KeyAction) {
+        let closing = matches!(action, KeyAction::Cancel | KeyAction::Quit);
+        if !closing && let Some(state) = &mut self.settings_state {
+            state.discard_armed = false;
+        }
         match action {
             KeyAction::Cancel | KeyAction::Quit => {
-                // Close settings without saving
+                // Edits are only kept by saving, so closing with unsaved ones
+                // asks once instead of losing them silently.
+                if let Some(state) = &mut self.settings_state
+                    && state.dirty
+                    && !state.discard_armed
+                {
+                    state.discard_armed = true;
+                    self.operation_message = Some((
+                        false,
+                        "Unsaved settings: press s to save, or Esc again to discard".into(),
+                    ));
+                    return;
+                }
                 self.settings_state = None;
                 self.mode = AppMode::Normal;
             }
@@ -897,7 +997,6 @@ impl App {
                     state.toggle_selected();
                 }
             }
-            KeyAction::Sort => self.save_settings_with(UserSettings::save),
             _ => {}
         }
     }
