@@ -142,6 +142,7 @@ impl CommandAction {
             self,
             Self::Refresh
                 | Self::Paste
+                | Self::Cut
                 | Self::Delete
                 | Self::Rename(_)
                 | Self::CreateFile(_)

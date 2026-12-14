@@ -156,6 +156,37 @@ async fn a_snapshot_is_browsed_read_only_without_touching_the_filesystem() {
 }
 
 #[tokio::test]
+async fn visual_mode_in_a_snapshot_cannot_delete_or_cut_files_that_exist_here() {
+    let mut harness = Harness::snapshot_of_existing_files().await;
+    harness.select("copy-a.bin").await;
+    for keys in ["Vjd", "Vjx", "Vjd<enter>", "Vjdy"] {
+        harness.app.operation_message = None;
+        harness.press(keys).await;
+        assert_eq!(harness.app.mode, AppMode::Normal, "{keys}");
+        assert!(harness.app.marked.is_empty(), "{keys}");
+        // A trailing y is the ordinary copy of the entry under the cursor.
+        assert_ne!(
+            harness.app.clipboard.mode,
+            super::state::ClipboardMode::Cut,
+            "{keys}"
+        );
+        assert!(harness.app.visual_state.is_none(), "{keys}");
+        harness.app.clipboard.clear();
+        harness.select("copy-a.bin").await;
+    }
+    assert!(harness.path("copy-a.bin").exists());
+    assert!(harness.path("copy-b.bin").exists());
+
+    // The deletion itself refuses too, whatever route led to it.
+    harness.app.marked.insert(harness.path("copy-a.bin"));
+    harness.app.mode = AppMode::ConfirmDelete;
+    harness.press("y").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.path("copy-a.bin").exists());
+    assert!(harness.app.marked.is_empty());
+}
+
+#[tokio::test]
 async fn page_down_moves_by_a_screenful() {
     let mut harness = Harness::scanned_sized(100, 20).await;
     for n in 0..60 {

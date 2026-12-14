@@ -111,6 +111,14 @@ impl App {
 
     /// Execute deletion of all marked items asynchronously.
     pub(super) fn execute_deletion(&mut self) {
+        // Every way to reach a deletion ends here, so a snapshot's recorded
+        // paths can never be trashed from a machine that happens to have them.
+        if self.refuse_in_snapshot() {
+            self.marked.clear();
+            self.delete_auto_marked = false;
+            self.mode = AppMode::Normal;
+            return;
+        }
         self.delete_auto_marked = false;
         let paths_with_sizes: Vec<(PathBuf, u64)> = self
             .marked
@@ -142,6 +150,12 @@ impl App {
     /// Run the `on_delete_start` plugin veto check for staged items, then either
     /// start the background deletion or abort it if a plugin prevented the default.
     pub(super) async fn finalize_deletion(&mut self, items: Vec<(PathBuf, u64)>) {
+        if self.snapshot.is_some() {
+            self.deletion_progress = None;
+            self.mode = AppMode::Normal;
+            self.refuse_in_snapshot();
+            return;
+        }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let results = self
             .dispatch_and_wait(gravityfile_plugin::Hook::OnDeleteStart {
@@ -179,6 +193,9 @@ impl App {
 
     /// Cut (move) selected items to clipboard.
     pub(super) fn cut_selection(&mut self) {
+        if self.refuse_in_snapshot() {
+            return;
+        }
         let paths: Vec<PathBuf> = if self.marked.is_empty() {
             self.get_selected_path().into_iter().collect()
         } else {
@@ -204,7 +221,7 @@ impl App {
         &mut self,
         resolution: Option<gravityfile_ops::ConflictResolution>,
     ) {
-        if self.clipboard.is_empty() {
+        if self.clipboard.is_empty() || self.refuse_in_snapshot() {
             return;
         }
 
@@ -432,7 +449,7 @@ impl App {
 
     /// Execute undo of the last operation.
     pub(super) fn execute_undo(&mut self) {
-        if self.mode == AppMode::Undoing {
+        if self.mode == AppMode::Undoing || self.refuse_in_snapshot() {
             return;
         }
         let Some(entry) = self.undo_log.pop() else {
@@ -492,7 +509,7 @@ impl App {
     pub(super) fn execute_rename(&mut self, source: std::path::PathBuf, new_name: String) {
         use gravityfile_ops::start_rename;
 
-        if !self.accept_name(&new_name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&new_name) {
             return;
         }
 
@@ -576,7 +593,7 @@ impl App {
     pub(super) fn execute_create_file(&mut self, parent: std::path::PathBuf, name: String) {
         use gravityfile_ops::start_create_file;
 
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
 
@@ -595,7 +612,7 @@ impl App {
     pub(super) fn execute_create_directory(&mut self, parent: std::path::PathBuf, name: String) {
         use gravityfile_ops::start_create_directory;
 
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
 
@@ -616,7 +633,7 @@ impl App {
             self.operation_message = Some((false, "Create-and-enter is still in progress".into()));
             return;
         }
-        if !self.accept_name(&name) {
+        if self.refuse_in_snapshot() || !self.accept_name(&name) {
             return;
         }
         let path = parent.join(&name);
@@ -710,6 +727,9 @@ impl App {
 
     /// Start bulk rename by opening editor with marked file names.
     pub(super) fn start_bulk_rename(&mut self) {
+        if self.refuse_in_snapshot() {
+            return;
+        }
         // Collect paths to rename
         let paths: Vec<PathBuf> = if self.marked.is_empty() {
             // If nothing marked, use current selection

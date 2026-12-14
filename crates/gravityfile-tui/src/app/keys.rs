@@ -777,6 +777,18 @@ impl App {
         }
     }
 
+    /// In a snapshot, say it is read-only and leave visual mode without
+    /// marking anything. Returns whether it did.
+    fn leave_visual_if_snapshot(&mut self) -> bool {
+        if !self.refuse_in_snapshot() {
+            return false;
+        }
+        self.visual_state = None;
+        self.mode = AppMode::Normal;
+        self.needs_redraw = true;
+        true
+    }
+
     /// Handle input in visual selection mode.
     pub(super) fn handle_visual_mode_input(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -844,6 +856,9 @@ impl App {
             // Quick actions while in visual mode
             (KeyCode::Char('d'), KeyModifiers::NONE)
             | (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
+                if self.leave_visual_if_snapshot() {
+                    return;
+                }
                 // Delete selected range; the user chose these marks.
                 self.apply_visual_selection_as_marks();
                 self.delete_auto_marked = false;
@@ -862,6 +877,9 @@ impl App {
                 self.yank_selection();
             }
             (KeyCode::Char('x'), KeyModifiers::NONE) => {
+                if self.leave_visual_if_snapshot() {
+                    return;
+                }
                 // Cut selected range
                 self.apply_visual_selection_as_marks();
                 self.visual_state = None;
