@@ -851,6 +851,7 @@ mod tests {
         assert_eq!(value_of("return nil").unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_paths_reach_the_hook_as_their_raw_bytes() {
         use std::os::unix::ffi::OsStringExt;

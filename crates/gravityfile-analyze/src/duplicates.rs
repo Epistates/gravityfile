@@ -640,6 +640,8 @@ struct FileInfo {
     /// file and is observed through it.
     follow: bool,
     /// Hard links to this file, from the same observation as the stamp.
+    /// Only unix identifies a file by it; elsewhere it is always 1.
+    #[cfg_attr(not(unix), allow(dead_code))]
     nlink: u64,
 }
 
@@ -1081,6 +1083,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn small_files() -> DuplicateFinder {
         DuplicateFinder::with_config(DuplicateConfig {
             min_size: 0,

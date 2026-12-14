@@ -478,7 +478,7 @@ pub enum ReachStage {
     /// The path is being resolved and checked on the blocking pool.
     Resolving,
     /// The directory is being listed on the blocking pool.
-    Listing { scan: bool, then: Arrival },
+    Listing { scan: bool, then: Box<Arrival> },
 }
 
 /// A navigation waiting on the filesystem, the only one at a time: a newer

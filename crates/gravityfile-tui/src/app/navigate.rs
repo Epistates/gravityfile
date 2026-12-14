@@ -508,7 +508,10 @@ impl App {
         self.pending_reach = Some(PendingReach {
             id,
             dir: dir.clone(),
-            stage: ReachStage::Listing { scan, then },
+            stage: ReachStage::Listing {
+                scan,
+                then: Box::new(then),
+            },
         });
         self.needs_redraw = true;
         self.request_listing(dir, ListingFor::Reach(id));
@@ -561,7 +564,7 @@ impl App {
         match listing {
             Ok(listing) => {
                 let root = self.replace_tree(Arc::new(*listing), false, scan);
-                self.arrive(root, then);
+                self.arrive(root, *then);
             }
             Err(error) => {
                 self.error = Some(error);

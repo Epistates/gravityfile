@@ -597,7 +597,9 @@ fn adjust_chain(root: &mut FileNode, chain: &[usize], change: Contribution, add:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{InodeInfo, Timestamps};
+    #[cfg(unix)]
+    use crate::node::InodeInfo;
+    use crate::node::Timestamps;
 
     fn sample() -> FileTree {
         let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
