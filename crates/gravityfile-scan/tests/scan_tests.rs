@@ -1845,6 +1845,100 @@ mod git_lookup_tests {
         assert_eq!(status("src/nested/new"), Some(GitStatus::Untracked));
     }
 
+    /// Git status is loaded only for what the scan keeps: hidden entries,
+    /// ignore globs and everything below `max_depth` stay out of the cache.
+    #[test]
+    fn git_status_follows_the_scans_filters() {
+        let temp = TempDir::new().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        for dir in [".hidden", "skip/inner", "target", "deep/a/b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "kept.txt",
+            ".dotfile",
+            ".hidden/x",
+            "skip/inner/y",
+            "target/z",
+            "deep/a/b/c.txt",
+            "deep/a/d.txt",
+        ] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+
+        // Unfiltered, every one of them is known.
+        let mut everything = GitStatusCache::new();
+        assert!(everything.initialize(&root));
+        for excluded in [".dotfile", ".hidden/x", "skip/inner/y", "deep/a/b/c.txt"] {
+            assert_eq!(
+                everything.get_status_canonical(&root.join(excluded)),
+                Some(GitStatus::Untracked),
+                "{excluded}"
+            );
+        }
+
+        let mut config = ScanConfig::new(&root);
+        config.git_status = true;
+        config.include_hidden = false;
+        config.ignore_patterns = vec!["skip".into(), "deep/a/d.txt".into()];
+        config.max_depth = Some(2);
+        let mut filtered = GitStatusCache::new();
+        assert!(filtered.initialize_filtered(&root, &config));
+        for excluded in [
+            ".dotfile",
+            ".hidden/x",
+            "skip/inner/y",
+            "deep/a/d.txt",
+            "deep/a/b/c.txt",
+        ] {
+            assert_eq!(
+                filtered.get_status_canonical(&root.join(excluded)),
+                None,
+                "{excluded} is outside the scan"
+            );
+        }
+        assert_eq!(
+            filtered.get_status_canonical(&root.join("kept.txt")),
+            Some(GitStatus::Untracked)
+        );
+        // Git-ignored but not scan-excluded: still reported.
+        assert_eq!(
+            filtered.get_status_canonical(&root.join("target")),
+            Some(GitStatus::Ignored)
+        );
+        assert!(
+            filtered.len() < everything.len(),
+            "{} !< {}",
+            filtered.len(),
+            everything.len()
+        );
+
+        // The scan itself agrees with the filtered cache, node by node.
+        let tree = super::scanner()
+            .scan(&config, CancellationToken::new())
+            .unwrap();
+        let mut checked = 0;
+        walk(&tree.root, &root, &mut |path, node| {
+            assert_eq!(
+                node.git_status,
+                filtered.get_status_canonical(path),
+                "{}",
+                path.display()
+            );
+            checked += 1;
+        });
+        assert!(checked >= 4);
+        let kept = tree
+            .root
+            .children
+            .iter()
+            .find(|node| node.name.as_str() == "kept.txt")
+            .unwrap();
+        assert_eq!(kept.git_status, Some(GitStatus::Untracked));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn decomposed_file_names_match_the_composed_names_git_reports() {
