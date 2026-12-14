@@ -349,27 +349,12 @@ impl App {
     /// Add the finished scan to the history, and learn the latest earlier
     /// scan of the same place measured the same way, on the blocking pool.
     pub(super) fn record_history(&mut self) {
-        use gravityfile_core::history::{self, Record};
+        use gravityfile_core::history::Record;
         let (Some(file), Some(tree)) = (self.history_file.clone(), &self.tree) else {
             return;
         };
-        let record = Record::of(tree);
         self.history_baseline = None;
-        let (sender, receiver) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            // A rescan moments ago is not a useful baseline.
-            let previous = history::read(&file, Some(&record.root))
-                .ok()
-                .and_then(|records| {
-                    history::previous(&records, &record, std::time::Duration::from_secs(60))
-                        .cloned()
-                });
-            if let Err(error) = history::append(&file, &record) {
-                tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
-            }
-            let _ = sender.send(previous);
-        });
-        self.history_rx = Some(receiver);
+        self.history_rx = Some(spawn_history_write(file, Record::of(tree), true));
     }
 
     /// Set the running scan aside because the tree it belongs to is being
@@ -1021,4 +1006,34 @@ async fn next_parked(parked: &mut [ParkedScan]) -> (PathBuf, Option<ScanResult>)
         Poll::Pending
     })
     .await
+}
+
+/// Append `record` to the history file on the blocking pool. With `learn`, the
+/// answer is the latest earlier record of the same place measured the same
+/// way; without it nothing is read and the answer is always empty.
+fn spawn_history_write(
+    file: PathBuf,
+    record: gravityfile_core::history::Record,
+    learn: bool,
+) -> oneshot::Receiver<Option<gravityfile_core::history::Record>> {
+    use gravityfile_core::history;
+    let (sender, receiver) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        // A rescan moments ago is not a useful baseline.
+        let previous = learn
+            .then(|| {
+                history::read(&file, Some(&record.root))
+                    .ok()
+                    .and_then(|records| {
+                        history::previous(&records, &record, std::time::Duration::from_secs(60))
+                            .cloned()
+                    })
+            })
+            .flatten();
+        if let Err(error) = history::append(&file, &record) {
+            tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
+        }
+        let _ = sender.send(previous);
+    });
+    receiver
 }
