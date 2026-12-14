@@ -76,6 +76,35 @@ impl SearchResult {
 }
 
 type SearchPaths = Vec<SearchEntry>;
+
+/// What an index was built from: the scanned tree and the directory searched.
+///
+/// The tree is held weakly. Changing a shared tree goes through `Arc::make_mut`,
+/// which moves the value to a new allocation when weak references exist and
+/// leaves them dangling, so an edited tree can never match its old key.
+#[derive(Debug, Clone)]
+pub struct IndexKey {
+    tree: std::sync::Weak<gravityfile_core::FileTree>,
+    scope: PathBuf,
+}
+
+impl IndexKey {
+    /// The key for an index of `scope` in `tree`.
+    pub fn new(tree: &Arc<gravityfile_core::FileTree>, scope: &std::path::Path) -> Self {
+        Self {
+            tree: Arc::downgrade(tree),
+            scope: scope.to_path_buf(),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && match (self.tree.upgrade(), other.tree.upgrade()) {
+                (Some(ours), Some(theirs)) => Arc::ptr_eq(&ours, &theirs),
+                _ => false,
+            }
+    }
+}
 type IndexBuilder = Box<dyn FnOnce(&AtomicBool) -> SearchPaths + Send>;
 struct IndexWorker {
     cancelled: Arc<AtomicBool>,
@@ -113,6 +142,10 @@ pub struct SearchState {
     index_worker: Option<IndexWorker>,
     pending_index: Option<IndexBuilder>,
     index_error: Option<String>,
+    /// What the finished index in `all_paths` was built from, if known.
+    index_key: Option<IndexKey>,
+    /// What the index being built will have been built from.
+    building_key: Option<IndexKey>,
     queued: bool,
     worker: Option<SearchWorker>,
     cancellation: Option<Arc<AtomicBool>>,
@@ -141,6 +174,8 @@ impl SearchState {
             index_worker: None,
             pending_index: None,
             index_error: None,
+            index_key: None,
+            building_key: None,
             queued: false,
             worker: None,
             cancellation: None,
@@ -175,6 +210,7 @@ impl SearchState {
     pub fn update_paths(&mut self, paths: Vec<SearchEntry>) {
         self.cancel_index();
         self.index_error = None;
+        self.index_key = None;
         self.all_paths = Arc::new(paths);
         if self.active && !self.query.is_empty() {
             self.execute_search();
@@ -183,8 +219,31 @@ impl SearchState {
 
     /// Build an index without blocking the interactive caller. Query edits wait
     /// for the latest index; replacing or dismissing the scope cancels old work.
+    #[cfg(test)]
     pub(crate) fn build_paths(
         &mut self,
+        builder: impl FnOnce(&AtomicBool) -> SearchPaths + Send + 'static,
+    ) {
+        self.build_paths_for(None, builder);
+    }
+
+    /// Whether the finished index was built from `key`, so searching can use
+    /// it as it is instead of walking the tree again.
+    pub(crate) fn has_index_for(&self, key: &IndexKey) -> bool {
+        self.index_worker.is_none()
+            && self.pending_index.is_none()
+            && self.index_error.is_none()
+            && self
+                .index_key
+                .as_ref()
+                .is_some_and(|built| built.matches(key))
+    }
+
+    /// Like `build_paths`, remembering what the index is of so a later search
+    /// of the same tree and scope can reuse it.
+    pub(crate) fn build_paths_for(
+        &mut self,
+        key: Option<IndexKey>,
         builder: impl FnOnce(&AtomicBool) -> SearchPaths + Send + 'static,
     ) {
         self.cancel_index();
@@ -195,8 +254,10 @@ impl SearchState {
         self.selected = 0;
         if !self.background {
             self.update_paths(builder(&AtomicBool::new(false)));
+            self.index_key = key;
             return;
         }
+        self.building_key = key;
         self.pending_index = Some(Box::new(builder));
         self.queued = !self.query.is_empty();
         self.start_index();
@@ -204,6 +265,7 @@ impl SearchState {
 
     fn cancel_index(&mut self) {
         self.pending_index = None;
+        self.building_key = None;
         if let Some(worker) = &self.index_worker {
             worker.cancelled.store(true, Ordering::Relaxed);
         }
@@ -220,6 +282,7 @@ impl SearchState {
         let cancellation = Arc::clone(&cancelled);
         // Retire the previous index on the worker, avoiding a large UI-thread free.
         let previous = std::mem::replace(&mut self.all_paths, Arc::new(Vec::new()));
+        self.index_key = None;
         let (sender, receiver) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("gravityfile-search-index".into())
@@ -255,7 +318,10 @@ impl SearchState {
         };
         if !worker.cancelled.load(Ordering::Relaxed) {
             match output {
-                Ok(paths) => self.all_paths = Arc::new(paths),
+                Ok(paths) => {
+                    self.all_paths = Arc::new(paths);
+                    self.index_key = self.building_key.take();
+                }
                 Err(error) => {
                     self.index_error = Some(error);
                     self.error.clone_from(&self.index_error);
