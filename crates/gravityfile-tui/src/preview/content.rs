@@ -509,7 +509,51 @@ impl PreviewLoader {
         result
     }
 
-    fn inspect_zip(reader: impl Read + Seek) -> Result<PreviewContent, PreviewError> {
+    /// The entry count a ZIP declares, read from its end-of-central-directory
+    /// record. Opening the archive parses every entry before the count can be
+    /// checked, so a small file claiming a million would cost hundreds of
+    /// megabytes first. `None` when no record is found.
+    fn declared_zip_entries(reader: &mut (impl Read + Seek)) -> std::io::Result<Option<u64>> {
+        // The record is 22 bytes plus a comment of up to 64 KiB, and a ZIP64
+        // locator sits 20 bytes before it.
+        const TAIL: u64 = 22 + 65_535 + 20;
+        let length = reader.seek(SeekFrom::End(0))?;
+        let tail_start = length.saturating_sub(TAIL);
+        reader.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = Vec::new();
+        reader.take(TAIL).read_to_end(&mut tail)?;
+        let Some(end) = tail
+            .windows(4)
+            .rposition(|window| window == b"PK\x05\x06")
+            .filter(|end| end + 22 <= tail.len())
+        else {
+            return Ok(None);
+        };
+        let mut count = u64::from(u16::from_le_bytes([tail[end + 10], tail[end + 11]]));
+        if count == u64::from(u16::MAX) && end >= 20 && &tail[end - 20..end - 16] == b"PK\x06\x07" {
+            let mut offset = [0u8; 8];
+            offset.copy_from_slice(&tail[end - 12..end - 4]);
+            reader.seek(SeekFrom::Start(u64::from_le_bytes(offset)))?;
+            let mut record = [0u8; 56];
+            if reader.read_exact(&mut record).is_ok() && &record[..4] == b"PK\x06\x06" {
+                let mut total = [0u8; 8];
+                total.copy_from_slice(&record[32..40]);
+                count = u64::from_le_bytes(total);
+            }
+        }
+        Ok(Some(count))
+    }
+
+    fn inspect_zip(mut reader: impl Read + Seek) -> Result<PreviewContent, PreviewError> {
+        let declared = Self::declared_zip_entries(&mut reader).ok().flatten();
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| PreviewError::IoError(e.to_string()))?;
+        if declared.is_some_and(|declared| declared > MAX_ARCHIVE_ENTRIES as u64) {
+            return Err(PreviewError::IoError(format!(
+                "Archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry preview limit; inventory not inspected"
+            )));
+        }
         let mut archive = gravityfile_ops::archive::open_zip(reader)
             .map_err(|e| PreviewError::IoError(format!("Invalid ZIP: {}", e)))?;
 
@@ -1326,6 +1370,43 @@ mod tests {
         };
         assert_eq!(total_lines, MAX_PREVIEW_SIZE as usize);
         assert_eq!(lines.len(), MAX_PREVIEW_LINES);
+    }
+
+    #[test]
+    fn a_zip_declaring_too_many_entries_is_refused_before_it_is_parsed() {
+        use super::*;
+        let end_record = |entries: u16| {
+            let mut record = b"PK\x05\x06".to_vec();
+            record.extend_from_slice(&[0, 0, 0, 0]); // this disk, central directory disk
+            record.extend_from_slice(&entries.to_le_bytes()); // entries on this disk
+            record.extend_from_slice(&entries.to_le_bytes()); // entries in total
+            record.extend_from_slice(&[0; 10]); // size, offset, comment length
+            record
+        };
+        // The central directory is not even there: only the claim is read.
+        let claims_many = end_record(60_000);
+        assert_eq!(
+            PreviewLoader::declared_zip_entries(&mut std::io::Cursor::new(&claims_many)).unwrap(),
+            Some(60_000)
+        );
+        let Err(PreviewError::IoError(message)) =
+            PreviewLoader::inspect_zip(std::io::Cursor::new(claims_many))
+        else {
+            panic!("expected a refusal");
+        };
+        assert!(message.contains("preview limit"), "{message}");
+
+        // A small claim goes on to the real parser, which rejects what is not a ZIP.
+        let Err(PreviewError::IoError(message)) =
+            PreviewLoader::inspect_zip(std::io::Cursor::new(end_record(3)))
+        else {
+            panic!("expected a parse failure");
+        };
+        assert!(!message.contains("preview limit"), "{message}");
+        assert_eq!(
+            PreviewLoader::declared_zip_entries(&mut std::io::Cursor::new(b"not a zip")).unwrap(),
+            None
+        );
     }
 
     #[test]

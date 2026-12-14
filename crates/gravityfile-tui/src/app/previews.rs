@@ -20,8 +20,10 @@ impl App {
 
     /// Update the file preview for the currently selected item in Miller mode.
     pub(super) fn update_preview(&mut self) {
-        // Only update preview in Miller mode for non-directory items
-        if self.layout_mode != LayoutMode::Miller {
+        // Only update preview in Miller mode for non-directory items. A
+        // snapshot is a record of somewhere else: the file at its path, if
+        // there is one, is not what was scanned.
+        if self.layout_mode != LayoutMode::Miller || self.snapshot.is_some() {
             self.clear_preview();
             return;
         }
@@ -174,5 +176,18 @@ mod tests {
             encoded_area(&harness),
             Some(harness.app.preview_area.get().as_size())
         );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_never_previews_files_from_the_local_filesystem() {
+        let mut harness = Harness::snapshot().await;
+        harness.press("v").await;
+        harness.select("copy-a.bin").await;
+        harness.settle().await;
+        assert!(harness.app.preview_state.path.is_none());
+        assert!(matches!(
+            harness.app.preview_state.content,
+            PreviewContent::Empty
+        ));
     }
 }
