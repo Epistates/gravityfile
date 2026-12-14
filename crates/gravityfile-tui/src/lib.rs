@@ -149,8 +149,8 @@ pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult
     //
     // This writes control sequences and reads the reply, so it has to happen
     // after raw mode is enabled and before the event loop takes ownership of
-    // stdin. Unix probing reads synchronously with a 250 ms deadline and an
-    // 8 KiB reply budget; no reader survives a timeout. Other platforms use
+    // stdin. Unix probing reads synchronously with a 250 ms deadline (2 s over
+    // SSH) and an 8 KiB reply budget; no reader survives a timeout. Other platforms use
     // half-block previews without a stdio query. `image_previews` opts out.
     //
     // Failed detection is not an error: image files simply fall back to the
