@@ -99,8 +99,11 @@ pub fn max_decompressed_bytes(options: &ImportOptions) -> u64 {
 /// file.
 const HEAD: u64 = 256;
 
+/// `input` again from its start, after the bytes taken off it.
+type Rewound<R> = io::Chain<io::Cursor<Vec<u8>>, R>;
+
 /// The first bytes of `input`, and `input` again from its start.
-fn with_head<R: BufRead>(mut input: R) -> io::Result<(Vec<u8>, io::Chain<io::Cursor<Vec<u8>>, R>)> {
+fn with_head<R: BufRead>(mut input: R) -> io::Result<(Vec<u8>, Rewound<R>)> {
     let mut head = Vec::with_capacity(HEAD as usize);
     (&mut input).take(HEAD).read_to_end(&mut head)?;
     Ok((head.clone(), io::Cursor::new(head).chain(input)))
@@ -692,7 +695,7 @@ mod tests {
             Err(SnapshotError::EntryLimitExceeded { .. })
         ));
         // By default a sane limit applies, and it is documented.
-        assert!(DEFAULT_MAX_ENTRIES >= 10_000_000);
+        const { assert!(DEFAULT_MAX_ENTRIES >= 10_000_000) };
         assert!(read_from(document.as_slice(), &ImportOptions::default()).is_ok());
     }
 

@@ -328,7 +328,7 @@ impl FileTree {
             }
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+        groups.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
 
         let mut removed_all = Vec::new();
         let mut links_changed = false;
