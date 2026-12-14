@@ -1108,3 +1108,28 @@ fn scan_lists_the_largest_files_and_space_by_type() {
     let output = run(&["scan", path, "--top", "1", "--by-type"]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// An ncdu dump without `mtime` has no ages: the report says so rather than
+/// calling every file brand new, and it recommends no directory as stale.
+#[test]
+fn age_reports_files_with_no_recorded_modification_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let dump = directory.path().join("dump.json");
+    std::fs::write(
+        &dump,
+        r#"[1,2,{"progname":"ncdu","progver":"1.19","timestamp":1700000000},[{"name":"/r","asize":0,"dsize":0},{"name":"a","asize":100,"dsize":4096},{"name":"b","asize":50,"dsize":4096}]]"#,
+    )
+    .unwrap();
+    let dump = dump.to_str().unwrap();
+
+    let text = run(&["age", dump]);
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("none with a recorded modification time"), "{text}");
+    assert!(text.contains("Unknown age"), "{text}");
+    assert!(!text.contains("average age"), "{text}");
+
+    let report = json(&run(&["age", dump, "-f", "json"]));
+    assert_eq!(report["data"]["undated_files"], 2);
+    assert_eq!(report["data"]["stale_directories"], serde_json::json!([]));
+}

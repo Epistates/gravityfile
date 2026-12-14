@@ -73,10 +73,16 @@ format; see [Snapshots](#snapshots).
 
 **`duplicates`** contains groups of identical files (`size`, `wasted_bytes`,
 `paths`), sorted by wasted space, with totals computed before `--limit`
-truncation and `groups_omitted`.
+truncation and `groups_omitted`. Files are identical by content and by
+filesystem identity: hard links count once, but clones (APFS, btrfs and XFS
+reflinks) have their own identity, so they are listed as duplicates even though
+deleting one frees no space.
 
 **`age`** contains the age distribution (`buckets`), `stale_directories`, and
-`stale_directory_status`.
+`stale_directory_status`. Files with no recorded modification time (an ncdu dump
+made without `-e`, for one) are counted in `undated_files` and `undated_size`
+(both 0 when absent). They are left out of the buckets, the average and the
+median, and a directory that holds one is never reported as stale.
 
 **`top`** (`scan --top N`) has the `total` and the `files` anywhere below the
 root, largest first, each with a root-relative `path` and `size`. **`types`**
@@ -200,7 +206,15 @@ limited by the stack, and a 300,000-entry snapshot loads in a fraction of the
 time a rescan takes. In ncdu dumps, entries ncdu marked `excluded` are skipped,
 `read_error` entries become warnings, `notreg` entries (symlinks, devices and
 the like) are listed as `other`, and names that are not valid UTF-8 are kept
-byte for byte in both directions.
+byte for byte in both directions. Dumps that grav writes also carry
+`grav_target` and `grav_broken` on symlinks and `mode` on every entry, so a
+grav-to-grav round trip keeps symlinks and executable bits. Other readers ignore
+these fields.
+
+Importing is bounded, because a snapshot is untrusted input: by default a file
+may hold 50 million entries and its compressed size is capped in proportion.
+Entries whose names are empty, contain `/` or NUL, or are `.` or `..` are
+rejected as damaged.
 
 ## Compatibility fixtures
 
