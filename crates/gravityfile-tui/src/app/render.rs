@@ -14,7 +14,8 @@ use crate::app::App;
 use crate::event::KeyAction;
 use crate::ui::modals::{
     BookmarkListModal, BookmarkPrompt, BulkRenameConfirmModal, CommandPalette, ConflictModal,
-    DeleteConfirmModal, DeletionProgressModal, InputModal, OperationProgressModal, SettingsModal,
+    DeleteConfirmModal, DeleteSummary, DeletionProgressModal, InputModal, MarkedKind,
+    OperationProgressModal, SettingsModal,
 };
 use crate::ui::{
     AppLayout, HelpOverlay, MillerColumns, TreeView, TreemapView, fit_left_to_width, fit_to_width,
@@ -70,6 +71,22 @@ fn duplicate_viewport(
         base += count;
     }
     (visible, offset, total)
+}
+
+/// A cheap identity for a set of marked paths and the delete mode, so a
+/// dialog built for one selection is not shown for another. Order does not
+/// matter, so the per-path hashes are summed.
+fn marked_fingerprint(
+    marked: &std::collections::HashSet<std::path::PathBuf>,
+    permanent: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let sum = marked.iter().fold(0u64, |sum, path| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    });
+    sum ^ (marked.len() as u64).rotate_left(32) ^ u64::from(permanent)
 }
 
 impl Widget for &App {
@@ -364,6 +381,9 @@ impl App {
     }
 
     fn render_overlays(&self, area: Rect, footer: Rect, buf: &mut Buffer) {
+        if self.mode != AppMode::ConfirmDelete {
+            self.delete_summary.borrow_mut().take();
+        }
         match self.mode {
             AppMode::Help => {
                 HelpOverlay::new(&self.theme, &self.keymap, self.help_scroll)
@@ -371,9 +391,26 @@ impl App {
                     .render(area, buf);
             }
             AppMode::ConfirmDelete => {
-                let modal =
-                    DeleteConfirmModal::new(&self.theme, &self.marked, |p| self.get_path_size(p));
-                modal.render(area, buf);
+                let permanent = self.delete_mode == gravityfile_ops::DeleteMode::Permanent;
+                let key = marked_fingerprint(&self.marked, permanent);
+                let mut cache = self.delete_summary.borrow_mut();
+                if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                    let summary = DeleteSummary::new(&self.marked, permanent, |path| {
+                        let node = self.tree.as_ref()?.find(path)?;
+                        let kind = if node.kind.is_symlink() {
+                            MarkedKind::Symlink
+                        } else if node.is_dir() {
+                            MarkedKind::Directory
+                        } else {
+                            MarkedKind::File
+                        };
+                        Some((node.size, kind))
+                    });
+                    *cache = Some((key, summary));
+                }
+                if let Some((_, summary)) = cache.as_ref() {
+                    DeleteConfirmModal::new(&self.theme, summary).render(area, buf);
+                }
             }
             AppMode::Deleting => {
                 DeletionProgressModal::new(&self.theme, self.deletion_progress.as_ref())
@@ -595,15 +632,11 @@ impl App {
                             .title_style(self.theme.title),
                     );
 
-                    let mut tree_state = self.nav.tree_state.clone();
-                    ratatui::widgets::StatefulWidget::render(
-                        tree_view,
-                        layout.main,
-                        buf,
-                        &mut tree_state,
-                    );
+                    // Drawn from the live state: copying it would copy every
+                    // expanded path each frame.
+                    let offset = tree_view.render_with(layout.main, buf, &self.nav.tree_state);
                     let (_, miller) = self.rendered_offsets.get();
-                    self.rendered_offsets.set((tree_state.offset, miller));
+                    self.rendered_offsets.set((offset, miller));
                 }
                 LayoutMode::Miller => {
                     // Record the size an image will occupy in the preview column

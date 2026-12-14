@@ -805,6 +805,10 @@ impl StatefulWidget for MillerColumns<'_> {
         // Ensure visibility
         let viewport_height = current_area.height.saturating_sub(2) as usize;
         state.ensure_visible(viewport_height);
+        // A list that shrank leaves the window past its end; keep it full.
+        state.offset = state
+            .offset
+            .min(current_children.len().saturating_sub(viewport_height));
 
         // Calculate base paths for marking support
         let parent_base_path = self.view_root.parent().map(|p| p.to_path_buf());
@@ -1369,5 +1373,20 @@ mod tests {
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains('\u{202e}'));
         assert!(text.contains("a\\u{202e}b"), "{text}");
+    }
+
+    #[test]
+    fn a_window_left_past_the_end_of_a_shrunken_list_is_slid_back() {
+        let root = sample_node_tree();
+        let rows = root.children.len();
+        let mut state = MillerState {
+            selected: rows - 1,
+            offset: rows - 1,
+        };
+        // Four visible rows inside the border.
+        let buffer = render_at(Rect::new(0, 0, 120, 6), &mut state, None);
+        assert_eq!(state.offset, rows - 4);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains(root.children[rows - 4].display_name().as_ref()));
     }
 }
