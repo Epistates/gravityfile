@@ -695,6 +695,7 @@ impl App {
                     purpose,
                     result: Ok(Box::new(copy)),
                     scanned: Some(sort_mode),
+                    apparent,
                 };
             }
             let result = quick_list_with_settings(&dir, &settings, apparent)
@@ -711,6 +712,7 @@ impl App {
                 purpose,
                 result,
                 scanned: None,
+                apparent,
             }
         };
         // Without a runtime there is no loop to report to; list in place.
@@ -727,8 +729,15 @@ impl App {
     /// Put a finished listing in place if it still applies: the directory is
     /// still unread, or the scan root still has that parent. A scan that
     /// finished meanwhile has newer data, so a stale listing is dropped.
-    pub(super) fn finish_listing(&mut self, listed: Listed) {
+    pub(super) fn finish_listing(&mut self, mut listed: Listed) {
         self.listings.remove(&(listed.purpose, listed.dir.clone()));
+        // The measure was toggled while this ran: bring the listing along.
+        if listed.apparent != self.apparent_size
+            && let Ok(listing) = &mut listed.result
+        {
+            let count_hard_links = listing.config.count_hard_links;
+            listing.remeasure(self.apparent_size, count_hard_links);
+        }
         if let ListingFor::Reach(id) = listed.purpose {
             self.finish_reach(id, listed.result);
             return;

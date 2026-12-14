@@ -438,6 +438,9 @@ pub struct Listed {
     /// ordered by this mode, to replace the directory's node whole rather
     /// than fill in its entries.
     pub scanned: Option<SortMode>,
+    /// The size measure `result` was built with. Toggling the measure while
+    /// the listing runs leaves it in the old one, which is fixed on arrival.
+    pub apparent: bool,
 }
 
 /// A full scan still running for a tree that is no longer shown, such as

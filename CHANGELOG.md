@@ -33,6 +33,9 @@ behaviour changes before upgrading.
 
 ### Fixed
 
+- Switching between disk usage and apparent sizes (`b`) while a directory listing or
+  cached-scan copy was loading could show that directory in the old measure.
+  The listing is now brought to the current measure when it arrives.
 - The shell wrapper from `grav init` broke every subcommand (`grav scan --top
   2 DIR` exited 2). It now passes the directory file in the
   `GRAVITYFILE_CWD_FILE` environment variable. Rerun `eval "$(command grav init

@@ -1828,6 +1828,30 @@ async fn a_cached_scan_is_ordered_as_chosen_even_when_the_order_changes_meanwhil
 }
 
 #[tokio::test]
+async fn a_listing_in_flight_follows_a_change_of_size_measure() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // The measure changes while the copy, made in the previous one, is on its way.
+    harness.app.toggle_size_mode();
+    harness.settle().await;
+    let wanted = harness.app.scanned_cache.as_ref().unwrap()[&src].root.size;
+    let shown = harness.app.tree.as_ref().unwrap().find(&src).unwrap().size;
+    assert_eq!(shown, wanted);
+    let apparent = harness.app.apparent_size;
+    harness.app.toggle_size_mode();
+    assert_ne!(apparent, harness.app.apparent_size);
+    let back = harness.app.tree.as_ref().unwrap().find(&src).unwrap().size;
+    assert_eq!(
+        back,
+        harness.app.scanned_cache.as_ref().unwrap()[&src].root.size
+    );
+}
+
+#[tokio::test]
 async fn a_cached_scan_arriving_after_the_tree_moved_on_is_not_applied() {
     let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
     let src = harness.path("src");
