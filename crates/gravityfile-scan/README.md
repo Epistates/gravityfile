@@ -16,6 +16,13 @@ follows their needs and can change in any minor release.
   `ncdu -o` / `gdu -o` dump, either optionally zstd-compressed.
 - `ncdu::write` writes a tree as an ncdu dump, so `ncdu -f` can browse it.
   Both ncdu directions stream and handle names that are not UTF-8.
+- Saved scans are read under limits: at most 50 million entries unless
+  `ImportOptions::max_entries` says otherwise, and a compressed file may not
+  expand beyond what that many entries could need. Entry names that could
+  escape their directory (`/`, `..`, empty, NUL) are rejected as damaged.
+- The ncdu dump carries a few `grav_` extension fields (a symlink's target and
+  whether it is broken) so that `grav` can restore symlinks; other readers
+  ignore them. An entry with no known modification time has no `mtime`.
 - `quick_list` lists one directory without descending, for interactive use.
 
 ```rust

@@ -10,7 +10,10 @@ fn filtered_scans_do_not_certify_stale_directories() {
     use gravityfile_analyze::StaleDirectoryStatus;
     let reference = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
     for hidden in [true, false] {
-        let root = test_dir("data", vec![test_file("old", 100, SystemTime::UNIX_EPOCH)]);
+        // Exactly the Unix epoch means "unknown time", so the old file is one
+        // second after it.
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let root = test_dir("data", vec![test_file("old", 100, old)]);
         let mut tree = test_tree(std::path::Path::new("data"), root);
         if hidden {
             tree.config.include_hidden = false;
@@ -1012,7 +1015,9 @@ fn bucket<'a>(
 #[test]
 fn age_analysis_handles_deep_library_trees_without_recursive_traversal() {
     let depth = 5000;
-    let mut node = test_file("leaf", 10, SystemTime::UNIX_EPOCH);
+    // The Unix epoch itself means "unknown time".
+    let leaf_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let mut node = test_file("leaf", 10, leaf_time);
     for id in (0..depth).rev() {
         let mut parent =
             FileNode::new_directory("d", Timestamps::with_modified(SystemTime::UNIX_EPOCH));
@@ -1033,7 +1038,7 @@ fn age_analysis_handles_deep_library_trees_without_recursive_traversal() {
         Vec::new(),
     );
     let report = AgeAnalyzer::with_config(AgeConfig {
-        reference_time: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        reference_time: leaf_time + Duration::from_secs(100),
         stale_threshold: Duration::from_secs(1),
         min_stale_size: 0,
         max_stale_dirs: 1,
@@ -1060,7 +1065,8 @@ fn age_analysis_handles_deep_library_trees_without_recursive_traversal() {
 
 #[test]
 fn equal_size_age_files_have_stable_report_order() {
-    let modified = SystemTime::UNIX_EPOCH;
+    // The Unix epoch itself means "unknown time".
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     let expected = ["root/a", "root/b", "root/c", "root/d"];
     for names in [
         ["d", "b", "a", "c"],
@@ -1196,4 +1202,95 @@ fn age_analysis_scale_benchmark() {
             );
         }
     }
+}
+
+#[test]
+fn files_without_a_modification_time_have_no_age_and_never_make_a_directory_stale() {
+    use gravityfile_core::Timestamps;
+    let reference = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let undated = |name: &str, size| {
+        let mut file = test_file(name, size, SystemTime::now());
+        file.timestamps = Timestamps::unknown();
+        file
+    };
+    let config = AgeConfig {
+        reference_time: reference,
+        min_stale_size: 0,
+        stale_threshold: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let analyze = |root| {
+        AgeAnalyzer::with_config(config.clone()).unwrap().analyze(
+            &test_tree(std::path::Path::new("data"), root),
+            CancellationToken::new(),
+        )
+    };
+
+    // An import with no times at all (an ncdu dump without -e).
+    let report = analyze(test_dir(
+        "data",
+        vec![
+            test_dir("a", vec![undated("x", 100), undated("y", 50)]),
+            undated("z", 1),
+        ],
+    ));
+    assert_eq!(report.total_files, 3);
+    assert_eq!(report.undated_files, 3);
+    assert_eq!(report.undated_size, 151);
+    assert!(report.buckets.iter().all(|bucket| bucket.file_count == 0));
+    assert_eq!(report.average_age, Duration::ZERO, "not ~56 years");
+    assert_eq!(report.median_age_bucket, None);
+    assert!(report.stale_directories.is_empty());
+
+    // Dated files still count, and a directory that also holds a file of
+    // unknown age is not called stale; one wholly dated and old is.
+    let report = analyze(test_dir(
+        "data",
+        vec![
+            test_dir(
+                "mixed",
+                vec![test_file("old", 10, long_ago), undated("u", 5)],
+            ),
+            test_dir("old", vec![test_file("old", 20, long_ago)]),
+        ],
+    ));
+    assert_eq!(report.total_files, 3);
+    assert_eq!(report.undated_files, 1);
+    let stale: Vec<_> = report
+        .stale_directories
+        .iter()
+        .map(|dir| dir.path.clone())
+        .collect();
+    assert_eq!(stale, [std::path::PathBuf::from("data/old")]);
+    assert_eq!(
+        report.average_age,
+        reference.duration_since(long_ago).unwrap(),
+        "averaged over the dated files only"
+    );
+    assert_eq!(report.median_age_bucket.as_deref(), Some("Older"));
+}
+
+#[test]
+fn a_file_older_than_1970_is_aged_and_reports_serialize() {
+    let reference = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let before = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400 * 365 * 11);
+    let root = test_dir("data", vec![test_file("ancient", 10, before)]);
+    let tree = test_tree(std::path::Path::new("data"), root);
+    let report = AgeAnalyzer::with_config(AgeConfig {
+        reference_time: reference,
+        ..Default::default()
+    })
+    .unwrap()
+    .analyze(&tree, CancellationToken::new());
+    assert_eq!(report.undated_files, 0);
+    assert_eq!(report.buckets.last().unwrap().file_count, 1);
+    assert_eq!(report.buckets.last().unwrap().largest_files[0].2, before);
+    let json = serde_json::to_string(&report).expect("a pre-1970 mtime must not fail the report");
+    let read: gravityfile_analyze::AgeReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(read.buckets.last().unwrap().largest_files[0].2, before);
+    // The tree itself serializes and reads back.
+    let json = serde_json::to_string(&tree).unwrap();
+    let read: FileTree = serde_json::from_str(&json).unwrap();
+    assert_eq!(read.root.children[0].timestamps.modified, before);
 }

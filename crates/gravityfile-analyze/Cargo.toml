@@ -18,6 +18,8 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+dunce.workspace = true
+serde_json.workspace = true
 gravityfile-scan.workspace = true
 
 [target.'cfg(unix)'.dependencies]

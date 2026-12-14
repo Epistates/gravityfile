@@ -84,6 +84,7 @@ fn delta(old: u64, new: u64) -> i64 {
 }
 
 /// One child's two sides.
+#[derive(Clone, Copy)]
 struct Pair<'a> {
     name: &'a OsStr,
     old: Option<&'a FileNode>,
@@ -127,84 +128,127 @@ pub fn diff(
     if options.depth == 0 {
         return Some(result);
     }
-    result.omitted = walk(
-        old,
-        new,
-        &mut PathBuf::new(),
-        1,
-        options,
-        &mut result.entries,
-        cancel,
-    )?;
+    result.omitted = walk(old, new, options, &mut result.entries, cancel)?;
     Some(result)
+}
+
+/// A directory present on both sides whose changes are being listed.
+struct Level<'a> {
+    /// Its changed children, largest first.
+    changed: Vec<(Pair<'a>, Change)>,
+    /// How many of them are listed, and how many have been.
+    shown: usize,
+    next: usize,
+    omitted: Option<Omitted>,
+    /// The entry for this directory, which records `omitted` when done.
+    owner: Option<usize>,
+    /// Depth of the entries listed here.
+    depth: u32,
+}
+
+impl<'a> Level<'a> {
+    fn open(
+        old: &'a FileNode,
+        new: &'a FileNode,
+        options: DiffOptions,
+        depth: u32,
+        owner: Option<usize>,
+    ) -> Self {
+        let mut old_children: HashMap<&OsStr, &FileNode> = old
+            .children
+            .iter()
+            .map(|child| (child.file_name(), child))
+            .collect();
+        let mut pairs: Vec<Pair<'_>> = new
+            .children
+            .iter()
+            .map(|child| {
+                let name = child.file_name();
+                Pair {
+                    name,
+                    old: old_children.remove(name),
+                    new: Some(child),
+                }
+            })
+            .collect();
+        pairs.extend(old_children.into_values().map(|child| Pair {
+            name: child.file_name(),
+            old: Some(child),
+            new: None,
+        }));
+        let mut changed: Vec<(Pair<'_>, Change)> = pairs
+            .into_iter()
+            .filter_map(|pair| pair.change().map(|change| (pair, change)))
+            .collect();
+        changed.sort_by(|(a, _), (b, _)| {
+            b.delta()
+                .unsigned_abs()
+                .cmp(&a.delta().unsigned_abs())
+                .then_with(|| a.name.cmp(b.name))
+        });
+        let shown = if options.limit == 0 {
+            changed.len()
+        } else {
+            options.limit.min(changed.len())
+        };
+        let rest = &changed[shown..];
+        let omitted = (!rest.is_empty()).then(|| Omitted {
+            entries: rest.len(),
+            delta: rest
+                .iter()
+                .fold(0i64, |sum, (pair, _)| sum.saturating_add(pair.delta())),
+        });
+        Self {
+            changed,
+            shown,
+            next: 0,
+            omitted,
+            owner,
+            depth,
+        }
+    }
 }
 
 /// List the changes among the children of a directory present on both
 /// sides, and descend into changed directories. Returns the changes beyond
 /// the limit, or `None` if cancelled.
+///
+/// Levels are kept on a stack of their own rather than the call stack, so a
+/// deep tree and a large depth cannot overflow it.
 fn walk(
     old: &FileNode,
     new: &FileNode,
-    path: &mut PathBuf,
-    depth: u32,
     options: DiffOptions,
     entries: &mut Vec<DiffEntry>,
     cancel: &CancellationToken,
 ) -> Option<Option<Omitted>> {
+    let mut path = PathBuf::new();
     if cancel.is_cancelled() {
         return None;
     }
-    let mut old_children: HashMap<&OsStr, &FileNode> = old
-        .children
-        .iter()
-        .map(|child| (child.file_name(), child))
-        .collect();
-    let mut pairs: Vec<Pair<'_>> = new
-        .children
-        .iter()
-        .map(|child| {
-            let name = child.file_name();
-            Pair {
-                name,
-                old: old_children.remove(name),
-                new: Some(child),
+    let mut levels = vec![Level::open(old, new, options, 1, None)];
+    loop {
+        let level = levels.last_mut().expect("the root level stays until done");
+        if level.next == level.shown {
+            let level = levels.pop().expect("a level");
+            match level.owner {
+                Some(owner) => {
+                    entries[owner].omitted = level.omitted;
+                    path.pop();
+                    continue;
+                }
+                None => return Some(level.omitted),
             }
-        })
-        .collect();
-    pairs.extend(old_children.into_values().map(|child| Pair {
-        name: child.file_name(),
-        old: Some(child),
-        new: None,
-    }));
-    let mut changed: Vec<(Pair<'_>, Change)> = pairs
-        .into_iter()
-        .filter_map(|pair| pair.change().map(|change| (pair, change)))
-        .collect();
-    changed.sort_by(|(a, _), (b, _)| {
-        b.delta()
-            .unsigned_abs()
-            .cmp(&a.delta().unsigned_abs())
-            .then_with(|| a.name.cmp(b.name))
-    });
-    let shown = if options.limit == 0 {
-        changed.len()
-    } else {
-        options.limit.min(changed.len())
-    };
-    let rest = &changed[shown..];
-    let omitted = (!rest.is_empty()).then(|| Omitted {
-        entries: rest.len(),
-        delta: rest
-            .iter()
-            .fold(0i64, |sum, (pair, _)| sum.saturating_add(pair.delta())),
-    });
-    for (pair, change) in &changed[..shown] {
+        }
+        let (pair, change) = level.changed[level.next];
+        let depth = level.depth;
+        level.next += 1;
         path.push(pair.name);
         let index = entries.len();
         entries.push(DiffEntry {
             path: path.clone(),
             depth,
-            change: *change,
+            change,
             is_dir: pair.new.or(pair.old).is_some_and(FileNode::is_dir),
             old_size: pair.old.map(|node| node.size),
             new_size: pair.new.map(|node| node.size),
@@ -217,11 +261,14 @@ fn walk(
             && old.is_dir()
             && new.is_dir()
         {
-            entries[index].omitted = walk(old, new, path, depth + 1, options, entries, cancel)?;
+            if cancel.is_cancelled() {
+                return None;
+            }
+            levels.push(Level::open(old, new, options, depth + 1, Some(index)));
+        } else {
+            path.pop();
         }
-        path.pop();
     }
-    Some(omitted)
 }
 
 #[cfg(test)]
@@ -352,6 +399,35 @@ mod tests {
             summary(&run(&old, &new, options(1, 0))),
             [("thing".into(), Change::Changed, 0)]
         );
+    }
+
+    #[test]
+    fn deep_trees_diff_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let deep = |leaf: u64| {
+                    let mut node = file("leaf", leaf);
+                    for _ in 0..3_000 {
+                        node = dir("d", vec![node]);
+                    }
+                    node
+                };
+                let (old, new) = (deep(10), deep(25));
+                let result = run(&old, &new, options(u32::MAX, 0));
+                assert_eq!(
+                    result.entries.len(),
+                    3_000,
+                    "each level below the root and the leaf"
+                );
+                let last = result.entries.last().unwrap();
+                assert_eq!((last.depth, last.delta), (3_000, 15));
+                assert_eq!(last.path.components().count(), 3_000);
+                assert!(result.entries.iter().all(|entry| entry.delta == 15));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

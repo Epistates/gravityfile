@@ -22,6 +22,10 @@ use gravityfile_core::{
 
 use crate::snapshot::{ImportOptions, SnapshotError};
 
+/// `st_mode` of a regular file with its executable bits set and nothing else
+/// known: all that a tree keeps of a file's permissions.
+const EXECUTABLE_MODE: u32 = 0o100_111;
+
 /// Longest name the format allows.
 const MAX_NAME: usize = 32 * 1024;
 
@@ -36,7 +40,11 @@ const SKIPPED_STRING: usize = 1 << 20;
 ///
 /// Entries whose path appears among the tree's warnings are marked
 /// `read_error`. Hard-linked files carry `ino`, `dev` and `hlnkc`, so readers
-/// count them once.
+/// count them once. Executable files carry a `mode` holding only the
+/// executable bits the tree knows of. Symbolic links are `notreg`, as ncdu
+/// marks them, with their target and whether it is missing in `grav_target`
+/// and `grav_broken`, which ncdu ignores and this reader restores them from.
+/// `nlink` is not written: a tree keeps no link counts.
 pub fn write(tree: &FileTree, out: &mut dyn Write) -> io::Result<()> {
     let timestamp = tree
         .scanned_at
@@ -109,10 +117,26 @@ fn write_info(
     if matches!(node.kind, NodeKind::Symlink { .. } | NodeKind::Other) {
         out.write_all(b",\"notreg\":true")?;
     }
+    if let NodeKind::Symlink { target, broken } = &node.kind {
+        out.write_all(b",\"grav_target\":")?;
+        write_bytes(out, target.as_bytes())?;
+        if *broken {
+            out.write_all(b",\"grav_broken\":true")?;
+        }
+    }
+    if matches!(node.kind, NodeKind::File { executable: true }) {
+        write!(out, ",\"mode\":{EXECUTABLE_MODE}")?;
+    }
     if read_error {
         out.write_all(b",\"read_error\":true")?;
     }
-    if let Ok(modified) = node.timestamps.modified.duration_since(UNIX_EPOCH) {
+    // A time before 1970 does not fit ncdu's unsigned field, and an unknown
+    // one is best left out, as ncdu leaves out what it did not read.
+    if let Some(modified) = node
+        .timestamps
+        .known_modified()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+    {
         write!(out, ",\"mtime\":{}", modified.as_secs())?;
     }
     out.write_all(b"}")
@@ -203,6 +227,9 @@ struct Info {
     excluded: bool,
     mtime: Option<u64>,
     mode: Option<u64>,
+    /// Extension written by [`write`] for symbolic links.
+    grav_target: Option<Vec<u8>>,
+    grav_broken: bool,
 }
 
 struct Parser<R> {
@@ -515,6 +542,8 @@ impl<R: BufRead> Parser<R> {
                 b"read_error" => info.read_error = self.boolean()?,
                 b"mtime" => info.mtime = Some(self.whole_number()?),
                 b"mode" => info.mode = Some(self.integer()?),
+                b"grav_target" => info.grav_target = Some(self.string(MAX_NAME)?),
+                b"grav_broken" => info.grav_broken = self.boolean()?,
                 b"excluded" => {
                     info.excluded = if self.peek()? == Some(b'"') {
                         self.string(256)?;
@@ -534,20 +563,44 @@ impl<R: BufRead> Parser<R> {
     }
 
     /// A node for `info`, inside a directory on device `dev`.
-    fn node(&self, info: &Info, directory: bool, dev: u64) -> Result<FileNode, SnapshotError> {
+    ///
+    /// `component` is false for the root, whose name is its whole path, and
+    /// true for everything below it, whose name must be one path component:
+    /// a name like `/etc` or `..` would otherwise reach outside the tree when
+    /// joined to a path.
+    fn node(
+        &self,
+        info: &Info,
+        directory: bool,
+        dev: u64,
+        component: bool,
+    ) -> Result<FileNode, SnapshotError> {
         let name = info
             .name
             .as_deref()
             .ok_or_else(|| self.error("entry without a name".into()))?;
-        let modified = info.mtime.and_then(since_epoch).unwrap_or(UNIX_EPOCH);
-        let timestamps = Timestamps::with_modified(modified);
+        if component {
+            crate::snapshot::check_component(name).map_err(SnapshotError::Damaged)?;
+        }
+        // A dump made without `-e` has no times; they are unknown, not 1970.
+        let timestamps = info
+            .mtime
+            .and_then(since_epoch)
+            .map_or_else(Timestamps::unknown, Timestamps::with_modified);
         let mut node = if directory {
             FileNode::new_directory("", timestamps)
         } else {
             let executable = info.mode.is_some_and(|mode| mode & 0o111 != 0);
             let mut node = FileNode::new_file("", 0, 0, timestamps, executable);
             if info.notreg {
-                node.kind = NodeKind::Other;
+                node.kind = match &info.grav_target {
+                    // Written by grav, which knows a link from a socket.
+                    Some(target) => NodeKind::Symlink {
+                        target: String::from_utf8_lossy(target).into(),
+                        broken: info.grav_broken,
+                    },
+                    None => NodeKind::Other,
+                };
             }
             node
         };
@@ -583,7 +636,7 @@ impl<R: BufRead> Parser<R> {
             return Err(self.error("the root directory has no name".into()));
         }
         let dev = info.dev.unwrap_or(0);
-        let mut root = self.node(&info, true, dev)?;
+        let mut root = self.node(&info, true, dev, false)?;
         root.set_file_name(root_path.file_name().unwrap_or(root_path.as_os_str()));
         if info.read_error {
             warnings.push(read_error(&root_path));
@@ -609,7 +662,7 @@ impl<R: BufRead> Parser<R> {
             if self.peek()? == Some(b'[') {
                 self.bump();
                 let info = self.info()?;
-                let node = self.node(&info, true, parent_dev)?;
+                let node = self.node(&info, true, parent_dev, true)?;
                 path.push(node.file_name());
                 if info.read_error {
                     warnings.push(read_error(&path));
@@ -627,9 +680,19 @@ impl<R: BufRead> Parser<R> {
                 if info.excluded {
                     continue;
                 }
-                let node = self.node(&info, false, parent_dev)?;
+                let node = self.node(&info, false, parent_dev, true)?;
                 if info.read_error {
                     warnings.push(read_error(&path.join(node.file_name())));
+                }
+                if let NodeKind::Symlink {
+                    target,
+                    broken: true,
+                } = &node.kind
+                {
+                    warnings.push(ScanWarning::broken_symlink(
+                        path.join(node.file_name()),
+                        target,
+                    ));
                 }
                 stack
                     .last_mut()
@@ -791,9 +854,12 @@ mod tests {
 
     #[test]
     fn decodes_escapes_and_surrogate_pairs() {
-        let dump = r#"[1,2,{},[{"name":"/r"},{"name":"\u00e9\ud83d\ude00\t\/","asize":1}]]"#;
+        // `\/` is a valid JSON escape; it can only be in the root's name, as
+        // an entry's name is one path component.
+        let dump = r#"[1,2,{},[{"name":"\/r"},{"name":"\u00e9\ud83d\ude00\t","asize":1}]]"#;
         let tree = import(dump, true);
-        assert_eq!(tree.root.children[0].name, "é😀\t/");
+        assert_eq!(tree.root_path, PathBuf::from("/r"));
+        assert_eq!(tree.root.children[0].name, "é😀\t");
     }
 
     #[test]
@@ -854,5 +920,128 @@ mod tests {
         );
         let tree = import(&dump, true);
         assert_eq!(tree.root.children[0].timestamps.modified, UNIX_EPOCH);
+    }
+
+    #[cfg(unix)]
+    fn scanned_with_links() -> (tempfile::TempDir, FileTree) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("plain"), vec![1u8; 10_000]).unwrap();
+        std::fs::write(root.join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(root.join("sub/other"), "x").unwrap();
+        std::os::unix::fs::symlink("a/long/target/path/that/does/not/matter", root.join("link"))
+            .unwrap();
+        std::os::unix::fs::symlink("other", root.join("sub/to-plain")).unwrap();
+        let mut config = ScanConfig::new(root);
+        config.apparent_size = true;
+        let tree = crate::JwalkScanner::new()
+            .scan(&config, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        (temp, tree)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_executable_bits_survive_an_ncdu_round_trip() {
+        let (_temp, tree) = scanned_with_links();
+        let mut dump = Vec::new();
+        write(&tree, &mut dump).unwrap();
+        for apparent in [true, false] {
+            let read = read(
+                dump.as_slice(),
+                &ImportOptions {
+                    apparent,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap();
+            let mut expected = tree.clone();
+            expected.remeasure(apparent, false);
+            assert_eq!(
+                read.root.size, expected.root.size,
+                "apparent={apparent}: links add nothing"
+            );
+            assert_eq!(read.stats.total_symlinks, 2);
+            assert_eq!(read.stats.total_files, expected.stats.total_files);
+            assert_eq!(read.stats.total_dirs, expected.stats.total_dirs);
+            let link = child(&read.root, "link");
+            assert!(
+                matches!(&link.kind, NodeKind::Symlink { target, broken: true } if &**target == "a/long/target/path/that/does/not/matter"),
+                "{:?}",
+                link.kind
+            );
+            assert_eq!(link.size, 0, "a link counts nothing, as in a scan");
+            assert!(matches!(
+                &child(child(&read.root, "sub"), "to-plain").kind,
+                NodeKind::Symlink { target, broken: false } if &**target == "other"
+            ));
+            assert!(matches!(
+                child(&read.root, "run.sh").kind,
+                NodeKind::File { executable: true }
+            ));
+            assert!(matches!(
+                child(&read.root, "plain").kind,
+                NodeKind::File { executable: false }
+            ));
+            // The broken link is a warning again, as it was in the scan.
+            assert!(read.warnings.iter().any(|warning| {
+                warning.kind == WarningKind::BrokenSymlink && warning.path.ends_with("link")
+            }));
+        }
+        // To ncdu, which ignores grav's extra fields, they are non-regular
+        // entries, and an executable shows only the bits known.
+        let text = String::from_utf8(dump).unwrap();
+        assert!(
+            text.contains(r#""notreg":true,"grav_target":"other""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""mode":32841"#), "{text}");
+    }
+
+    #[test]
+    fn a_dump_without_times_has_unknown_times_and_writes_none() {
+        let tree = import(
+            r#"[1,2,{},[{"name":"/r"},{"name":"a","asize":1},{"name":"b","asize":1,"mtime":1600000000},{"name":"c","asize":1,"mtime":1600000001}]]"#,
+            true,
+        );
+        assert_eq!(child(&tree.root, "a").timestamps.known_modified(), None);
+        assert!(child(&tree.root, "b").timestamps.known_modified().is_some());
+        // Unknown stays unknown through a dump of our own, and a time before
+        // 1970 (which a dump cannot hold) is left out rather than lost as 0.
+        let mut dump = Vec::new();
+        let mut tree = tree;
+        tree.root.children[1].timestamps =
+            Timestamps::with_modified(UNIX_EPOCH - Duration::from_secs(60));
+        write(&tree, &mut dump).unwrap();
+        let text = String::from_utf8(dump.clone()).unwrap();
+        assert_eq!(text.matches("mtime").count(), 1, "only c has one: {text}");
+        let again = read(dump.as_slice(), &ImportOptions::default()).unwrap();
+        assert_eq!(child(&again.root, "a").timestamps.known_modified(), None);
+        assert_eq!(child(&again.root, "b").timestamps.known_modified(), None);
+        let oldest = again.stats.oldest_file.map(|(path, _)| path);
+        assert_eq!(oldest, Some(PathBuf::from("/r/c")), "no file from 1970");
+    }
+
+    #[test]
+    fn hostile_names_are_damage() {
+        for name in ["/etc", "a/b", "..", ".", "", "x\\u0000y"] {
+            let dump = format!(r#"[1,2,{{}},[{{"name":"/r"}},{{"name":"{name}","asize":1}}]]"#);
+            let error = read(dump.as_bytes(), &ImportOptions::default()).unwrap_err();
+            assert!(
+                matches!(&error, SnapshotError::Damaged(message) if message.contains("path component")),
+                "{name:?}: {error:?}"
+            );
+            let dir = format!(r#"[1,2,{{}},[{{"name":"/r"}},[{{"name":"{name}"}}]]]"#);
+            assert!(
+                read(dir.as_bytes(), &ImportOptions::default()).is_err(),
+                "{name:?}"
+            );
+        }
+        let nul = br#"[1,2,{},[{"name":"/r"},{"name":"a\u0000b"}]]"#;
+        assert!(read(nul.as_slice(), &ImportOptions::default()).is_err());
     }
 }

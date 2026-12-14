@@ -105,8 +105,10 @@ pub struct TypeStats {
 pub fn by_type(tree: &FileTree, cancel: &CancellationToken) -> Option<Vec<TypeStats>> {
     let mut totals: HashMap<Option<String>, (u64, u64)> = HashMap::new();
     for_each_file(tree, cancel, |path, node| {
+        // `file.` has the empty extension, which is no extension at all.
         let extension = path
             .extension()
+            .filter(|extension| !extension.is_empty())
             .map(|extension| extension.to_string_lossy().to_lowercase());
         let entry = totals.entry(extension).or_default();
         entry.0 += 1;
@@ -221,6 +223,17 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_trailing_dot_is_no_extension() {
+        let mut tree = tree();
+        tree.root.children.push(file("trailing.", 11));
+        tree.root.children.push(file("..", 3));
+        let types = by_type(&tree, &CancellationToken::new()).unwrap();
+        let none = types.iter().find(|ty| ty.extension.is_none()).unwrap();
+        assert_eq!((none.files, none.size), (4, 75 + 11 + 3));
+        assert!(types.iter().all(|ty| ty.extension.as_deref() != Some("")));
     }
 
     #[test]

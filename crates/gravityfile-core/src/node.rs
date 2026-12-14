@@ -116,7 +116,9 @@ impl InodeInfo {
 /// kept per node; read them from the filesystem when a single item needs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timestamps {
-    /// Last modification time.
+    /// Last modification time. Exactly the Unix epoch means the time is
+    /// unknown (see [`Timestamps::unknown`]); times before 1970 are real.
+    #[serde(with = "crate::time_serde")]
     pub modified: SystemTime,
 }
 
@@ -124,6 +126,24 @@ impl Timestamps {
     #[inline]
     pub fn with_modified(modified: SystemTime) -> Self {
         Self { modified }
+    }
+
+    /// Timestamps for an entry whose modification time could not be read,
+    /// such as one imported from an ncdu dump exported without `-e`.
+    ///
+    /// Unknown is stored as exactly the Unix epoch, as older versions already
+    /// wrote it, so existing snapshots read the same way and the node stays
+    /// compact. An entry really modified at that instant cannot be told apart
+    /// from one with no time; that instant is, in practice, a placeholder.
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::with_modified(SystemTime::UNIX_EPOCH)
+    }
+
+    /// The modification time, or `None` when it is unknown.
+    #[inline]
+    pub fn known_modified(&self) -> Option<SystemTime> {
+        (self.modified != SystemTime::UNIX_EPOCH).then_some(self.modified)
     }
 }
 
@@ -191,6 +211,7 @@ impl fmt::Display for NodeKind {
 /// Debug formatting includes this node's metadata and direct child count, not
 /// descendant contents, so logging a node does not walk the entire tree.
 #[derive(Serialize, Deserialize)]
+#[serde(from = "StoredFileNode")]
 pub struct FileNode {
     /// File/directory name (not full path).
     pub name: CompactString,
@@ -209,7 +230,8 @@ pub struct FileNode {
     pub size: u64,
 
     /// Apparent length of this entry itself (`st_size`), not aggregated.
-    #[serde(default)]
+    /// Exports from before 0.4 omit it; reading one estimates it, see
+    /// [`FileNode::remeasure`].
     pub len: u64,
 
     /// 512-byte blocks allocated to this entry itself (not aggregated).
@@ -218,7 +240,9 @@ pub struct FileNode {
     /// File metadata timestamps.
     pub timestamps: Timestamps,
 
-    /// Identity of multiply-linked files, for hard-link aware analysis.
+    /// Identity of multiply-linked files, for hard-link aware analysis. A
+    /// scan that follows symlinks records it for every entry other than a
+    /// symlink, since any of them may be reached through an alias too.
     pub inode: Option<InodeInfo>,
 
     /// Git status for this file/directory.
@@ -226,7 +250,79 @@ pub struct FileNode {
     pub git_status: Option<GitStatus>,
 
     /// Children nodes (directories only), sorted by size descending.
+    #[serde(serialize_with = "serialize_children")]
     pub children: Vec<FileNode>,
+}
+
+/// Serialize children on a stack that grows as needed, so serializing a tree
+/// as deep as the filesystem allows cannot overflow the thread's stack.
+/// (Deserializing with serde_json stops at its recursion limit with an error;
+/// `gravityfile-scan` reads snapshots with that limit lifted.)
+fn serialize_children<S: serde::Serializer>(
+    children: &Vec<FileNode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    const RED_ZONE: usize = 128 * 1024;
+    const NEW_STACK: usize = 4 * 1024 * 1024;
+    stacker::maybe_grow(RED_ZONE, NEW_STACK, || children.serialize(serializer))
+}
+
+/// A node as stored. Identical to [`FileNode`] except that `len` may be absent,
+/// as in exports from before it existed; reading one fills it in rather than
+/// leaving zero, which would zero every size when the tree is re-measured as
+/// apparent lengths.
+#[derive(Deserialize)]
+pub(crate) struct StoredFileNode {
+    pub(crate) name: CompactString,
+    #[serde(default)]
+    pub(crate) native_name: Option<Box<std::ffi::OsString>>,
+    pub(crate) kind: NodeKind,
+    pub(crate) size: u64,
+    #[serde(default)]
+    pub(crate) len: Option<u64>,
+    pub(crate) blocks: u64,
+    pub(crate) timestamps: Timestamps,
+    pub(crate) inode: Option<InodeInfo>,
+    #[serde(default)]
+    pub(crate) git_status: Option<GitStatus>,
+    pub(crate) children: Vec<FileNode>,
+}
+
+impl From<StoredFileNode> for FileNode {
+    fn from(stored: StoredFileNode) -> Self {
+        let StoredFileNode {
+            name,
+            native_name,
+            kind,
+            size,
+            len,
+            blocks,
+            timestamps,
+            inode,
+            git_status,
+            children,
+        } = stored;
+        // Without the stored length, the best estimate of an entry's own length
+        // is what it was measured as: its size for a file, the allocation for a
+        // directory (whose size includes its contents).
+        let len = len.unwrap_or(match kind {
+            NodeKind::Directory { .. } => blocks.saturating_mul(512),
+            NodeKind::Symlink { .. } => 0,
+            NodeKind::File { .. } | NodeKind::Other => size,
+        });
+        Self {
+            name,
+            native_name,
+            kind,
+            size,
+            len,
+            blocks,
+            timestamps,
+            inode,
+            git_status,
+            children,
+        }
+    }
 }
 
 impl fmt::Debug for FileNode {
@@ -463,7 +559,19 @@ impl FileNode {
     ///
     /// Retains one traversal frame per directory depth. Symlinks and Other
     /// entries are counted in the file count; non-directory children are leaves.
+    /// A directory without children counts as empty; for a tree cut short by
+    /// `max_depth`, use [`FileNode::update_counts_with_retained_depth`].
     pub fn update_counts(&mut self) {
+        self.update_counts_with_retained_depth(None);
+    }
+
+    /// [`FileNode::update_counts`] for a tree scanned with `max_depth`.
+    ///
+    /// A directory exactly at `retained_depth` whose entries were not kept
+    /// (see [`FileNode::is_truncated`]) keeps the counts it was scanned with,
+    /// since they cannot be derived from the tree. Every other directory is
+    /// counted from its entries. `self` is at depth 0.
+    pub fn update_counts_with_retained_depth(&mut self, retained_depth: Option<u32>) {
         let NodeKind::Directory {
             file_count,
             dir_count,
@@ -471,7 +579,17 @@ impl FileNode {
         else {
             return;
         };
-        let mut stack = vec![(file_count, dir_count, self.children.iter_mut(), 0u64, 0u64)];
+        // Counts a frame starts with: those of a directory whose entries were
+        // not retained, otherwise zero.
+        let keeps = |depth: usize, children: &[FileNode], files: u64, dirs: u64| {
+            if children.is_empty() && retained_depth.is_some_and(|d| d as usize == depth) {
+                (files, dirs)
+            } else {
+                (0, 0)
+            }
+        };
+        let (files, dirs) = keeps(0, &self.children, *file_count, *dir_count);
+        let mut stack = vec![(file_count, dir_count, self.children.iter_mut(), files, dirs)];
         while let Some((_, _, children, files, _)) = stack.last_mut() {
             if let Some(child) = children.next() {
                 if let NodeKind::Directory {
@@ -479,7 +597,15 @@ impl FileNode {
                     dir_count,
                 } = &mut child.kind
                 {
-                    stack.push((file_count, dir_count, child.children.iter_mut(), 0, 0));
+                    let (files, dirs) =
+                        keeps(stack.len(), &child.children, *file_count, *dir_count);
+                    stack.push((
+                        file_count,
+                        dir_count,
+                        child.children.iter_mut(),
+                        files,
+                        dirs,
+                    ));
                 } else {
                     *files += 1;
                 }
@@ -494,6 +620,17 @@ impl FileNode {
                 *parent_dirs += dirs + 1;
             }
         }
+    }
+
+    /// True for a directory that has contents but whose entries were not
+    /// retained: one at the `max_depth` of the scan. Its `size` and counts
+    /// still cover everything below it.
+    #[inline]
+    pub fn is_truncated(&self) -> bool {
+        matches!(
+            self.kind,
+            NodeKind::Directory { file_count, dir_count } if file_count + dir_count > 0
+        ) && self.children.is_empty()
     }
 
     /// Update counts and sort children in the correct order.
@@ -515,42 +652,76 @@ impl FileNode {
     /// Recompute every `size` below and including this node from the entries'
     /// own lengths and blocks, then re-sort children by size.
     ///
-    /// A multiply linked file (one with an `inode`) counts once, at its first
-    /// occurrence in the current child order, unless `count_hard_links`.
+    /// An entry with an `inode` (a multiply linked file, or anything a scan
+    /// that followed symlinks could reach twice) counts once, at its first
+    /// occurrence in name order (not size order, which this changes), unless
+    /// `count_hard_links`. A directory whose entries were not retained
+    /// ([`FileNode::is_truncated`]) keeps its size, which already covers them;
+    /// that part stays in the measure it was scanned with. An export from
+    /// before `len` was recorded has `len` estimated at read time, so
+    /// re-measuring it as apparent lengths is approximate.
     /// Iterative, so deep trees cannot exhaust the stack.
     pub fn remeasure(&mut self, apparent: bool, count_hard_links: bool) {
         let mut seen = std::collections::HashSet::new();
-        // Directories cannot be hard links; only other entries count once.
+        // Directories cannot be hard links, but a scan that followed symlinks
+        // keeps the identity of everything it may have reached twice.
         let mut counted = |node: &FileNode| match node.inode {
-            Some(identity) if !count_hard_links && !node.is_dir() && !seen.insert(identity) => 0,
+            Some(identity) if !count_hard_links && !seen.insert(identity) => 0,
             _ => node.own_size(apparent),
         };
-        self.size = counted(self);
+        if !self.is_truncated() {
+            self.size = counted(self);
+        }
         // A directory's children are taken out while they are measured and
         // put back, sorted, once all of them are done.
         struct Frame {
             children: Vec<FileNode>,
+            /// Visiting order when it must not follow the current sort.
+            order: Option<Vec<usize>>,
             next: usize,
+            current: usize,
             total: u64,
         }
-        let mut stack = vec![Frame {
-            children: std::mem::take(&mut self.children),
-            next: 0,
-            total: 0,
-        }];
-        while let Some(frame) = stack.last_mut() {
-            if let Some(child) = frame.children.get_mut(frame.next) {
-                frame.next += 1;
-                child.size = counted(child);
+        let frame = |children: Vec<FileNode>| {
+            // Which copy of a hard link counts must not depend on the sizes the
+            // children are currently sorted by, so visit them by name whenever
+            // a link could be among them or below them.
+            let order = (!count_hard_links
+                && children.len() > 1
+                && children
+                    .iter()
+                    .any(|child| child.inode.is_some() || child.is_dir()))
+            .then(|| {
+                let mut order: Vec<usize> = (0..children.len()).collect();
+                order.sort_unstable_by(|&a, &b| children[a].compare_name(&children[b]));
+                order
+            });
+            Frame {
+                children,
+                order,
+                next: 0,
+                current: 0,
+                total: 0,
+            }
+        };
+        let mut stack = vec![frame(std::mem::take(&mut self.children))];
+        while let Some(frame_ref) = stack.last_mut() {
+            if frame_ref.next < frame_ref.children.len() {
+                let index = frame_ref
+                    .order
+                    .as_ref()
+                    .map_or(frame_ref.next, |order| order[frame_ref.next]);
+                frame_ref.next += 1;
+                frame_ref.current = index;
+                let child = &mut frame_ref.children[index];
+                if !child.is_truncated() {
+                    child.size = counted(child);
+                }
                 if child.children.is_empty() {
-                    frame.total = frame.total.saturating_add(child.size);
+                    frame_ref.total = frame_ref.total.saturating_add(child.size);
                 } else {
                     let children = std::mem::take(&mut child.children);
-                    stack.push(Frame {
-                        children,
-                        next: 0,
-                        total: 0,
-                    });
+                    stack.push(frame(children));
                 }
                 continue;
             }
@@ -561,7 +732,7 @@ impl FileNode {
             } = stack.pop().expect("active frame");
             children.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.compare_name(b)));
             let directory = match stack.last_mut() {
-                Some(parent) => &mut parent.children[parent.next - 1],
+                Some(parent) => &mut parent.children[parent.current],
                 None => &mut *self,
             };
             directory.size = directory.size.saturating_add(total);
@@ -649,6 +820,153 @@ mod tests {
                 }
                 node.remeasure(false, false);
                 assert_eq!(node.size, 512 * 20_001);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A directory scanned with `max_depth` whose contents were not kept.
+    fn truncated(name: &str, size: u64, files: u64, dirs: u64) -> FileNode {
+        let mut node = directory(name, 1, Vec::new());
+        node.kind = NodeKind::Directory {
+            file_count: files,
+            dir_count: dirs,
+        };
+        node.size = size;
+        node
+    }
+
+    #[test]
+    fn remeasure_keeps_what_a_depth_limited_scan_did_not_retain() {
+        let mut tree = directory(
+            "root",
+            1,
+            vec![
+                truncated("deep", 512 * 1_000, 40, 3),
+                directory("shallow", 1, vec![file("f", 10, 2)]),
+            ],
+        );
+        assert!(tree.children[0].is_truncated());
+        assert!(!tree.children[1].is_truncated());
+        tree.remeasure(false, false);
+        assert_eq!(tree.children[0].size, 512 * 1_000, "the unretained bytes");
+        assert_eq!(tree.size, 512 * (1 + 1_000 + 1 + 2));
+        assert_eq!(tree.children[0].file_count(), 40);
+        // An empty directory is not truncated, and counts as empty.
+        assert!(!directory("empty", 1, Vec::new()).is_truncated());
+        // A directory whose own entries are gone keeps no stale contents.
+        let mut emptied = truncated("emptied", 0, 0, 0);
+        emptied.remeasure(false, false);
+        assert_eq!(emptied.size, 512);
+    }
+
+    #[test]
+    fn counts_of_unretained_directories_survive_recounting_at_the_cut_off() {
+        let mut tree = directory(
+            "root",
+            1,
+            vec![
+                truncated("deep", 100, 40, 3),
+                directory("kept", 1, vec![file("f", 10, 2)]),
+            ],
+        );
+        tree.update_counts();
+        assert_eq!(
+            (tree.file_count(), tree.dir_count()),
+            (1, 2),
+            "without a depth limit a directory without entries is empty"
+        );
+        let mut tree = directory(
+            "root",
+            1,
+            vec![
+                truncated("deep", 100, 40, 3),
+                directory("kept", 1, vec![file("f", 10, 2)]),
+            ],
+        );
+        tree.update_counts_with_retained_depth(Some(1));
+        assert_eq!((tree.file_count(), tree.dir_count()), (41, 5));
+        assert_eq!(tree.children[0].file_count(), 40);
+        // Only at the cut-off: an emptied directory elsewhere is empty.
+        tree.update_counts_with_retained_depth(Some(2));
+        assert_eq!((tree.file_count(), tree.dir_count()), (1, 2));
+    }
+
+    #[test]
+    fn the_hard_link_that_counts_is_the_first_by_name_not_by_size() {
+        let mut linked = file("linked", 1000, 8);
+        linked.inode = Some(InodeInfo::new(7, 1));
+        // `b` is the larger directory and sorts first by size; `a` is first
+        // by name.
+        let build = |b_first: bool| {
+            let a = directory("a", 1, vec![linked.clone()]);
+            let b = directory("b", 1, vec![linked.clone(), file("big", 100_000, 200)]);
+            directory("root", 1, if b_first { vec![b, a] } else { vec![a, b] })
+        };
+        for b_first in [true, false] {
+            let mut tree = build(b_first);
+            tree.remeasure(false, false);
+            let size = |name: &str| {
+                tree.children
+                    .iter()
+                    .find(|child| child.name == name)
+                    .unwrap()
+                    .size
+            };
+            assert_eq!(size("a"), 512 * 9, "b_first={b_first}");
+            assert_eq!(size("b"), 512 * (1 + 200), "b_first={b_first}");
+        }
+    }
+
+    #[test]
+    fn exports_without_a_length_read_with_an_estimate_not_zero() {
+        let json = |kind: &str, size: u64, blocks: u64| {
+            format!(
+                r#"{{"name":"n","kind":{kind},"size":{size},"blocks":{blocks},
+                "timestamps":{{"modified":{{"secs_since_epoch":5,"nanos_since_epoch":0}}}},
+                "inode":null,"children":[]}}"#
+            )
+        };
+        let file: FileNode =
+            serde_json::from_str(&json(r#"{"File":{"executable":false}}"#, 700, 2)).unwrap();
+        assert_eq!(file.len, 700);
+        let directory: FileNode = serde_json::from_str(&json(
+            r#"{"Directory":{"file_count":0,"dir_count":0}}"#,
+            90_000,
+            8,
+        ))
+        .unwrap();
+        assert_eq!(directory.len, 4096, "its allocation, not its contents");
+        let mut tree = directory;
+        tree.remeasure(true, false);
+        assert_eq!(tree.size, 4096);
+        // A stored length wins.
+        let stored = json(r#""Other""#, 5, 1).replace(r#""blocks""#, r#""len":9,"blocks""#);
+        assert_eq!(serde_json::from_str::<FileNode>(&stored).unwrap().len, 9);
+    }
+
+    #[test]
+    fn unknown_times_are_distinguished_and_pre_epoch_times_are_known() {
+        assert_eq!(Timestamps::unknown().known_modified(), None);
+        let day = std::time::Duration::from_secs(86_400);
+        let before = Timestamps::with_modified(SystemTime::UNIX_EPOCH - day);
+        assert_eq!(before.known_modified(), Some(SystemTime::UNIX_EPOCH - day));
+        let json = serde_json::to_string(&before).unwrap();
+        assert_eq!(serde_json::from_str::<Timestamps>(&json).unwrap(), before);
+    }
+
+    #[test]
+    fn serializing_a_deep_tree_does_not_overflow_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut node = file("leaf", 1, 1);
+                for _ in 0..30_000 {
+                    node = directory("d", 1, vec![node]);
+                }
+                let json = serde_json::to_vec(&node).unwrap();
+                assert!(json.len() > 30_000 * 50);
             })
             .unwrap()
             .join()

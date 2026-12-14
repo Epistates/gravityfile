@@ -10,9 +10,16 @@ follows their needs and can change in any minor release.
 - `DuplicateFinder` groups files with identical content. It narrows
   candidates by size, then by a hash of each file's first and last bytes, and
   only then hashes whole files with BLAKE3, in parallel. Hard links to one
-  file are not reported as duplicates of each other.
+  file are not reported as duplicates of each other. Copy-on-write clones
+  (APFS `clonefile`, btrfs and XFS reflinks) are different inodes that share
+  their blocks, and there is no portable, reliable way to tell: they are
+  reported as duplicates, and their `wasted_bytes` cannot all be reclaimed by
+  deleting one. Treat the figure as an upper bound on filesystems with clones.
 - `AgeAnalyzer` sorts files into age buckets and finds stale directories,
-  where nothing has changed for a long time.
+  where nothing has changed for a long time. Files with no modification time
+  (an ncdu dump exported without `-e`) are counted as `undated_files`, left
+  out of the buckets and the average, and keep their directory from being
+  called stale.
 - `largest_files` and `by_type` look across the whole tree, wherever the
   files are.
 - `diff` compares two trees of the same place: what grew, shrank, appeared
