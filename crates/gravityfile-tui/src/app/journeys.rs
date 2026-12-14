@@ -1061,6 +1061,44 @@ async fn right_clicking_marks_the_row_under_the_pointer_after_scrolling() {
     assert_eq!(harness.app.marked.len(), 1);
 }
 
+#[tokio::test]
+async fn clicks_outside_the_list_rows_do_nothing() {
+    for miller in [false, true] {
+        let mut harness = Harness::scanned().await;
+        if miller {
+            harness.app.toggle_layout();
+        }
+        harness.draw();
+        let row = harness.row_of("copy-a.bin");
+        let selected = harness.selected();
+        // Beside the list: the details panel, or Miller's preview column.
+        harness.right_click(98, row).await;
+        assert!(harness.app.marked.is_empty(), "{miller} right click aside");
+        harness.click(98, row + 1).await;
+        assert_eq!(harness.selected(), selected, "{miller} click aside");
+        // The border under the list and the footer below it.
+        let rows = harness.app.list_rows.get();
+        let inside = rows.x + 2;
+        for y in [rows.bottom(), 29] {
+            harness.click(inside, y).await;
+            harness.click(inside, y).await;
+            harness.right_click(inside, y).await;
+            assert_eq!(harness.selected(), selected, "{miller} row {y}");
+            assert_eq!(harness.app.nav.view_root, harness.root(), "{miller} {y}");
+            assert!(harness.app.marked.is_empty(), "{miller} {y}");
+        }
+        // A row inside the list still works.
+        harness.right_click(inside, row).await;
+        assert_eq!(harness.app.marked.len(), 1, "{miller}");
+        // The parent column beside Miller's list is not the list either.
+        if miller {
+            harness.app.marked.clear();
+            harness.right_click(rows.x - 2, row).await;
+            assert!(harness.app.marked.is_empty());
+        }
+    }
+}
+
 // --- Changing files keeps the rest of the scan --------------------------
 
 /// The size shown for `name` in the tree, as opposed to the details pane.

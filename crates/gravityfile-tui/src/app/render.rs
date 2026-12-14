@@ -560,6 +560,8 @@ impl App {
 
     fn render_explorer(&self, area: Rect, buf: &mut Buffer) {
         let layout = AppLayout::new(area, self.show_details);
+        // Nothing is clickable until a list is drawn.
+        self.list_rows.set(Rect::default());
 
         if let Some((view_node, view_path)) = self.get_view_root_node() {
             match self.layout_mode {
@@ -591,6 +593,8 @@ impl App {
                             .title_style(self.theme.title),
                     );
 
+                    self.list_rows
+                        .set(layout.main.inner(ratatui::layout::Margin::new(1, 1)));
                     let mut tree_state = self.nav.tree_state.clone();
                     ratatui::widgets::StatefulWidget::render(
                         tree_view,
@@ -634,6 +638,15 @@ impl App {
                             view_path.clone(),
                         )));
 
+                    // The rows are the current (middle) column's, inside its border.
+                    let [_, current, _] = Layout::horizontal([
+                        Constraint::Percentage(25),
+                        Constraint::Percentage(35),
+                        Constraint::Percentage(40),
+                    ])
+                    .areas(layout.main);
+                    self.list_rows
+                        .set(current.inner(ratatui::layout::Margin::new(1, 1)));
                     let mut miller_state = self.nav.miller_state.clone();
                     ratatui::widgets::StatefulWidget::render(
                         miller,

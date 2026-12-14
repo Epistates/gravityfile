@@ -124,6 +124,10 @@ pub struct App {
     /// Images are encoded to fit this, so it is captured during draw and used
     /// by the next preview load. `Cell` because rendering takes `&self`.
     preview_area: std::cell::Cell<ratatui::layout::Rect>,
+    /// The rows of the explorer's list as drawn by the last render: inside
+    /// its border, and for Miller only the current column. Empty when no list
+    /// was drawn. Mouse hit testing uses this rather than guessing the layout.
+    list_rows: std::cell::Cell<ratatui::layout::Rect>,
     /// Scroll offsets computed by the last render (tree, miller). Rendering
     /// is `&self`, so these are adopted into the view states after each frame;
     /// mouse hit-testing depends on them matching what is on screen.
@@ -395,6 +399,7 @@ impl App {
             theme,
             image_picker: None,
             preview_area: std::cell::Cell::new(ratatui::layout::Rect::new(0, 0, 40, 20)),
+            list_rows: std::cell::Cell::new(ratatui::layout::Rect::default()),
             rendered_offsets: std::cell::Cell::new((0, 0)),
             help_scroll: 0,
             help_max_scroll: std::cell::Cell::new(0),
