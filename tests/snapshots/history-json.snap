@@ -1,0 +1,101 @@
+---
+source: tests/snapshots.rs
+description: "grav history -f json [ROOT]"
+expression: shown
+---
+exit: 0
+--- stdout
+{
+  "schema_version": 2,
+  "tool_version": "[VERSION]",
+  "kind": "history",
+  "root": "[ROOT]",
+  "parameters": {
+    "limit": 20
+  },
+  "status": {
+    "state": "complete",
+    "scan_warning_count": 0,
+    "issue_count": 0,
+    "issues": [],
+    "issues_omitted": 0
+  },
+  "data": {
+    "scans": [
+      {
+        "at": {
+          "secs_since_epoch": 1700000000,
+          "nanos_since_epoch": 0
+        },
+        "root": "[ROOT]",
+        "apparent": false,
+        "size": 1000000,
+        "files": 10,
+        "directories": 2,
+        "top": [
+          {
+            "name": "media",
+            "size": 600000
+          },
+          {
+            "name": "src",
+            "size": 400000
+          }
+        ]
+      },
+      {
+        "at": {
+          "secs_since_epoch": 1700600000,
+          "nanos_since_epoch": 0
+        },
+        "root": "[ROOT]",
+        "apparent": false,
+        "size": 1500000,
+        "files": 12,
+        "directories": 2,
+        "top": [
+          {
+            "name": "media",
+            "size": 1100000
+          },
+          {
+            "name": "src",
+            "size": 400000
+          }
+        ],
+        "change": 500000,
+        "largest_change": {
+          "name": "media",
+          "change": 500000
+        }
+      },
+      {
+        "at": {
+          "secs_since_epoch": 1701200000,
+          "nanos_since_epoch": 0
+        },
+        "root": "[ROOT]",
+        "apparent": false,
+        "size": 1400000,
+        "files": 11,
+        "directories": 2,
+        "top": [
+          {
+            "name": "media",
+            "size": 1000000
+          },
+          {
+            "name": "src",
+            "size": 400000
+          }
+        ],
+        "change": -100000,
+        "largest_change": {
+          "name": "media",
+          "change": -100000
+        }
+      }
+    ]
+  }
+}
+--- stderr

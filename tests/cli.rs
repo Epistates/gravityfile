@@ -748,6 +748,66 @@ fn duplicates_of_a_snapshot_say_they_read_live_files() {
     assert!(report["parameters"].get("contents").is_none());
 }
 
+/// Every `--flag` the documentation mentions exists in the command-line
+/// interface, apart from those of other programs.
+#[test]
+fn documented_flags_exist() {
+    const OTHER_PROGRAMS: &[&str] = &["--proto", "--tlsv1.2", "--locked", "--repo", "--wait"];
+    let mut help = String::new();
+    for command in [
+        "",
+        "scan",
+        "duplicates",
+        "age",
+        "diff",
+        "history",
+        "export",
+        "init",
+        "completions",
+    ] {
+        let mut args = vec!["--help"];
+        if !command.is_empty() {
+            args.insert(0, command);
+        }
+        help.push_str(&String::from_utf8(run(&args).stdout).unwrap());
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for document in [
+        "README.md",
+        "docs/REPORTS.md",
+        "docs/ARCHITECTURE.md",
+        "docs/PLUGINS.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(document)).unwrap();
+        for word in text.split(|c: char| !(c == '-' || c == '.' || c.is_ascii_alphanumeric())) {
+            let flag = word.trim_end_matches(['.', '-']);
+            if !flag.starts_with("--")
+                || !flag[2..].starts_with(|c: char| c.is_ascii_alphabetic())
+                || OTHER_PROGRAMS.contains(&flag)
+            {
+                continue;
+            }
+            assert!(
+                help.contains(flag),
+                "{document} mentions {flag}, which no `grav` command has"
+            );
+        }
+    }
+    // The report kinds the code emits are all documented.
+    let reports = std::fs::read_to_string(root.join("docs/REPORTS.md")).unwrap();
+    for kind in [
+        "scan",
+        "top",
+        "types",
+        "duplicates",
+        "age",
+        "diff",
+        "history",
+    ] {
+        assert!(reports.contains(&format!("`{kind}`")), "{kind}");
+    }
+}
+
 #[test]
 fn logging_is_opt_in() {
     let fixture = tempfile::tempdir().unwrap();
