@@ -278,6 +278,9 @@ pub struct App {
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
     /// Hooks fired and not yet reported back.
     hooks_in_flight: usize,
+    /// Quitting was asked for while work was still stopping; the app exits
+    /// once that work has reported back, or at the next request to quit.
+    pending_quit: bool,
     /// Last known terminal content-area height (rows available for the file list).
     /// Updated on every render; used for scroll/ensure_visible calculations.
     viewport_height: usize,
@@ -467,6 +470,7 @@ impl App {
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
+            pending_quit: false,
             viewport_height: 40, // reasonable default before first render
         };
 
@@ -1207,7 +1211,14 @@ mod tests {
             touched: Vec::new(),
         });
         assert_eq!(app.undo_log.peek().unwrap().id, 7);
-        assert!(app.error.as_deref().unwrap().contains("press u to retry"));
+        let error = app.error.as_deref().unwrap();
+        let key = app.keymap.hint(&[KeyAction::Undo]);
+        assert!(!key.is_empty(), "undo has a default key");
+        assert!(
+            error.contains(&format!("press {key} or run :undo to retry")),
+            "{error}"
+        );
+        assert!(!error.contains("press u "), "{error}");
         let (success, message) = app.operation_message.clone().unwrap();
         assert!(!success && message.contains("undo incomplete"));
     }
@@ -2698,6 +2709,7 @@ mod tests {
         let mut rx = deletion::start_deletion(
             vec![(missing.clone(), 0), (removed.clone(), 9)],
             gravityfile_ops::DeleteMode::Permanent,
+            CancellationToken::new(),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {

@@ -97,6 +97,7 @@ impl App {
         if !self.queued_refresh.is_empty() {
             self.refresh_paths(Vec::new());
         }
+        self.finish_pending_quit();
         self.needs_redraw = true;
     }
 
@@ -498,8 +499,12 @@ impl App {
                 self.deletion_progress = None;
                 self.op_rx = None;
 
-                let (success, msg) =
+                let (mut success, mut msg) =
                     deletion::format_deletion_result(mode, deleted.len(), failed, bytes_freed);
+                if self.op_token.is_cancelled() {
+                    success = false;
+                    msg.push_str("; deletion cancelled");
+                }
                 self.fire(gravityfile_plugin::Hook::OnDeleteComplete {
                     deleted: deleted.len(),
                     failed,
@@ -546,8 +551,14 @@ impl App {
                 if let Some(entry) = undo_remaining {
                     let count = entry.operation.item_count();
                     self.undo_log.push(entry);
+                    let key = self.keymap.hint(&[crate::event::KeyAction::Undo]);
+                    let retry = if key.is_empty() {
+                        "run :undo".to_string()
+                    } else {
+                        format!("press {key} or run :undo")
+                    };
                     self.error = Some(format!(
-                        "Undo incomplete: {count} item(s) were not restored; fix the cause and press u to retry"
+                        "Undo incomplete: {count} item(s) were not restored; fix the cause and {retry} to retry"
                     ));
                 }
                 self.set_operation_errors(operation_type, errors);

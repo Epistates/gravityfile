@@ -186,6 +186,173 @@ async fn visual_mode_in_a_snapshot_cannot_delete_or_cut_files_that_exist_here() 
     assert!(harness.app.marked.is_empty());
 }
 
+// --- Cancelling and quitting ---------------------------------------------
+
+#[tokio::test]
+async fn escape_cancels_a_running_deletion_and_leaves_the_files() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    assert_eq!(harness.app.mode, AppMode::ConfirmDelete);
+    harness.press_unsettled("y").await;
+    assert_eq!(harness.app.mode, AppMode::Deleting);
+    harness.press_unsettled("<esc>").await;
+    assert!(harness.app.op_token.is_cancelled());
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.path("copy-a.bin").exists());
+    let (ok, message) = harness.app.deletion_message.clone().unwrap();
+    assert!(!ok && message.contains("cancelled"), "{message}");
+}
+
+#[tokio::test]
+async fn force_quit_exits_from_every_mode() {
+    // Modes that read their keys directly, and prompts that take text.
+    for keys in [
+        "d", "V", "/", ":", "a", "r", "m", "?", "'", "B", ",", "<tab>d",
+    ] {
+        let mut harness = Harness::scanned().await;
+        harness.select("copy-a.bin").await;
+        harness.press(keys).await;
+        harness.press("<c-c>").await;
+        assert_eq!(harness.app.mode, AppMode::Quit, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn force_quit_during_a_deletion_cancels_it_and_exits_once_it_stops() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    harness.press_unsettled("y").await;
+    assert_eq!(harness.app.mode, AppMode::Deleting);
+    harness.press_unsettled("<c-c>").await;
+    assert!(harness.app.op_token.is_cancelled());
+    assert_ne!(harness.app.mode, AppMode::Quit, "waits for the worker");
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+    assert!(harness.path("copy-a.bin").exists());
+}
+
+#[tokio::test]
+async fn a_second_force_quit_exits_without_waiting() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("d").await;
+    harness.press_unsettled("y").await;
+    harness.press_unsettled("<c-c>").await;
+    assert_ne!(harness.app.mode, AppMode::Quit);
+    harness.press_unsettled("<c-c>").await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+}
+
+#[tokio::test]
+async fn force_quit_while_an_entry_is_being_created_exits_when_it_finishes() {
+    let mut harness = Harness::scanned().await;
+    harness.press_unsettled("a").await;
+    for character in "fresh.txt".chars() {
+        harness.press_unsettled(&character.to_string()).await;
+    }
+    harness.press_unsettled("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::UpdatingEntry);
+    harness.press_unsettled("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::UpdatingEntry, "esc only reports");
+    harness.press_unsettled("<c-c>").await;
+    assert_ne!(harness.app.mode, AppMode::Quit);
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Quit);
+    assert!(harness.path("fresh.txt").exists());
+}
+
+#[tokio::test]
+async fn q_leaves_visual_mode() {
+    let mut harness = Harness::scanned().await;
+    harness.press("Vjq").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.app.visual_state.is_none());
+    assert!(harness.app.marked.is_empty());
+}
+
+// --- Prompts and lists ----------------------------------------------------
+
+#[tokio::test]
+async fn a_bookmark_on_d_is_jumped_to_not_deleted_from_the_bookmark_list() {
+    let mut harness = Harness::scanned().await;
+    let src = harness.path("src");
+    harness.app.user_settings.bookmarks.set('d', src.clone());
+    let before = harness.app.user_settings.bookmarks.marks.len();
+    harness.press("B").await;
+    assert_eq!(harness.app.mode, AppMode::BookmarkList);
+    harness.press("d").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.nav.view_root, src);
+    assert_eq!(harness.app.user_settings.bookmarks.marks.len(), before);
+
+    // Delete still removes the highlighted bookmark.
+    harness.press("B").await;
+    assert_eq!(harness.app.mode, AppMode::BookmarkList);
+    harness.press("<del>").await;
+    assert_eq!(harness.app.user_settings.bookmarks.marks.len(), before - 1);
+}
+
+#[tokio::test]
+async fn declining_a_delete_keeps_marks_when_d_marked_nothing_and_for_the_delete_command() {
+    let mut harness = Harness::scanned().await;
+    // `d` on the scan root marks nothing, so nothing is auto-marked.
+    harness.app.nav.tree_state.selected = 0;
+    harness.press("d").await;
+    assert!(!harness.app.delete_auto_marked);
+
+    // Marks made by hand, then :rm and a decline, are kept.
+    harness.select("copy-a.bin").await;
+    harness.press(" ").await;
+    harness.press("j").await;
+    harness.press(" ").await;
+    assert_eq!(harness.app.marked.len(), 2);
+    harness.press(":").await;
+    harness.type_text("rm").await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::ConfirmDelete);
+    harness.press("n").await;
+    assert_eq!(harness.app.marked.len(), 2);
+}
+
+#[tokio::test]
+async fn settings_save_with_a_fixed_key_and_ask_before_discarding_edits() {
+    let mut harness = Harness::scanned().await;
+    let file: crate::keymap::KeymapFile = toml::from_str(
+        r#"
+        [[keymap]]
+        on = "s"
+        run = "none"
+        "#,
+    )
+    .unwrap();
+    assert!(harness.app.keymap.apply(&file).is_empty());
+
+    // Saving does not depend on the sort binding.
+    harness.app.settings_state = Some(super::state::SettingsState::new(
+        harness.app.user_settings.clone(),
+    ));
+    harness.app.mode = AppMode::Settings;
+    harness.press("s").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+
+    // Closing with edits asks once, then discards.
+    harness.app.settings_state = Some(super::state::SettingsState::new(
+        harness.app.user_settings.clone(),
+    ));
+    harness.app.mode = AppMode::Settings;
+    harness.press("<space>").await;
+    assert!(harness.app.settings_state.as_ref().unwrap().dirty);
+    harness.press("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Settings);
+    let (_, message) = harness.app.operation_message.clone().unwrap();
+    assert!(message.contains("Unsaved"), "{message}");
+    harness.press("<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+}
+
 #[tokio::test]
 async fn page_down_moves_by_a_screenful() {
     let mut harness = Harness::scanned_sized(100, 20).await;

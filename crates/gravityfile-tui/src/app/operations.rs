@@ -23,6 +23,44 @@ impl App {
         self.op_token = CancellationToken::new();
     }
 
+    /// Whether a filesystem operation is still running or about to start.
+    fn operation_running(&self) -> bool {
+        self.op_rx.is_some()
+            || self.archive_rx.is_some()
+            || self.take_rx.is_some()
+            || self.pending_deletion.is_some()
+    }
+
+    /// Quit from any mode. Running work is cancelled first; if it needs a
+    /// moment to stop (an operation finishing its current item, an archive
+    /// withdrawing what it wrote), the app exits as soon as it has, so exit
+    /// does not cut it off mid-step. Asking again quits at once.
+    pub(super) fn force_quit(&mut self) {
+        self.op_token.cancel();
+        self.scan_token.cancel();
+        if let Some(conflict) = self.pending_conflict.take() {
+            conflict.resolve(gravityfile_ops::ConflictResolution::Abort);
+        }
+        self.cancel_archive_operation();
+        if self.pending_quit || !self.operation_running() {
+            self.mode = AppMode::Quit;
+            return;
+        }
+        self.pending_quit = true;
+        self.operation_message = Some((
+            false,
+            "Stopping the running operation, then quitting; quit again to exit now".into(),
+        ));
+        self.needs_redraw = true;
+    }
+
+    /// Complete a quit that waited for work to stop.
+    pub(super) fn finish_pending_quit(&mut self) {
+        if self.pending_quit && !self.operation_running() {
+            self.mode = AppMode::Quit;
+        }
+    }
+
     /// Release dead worker state without interpreting missing completion as success.
     pub(super) fn handle_operation_channel_closed(&mut self) {
         self.op_token.cancel();
@@ -174,7 +212,11 @@ impl App {
         }
 
         self.prepare_operation();
-        self.op_rx = Some(deletion::start_deletion(items, self.delete_mode));
+        self.op_rx = Some(deletion::start_deletion(
+            items,
+            self.delete_mode,
+            self.op_token.clone(),
+        ));
     }
 
     /// Yank (copy) selected items to clipboard.

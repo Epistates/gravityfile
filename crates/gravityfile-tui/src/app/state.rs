@@ -1057,6 +1057,8 @@ pub struct SettingsState {
     pub settings: UserSettings,
     /// Whether settings have been modified.
     pub dirty: bool,
+    /// Closing was asked for once with unsaved edits; asking again discards them.
+    pub discard_armed: bool,
 }
 
 impl SettingsState {
@@ -1066,6 +1068,7 @@ impl SettingsState {
             selected: 0,
             settings,
             dirty: false,
+            discard_armed: false,
         }
     }
 
