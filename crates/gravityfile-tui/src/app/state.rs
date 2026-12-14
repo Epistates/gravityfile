@@ -434,6 +434,10 @@ pub struct Listed {
     pub purpose: ListingFor,
     /// Boxed for the same reason as [`ScanResult::ScanComplete`].
     pub result: Result<Box<FileTree>, String>,
+    /// Set when `result` is a finished scan's copy of the directory, already
+    /// ordered by this mode, to replace the directory's node whole rather
+    /// than fill in its entries.
+    pub scanned: Option<SortMode>,
 }
 
 /// A full scan still running for a tree that is no longer shown, such as

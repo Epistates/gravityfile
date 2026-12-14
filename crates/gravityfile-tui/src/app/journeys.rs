@@ -1233,6 +1233,56 @@ async fn switching_to_a_tab_outside_the_scan_keeps_the_other_tabs_scan_running()
 }
 
 #[tokio::test]
+async fn a_scan_that_finishes_in_the_background_is_recorded_in_the_history() {
+    use gravityfile_core::history;
+    let mut harness = Harness::scanned().await;
+    let root = harness.root().to_path_buf();
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("history.jsonl");
+    harness.app.history_file = Some(file.clone());
+    let finished = harness.scan_of_fixture();
+    let expected = finished.stats.total_size;
+    let (sender, _token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
+    harness.press_unsettled("2").await;
+    deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, far);
+    let shown = std::sync::Arc::clone(harness.app.tree.as_ref().unwrap());
+    assert!(!file.exists());
+
+    sender
+        .send(super::ScanResult::ScanComplete(Ok(Box::new(finished))))
+        .await
+        .unwrap();
+    deliver_until(&mut harness, |app| app.parked_scans.is_empty()).await;
+    // The write runs on the blocking pool; wait for it to land.
+    let mut records = Vec::new();
+    for _ in 0..500 {
+        records = history::read(&file, Some(&root)).unwrap_or_default();
+        if !records.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(records.len(), 1, "recorded once, as the scan's own tree");
+    assert_eq!(records[0].root, root);
+    assert_eq!(records[0].size, expected);
+    // The tree on show, and what is known about it, are untouched.
+    assert!(std::sync::Arc::ptr_eq(
+        harness.app.tree.as_ref().unwrap(),
+        &shown
+    ));
+    assert!(harness.app.history_rx.is_none());
+    assert!(harness.app.history_baseline.is_none());
+
+    // Showing the finished scan again is not a second scan.
+    harness.press_unsettled("1").await;
+    assert_eq!(harness.app.tree.as_ref().unwrap().root_path, root);
+    harness.settle().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(history::read(&file, Some(&root)).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn coming_back_to_a_tab_whose_scan_is_still_running_resumes_it() {
     let mut harness = Harness::scanned().await;
     let root = harness.root().to_path_buf();
@@ -1309,6 +1359,88 @@ async fn bookmarks_are_written_off_the_ui_thread_one_after_another() {
             .all(|(_, thread)| *thread != std::thread::current().id())
     );
     assert!(harness.app.error.is_none());
+}
+
+/// Open the settings modal with `scan_on_startup` flipped, as the user would
+/// before pressing the save key. Returns the new value.
+fn edit_scan_on_startup(harness: &mut Harness) -> bool {
+    let edited = !harness.app.user_settings.scan_on_startup;
+    let mut state = super::state::SettingsState::new(harness.app.user_settings.clone());
+    state.settings.scan_on_startup = edited;
+    state.dirty = true;
+    harness.app.settings_state = Some(state);
+    harness.app.mode = AppMode::Settings;
+    edited
+}
+
+#[tokio::test]
+async fn saving_settings_is_queued_with_bookmark_writes_so_the_latest_state_wins() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut harness = Harness::scanned().await;
+    // (bookmarks, scan_on_startup, thread) of each write, in landing order.
+    let written: Arc<Mutex<Vec<(usize, bool, std::thread::ThreadId)>>> = Arc::default();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let blocked = AtomicBool::new(false);
+    let log = Arc::clone(&written);
+    harness.app.settings_writer = Arc::new(move |settings: &UserSettings| {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            gate.lock().unwrap().recv().unwrap();
+        }
+        log.lock().unwrap().push((
+            settings.bookmarks.marks.len(),
+            settings.scan_on_startup,
+            std::thread::current().id(),
+        ));
+        Ok(())
+    });
+    let base = harness.app.user_settings.bookmarks.marks.len();
+    let before = harness.app.user_settings.scan_on_startup;
+    // A bookmark write is stalled on the disk when the settings are saved
+    // and another bookmark is made.
+    harness.app.set_bookmark('1');
+    let edited = edit_scan_on_startup(&mut harness);
+    harness.press_unsettled("s").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    harness.app.set_bookmark('2');
+    assert!(
+        written.lock().unwrap().is_empty(),
+        "nothing is written on the UI thread"
+    );
+
+    release.send(()).unwrap();
+    harness.settle().await;
+    let written = written.lock().unwrap();
+    let writes: Vec<(usize, bool)> = written.iter().map(|(n, on, _)| (*n, *on)).collect();
+    // Each write holds the state when it was queued, in that order, and the
+    // last holds everything: no older snapshot lands after a newer one.
+    assert_eq!(
+        writes,
+        [(base + 1, before), (base + 1, edited), (base + 2, edited)]
+    );
+    assert!(
+        written
+            .iter()
+            .all(|(_, _, thread)| *thread != std::thread::current().id())
+    );
+    assert!(harness.app.error.is_none());
+    assert_eq!(harness.app.user_settings.scan_on_startup, edited);
+}
+
+#[tokio::test]
+async fn a_failed_settings_write_is_reported() {
+    let mut harness = Harness::scanned().await;
+    harness.app.settings_writer =
+        std::sync::Arc::new(|_| Err(std::io::Error::other("disk is full")));
+    let edited = edit_scan_on_startup(&mut harness);
+    harness.press("s").await;
+    let error = harness.app.error.as_ref().expect("the failure is shown");
+    assert!(
+        error.contains("Failed to save settings: disk is full"),
+        "{error}"
+    );
+    assert_eq!(harness.app.user_settings.scan_on_startup, edited);
 }
 
 #[tokio::test]
@@ -1603,6 +1735,137 @@ async fn unread_directories_are_listed_in_the_background() {
         harness.screen().contains("modified.rs"),
         "{}",
         harness.screen()
+    );
+}
+
+/// The quick listing of the fixture, as before a scan finishes, with a finished
+/// scan of `src` kept in the cache. Returns that scan's size for `src`.
+async fn quick_listing_with_a_cached_scan_of_src() -> (Harness, u64) {
+    let mut harness = Harness::scanned().await;
+    let quick = gravityfile_scan::quick_list(harness.root(), None).unwrap();
+    harness.app.install_tree(quick);
+    harness.app.has_full_scan = false;
+    harness.app.view_changed();
+    let src = harness.path("src");
+    let scan = gravityfile_scan::JwalkScanner::new()
+        .scan(
+            &gravityfile_core::ScanConfig::new(&src),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("scan src");
+    let size = scan.root.size;
+    assert!(size > 0);
+    harness
+        .app
+        .scanned_cache
+        .as_mut()
+        .unwrap()
+        .insert(src, std::sync::Arc::new(scan));
+    (harness, size)
+}
+
+#[tokio::test]
+async fn entering_a_directory_with_a_cached_scan_copies_it_off_the_ui_thread() {
+    let (mut harness, size) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, src);
+    // Nothing was copied while handling the key: the directory is still
+    // empty, loading, and the copy is running on the blocking pool.
+    let node = harness.app.tree.as_ref().unwrap().find(&src).unwrap();
+    assert!(node.children.is_empty());
+    assert!(
+        harness
+            .app
+            .listings
+            .contains(&(super::state::ListingFor::Children, src.clone()))
+    );
+    assert!(
+        harness.screen().contains("(loading…)"),
+        "{}",
+        harness.screen()
+    );
+
+    // The result arrives through the listing channel, with the scan's data.
+    harness.settle().await;
+    assert!(harness.app.listings.is_empty());
+    let tree = harness.app.tree.as_ref().unwrap();
+    let node = tree.find(&src).unwrap();
+    assert_eq!(node.size, size);
+    assert!(tree.find(&src.join("nested/deep.txt")).is_some());
+    assert!(
+        harness.screen().contains("modified.rs"),
+        "{}",
+        harness.screen()
+    );
+    // The cache still holds the scan for other visits.
+    assert!(
+        harness
+            .app
+            .scanned_cache
+            .as_ref()
+            .unwrap()
+            .contains_key(&src)
+    );
+}
+
+#[tokio::test]
+async fn a_cached_scan_is_ordered_as_chosen_even_when_the_order_changes_meanwhile() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // The order changes while the copy, made in the previous one, is on its way.
+    harness.app.sort_mode = SortMode::NameDescending;
+    harness.settle().await;
+    let node = harness.app.tree.as_ref().unwrap().find(&src).unwrap();
+    let names: Vec<_> = node.children.iter().map(|c| c.file_name()).collect();
+    assert_eq!(names, ["nested", "modified.rs"]);
+}
+
+#[tokio::test]
+async fn a_cached_scan_arriving_after_the_tree_moved_on_is_not_applied() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    let (_outside, far) = outside_dir("far.txt");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // Navigation moves on before the copy is delivered.
+    harness.app.go_to(far.clone());
+    harness.settle().await;
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert_eq!(tree.root_path, far);
+    assert!(tree.find(&src).is_none());
+    assert!(harness.screen().contains("far.txt"), "{}", harness.screen());
+    assert!(harness.app.error.is_none());
+}
+
+#[tokio::test]
+async fn a_cached_scan_does_not_replace_newer_scan_data_that_arrived_first() {
+    let (mut harness, _) = quick_listing_with_a_cached_scan_of_src().await;
+    let src = harness.path("src");
+    harness.press("v").await;
+    harness.select("src").await;
+    harness.press_unsettled("<enter>").await;
+    assert!(harness.app.listings.iter().any(|(_, dir)| *dir == src));
+    // The directory changes and a full scan reports before the copy of the
+    // older scan is delivered.
+    std::fs::write(src.join("added.bin"), vec![0u8; 20_000]).unwrap();
+    let newer = harness.scan_of_fixture();
+    harness
+        .app
+        .handle_scan_result(super::ScanResult::ScanComplete(Ok(Box::new(newer))));
+    harness.settle().await;
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert!(
+        tree.find(&src.join("added.bin")).is_some(),
+        "the older copy replaced the newer scan"
     );
 }
 

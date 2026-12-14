@@ -273,8 +273,9 @@ pub struct App {
     settings_queue: Option<mpsc::UnboundedSender<UserSettings>>,
     settings_saved_tx: mpsc::UnboundedSender<Result<(), String>>,
     settings_saved_rx: mpsc::UnboundedReceiver<Result<(), String>>,
-    /// Snapshots queued and not yet reported as written.
-    saves_in_flight: usize,
+    /// What each snapshot queued and not yet reported as written was for,
+    /// oldest first: the reply to a write answers the front of the queue.
+    saves_queued: std::collections::VecDeque<&'static str>,
     /// How a snapshot reaches the disk; replaced in tests.
     settings_writer: SettingsWriter,
     /// Scans carrying on for trees that are not shown.
@@ -523,7 +524,7 @@ impl App {
             settings_queue: None,
             settings_saved_tx,
             settings_saved_rx,
-            saves_in_flight: 0,
+            saves_queued: std::collections::VecDeque::new(),
             settings_writer: Arc::new(UserSettings::save),
             parked_scans: Vec::new(),
             pending_reach: None,
@@ -818,21 +819,23 @@ impl App {
         self.marked.contains(path)
     }
 
-    /// Commit edited settings only after persistence succeeds; retain edits for retry.
-    fn save_settings_with(&mut self, persist: impl FnOnce(&UserSettings) -> std::io::Result<()>) {
+    /// Apply the edited settings and queue them for writing with the other
+    /// settings writes, so the file is written in order, off the UI thread,
+    /// and ends with the latest state. The bookmarks are the current ones,
+    /// not those the modal opened with. A failed write shows as an error when
+    /// it is reported; the edits stay applied, and the next write retries.
+    fn save_settings(&mut self) {
         if let Some(state) = &self.settings_state
             && state.dirty
         {
-            if let Err(error) = persist(&state.settings) {
-                self.error = Some(format!("Failed to save settings: {error}"));
-                self.needs_redraw = true;
-                return;
-            }
+            let bookmarks = std::mem::take(&mut self.user_settings.bookmarks);
             self.user_settings = state.settings.clone();
+            self.user_settings.bookmarks = bookmarks;
             self.scan_on_startup = self.user_settings.scan_on_startup;
             if let Some(theme) = Theme::named(&self.user_settings.theme) {
                 self.theme = theme;
             }
+            self.queue_settings_save("settings");
         }
         self.settings_state = None;
         self.mode = AppMode::Normal;
@@ -1926,49 +1929,70 @@ mod tests {
         assert!(app.image_previews_enabled());
     }
 
-    #[test]
-    fn settings_save_failure_retains_edits_and_successful_retry_applies_them() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
-        let original_startup = app.user_settings.scan_on_startup;
-        let original_runtime_startup = app.scan_on_startup;
-        let mut edited = SettingsState::new(app.user_settings.clone());
-        edited.settings.scan_on_startup = !original_startup;
-        edited.dirty = true;
-        app.settings_state = Some(edited);
+    /// A modal with `scan_on_startup` flipped, ready to save.
+    fn edit_settings(app: &mut App) -> bool {
+        let edited = !app.user_settings.scan_on_startup;
+        let mut state = SettingsState::new(app.user_settings.clone());
+        state.settings.scan_on_startup = edited;
+        state.dirty = true;
+        app.settings_state = Some(state);
         app.mode = AppMode::Settings;
         app.needs_redraw = false;
+        edited
+    }
 
-        app.save_settings_with(|_| Err(std::io::Error::other("injected storage failure")));
-        assert_eq!(app.user_settings.scan_on_startup, original_startup);
-        assert_eq!(app.scan_on_startup, original_runtime_startup);
-        assert_eq!(app.mode, AppMode::Settings);
-        assert!(app.settings_state.as_ref().unwrap().dirty);
+    #[test]
+    fn a_failed_settings_save_is_reported_and_the_edits_stay_applied() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        app.settings_writer = Arc::new(|_| Err(std::io::Error::other("injected storage failure")));
+        let edited = edit_settings(&mut app);
+
+        app.save_settings();
+        assert_eq!(app.user_settings.scan_on_startup, edited);
+        assert_eq!(app.scan_on_startup, edited);
+        assert!(app.settings_state.is_none());
+        assert_eq!(app.mode, AppMode::Normal);
         assert!(
             app.error
                 .as_ref()
                 .unwrap()
-                .contains("injected storage failure")
+                .contains("Failed to save settings: injected storage failure")
         );
         assert!(app.needs_redraw);
+    }
 
-        app.save_settings_with(|settings| {
-            assert_eq!(settings.scan_on_startup, !original_startup);
+    #[test]
+    fn saved_settings_keep_the_current_bookmarks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        let written: Arc<std::sync::Mutex<Vec<UserSettings>>> = Arc::default();
+        let log = Arc::clone(&written);
+        app.settings_writer = Arc::new(move |settings| {
+            log.lock().unwrap().push(settings.clone());
             Ok(())
         });
-        assert_eq!(app.user_settings.scan_on_startup, !original_startup);
-        assert_eq!(app.scan_on_startup, !original_startup);
-        assert!(app.settings_state.is_none());
-        assert_eq!(app.mode, AppMode::Normal);
+        let edited = edit_settings(&mut app);
+        // A bookmark made after the modal opened is not lost by saving it.
+        app.user_settings
+            .bookmarks
+            .set('q', directory.path().to_path_buf());
+        app.save_settings();
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].scan_on_startup, edited);
+        assert!(written[0].bookmarks.get('q').is_some());
+        assert!(app.error.is_none());
     }
 
     #[test]
     fn unchanged_settings_close_without_writing() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::with_config(directory.path().into(), crate::TuiConfig::default());
+        app.settings_writer = Arc::new(|_| panic!("unchanged settings must not write"));
         app.settings_state = Some(SettingsState::new(app.user_settings.clone()));
         app.mode = AppMode::Settings;
-        app.save_settings_with(|_| panic!("unchanged settings must not write"));
+        app.save_settings();
         assert!(app.settings_state.is_none());
         assert_eq!(app.mode, AppMode::Normal);
     }

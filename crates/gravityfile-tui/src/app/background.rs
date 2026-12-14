@@ -28,7 +28,7 @@ impl App {
             || !self.listings.is_empty()
             || self.resolves_in_flight > 0
             || !self.parked_scans.is_empty()
-            || self.saves_in_flight > 0
+            || !self.saves_queued.is_empty()
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -58,7 +58,7 @@ impl App {
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
             resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
             (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
-            saved = self.settings_saved_rx.recv(), if self.saves_in_flight > 0 => Background::Saved(saved),
+            saved = self.settings_saved_rx.recv(), if !self.saves_queued.is_empty() => Background::Saved(saved),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
@@ -133,16 +133,22 @@ impl App {
     }
 
     /// Write the settings (the bookmarks, when they change) to disk without
-    /// holding up the interface. Snapshots are written one after another in
-    /// the order they were taken, so a quick second change cannot be
-    /// overwritten by the first. A failure shows as an error when it arrives.
+    /// holding up the interface.
     pub(super) fn save_bookmarks(&mut self) {
+        self.queue_settings_save("bookmarks");
+    }
+
+    /// Queue a write of the current settings, which `what` names in the error
+    /// shown if it fails. Snapshots are taken now and written one after
+    /// another in the order they were taken, so a quick second change cannot
+    /// be overwritten by the first, and the last write holds the latest state.
+    pub(super) fn queue_settings_save(&mut self, what: &'static str) {
         let settings = self.user_settings.clone();
         let writer = Arc::clone(&self.settings_writer);
         // Without a runtime there is no loop to report to; write in place.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             let result = writer(&settings).map_err(|error| error.to_string());
-            self.finish_settings_save(Some(result));
+            self.report_settings_save(what, result);
             return;
         };
         let queue = self.settings_queue.get_or_insert_with(|| {
@@ -163,26 +169,27 @@ impl App {
             queue
         });
         if queue.send(settings).is_ok() {
-            self.saves_in_flight += 1;
+            self.saves_queued.push_back(what);
         }
     }
 
     /// A queued settings write finished.
     pub(super) fn finish_settings_save(&mut self, saved: Option<Result<(), String>>) {
-        // A write answered from a queue counts down; one made in place never
-        // counted up.
-        if self.saves_in_flight > 0 && self.settings_queue.is_some() {
-            self.saves_in_flight -= 1;
-        }
         match saved {
-            Some(Err(error)) => {
-                self.error = Some(format!("Failed to save bookmarks: {error}"));
+            Some(result) => {
+                let what = self.saves_queued.pop_front().unwrap_or("settings");
+                self.report_settings_save(what, result);
             }
-            Some(Ok(())) => {}
             None => {
-                self.saves_in_flight = 0;
-                self.error = Some("Failed to save bookmarks: the writer stopped".into());
+                self.saves_queued.clear();
+                self.report_settings_save("settings", Err("the writer stopped".into()));
             }
+        }
+    }
+
+    fn report_settings_save(&mut self, what: &str, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.error = Some(format!("Failed to save {what}: {error}"));
         }
         self.needs_redraw = true;
     }
@@ -191,7 +198,7 @@ impl App {
     /// after a change does not lose it.
     pub(super) async fn flush_settings_saves(&mut self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while self.saves_in_flight > 0 {
+        while !self.saves_queued.is_empty() {
             match tokio::time::timeout_at(deadline, self.settings_saved_rx.recv()).await {
                 Ok(saved) => self.finish_settings_save(saved),
                 Err(_) => break,
@@ -349,27 +356,12 @@ impl App {
     /// Add the finished scan to the history, and learn the latest earlier
     /// scan of the same place measured the same way, on the blocking pool.
     pub(super) fn record_history(&mut self) {
-        use gravityfile_core::history::{self, Record};
+        use gravityfile_core::history::Record;
         let (Some(file), Some(tree)) = (self.history_file.clone(), &self.tree) else {
             return;
         };
-        let record = Record::of(tree);
         self.history_baseline = None;
-        let (sender, receiver) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            // A rescan moments ago is not a useful baseline.
-            let previous = history::read(&file, Some(&record.root))
-                .ok()
-                .and_then(|records| {
-                    history::previous(&records, &record, std::time::Duration::from_secs(60))
-                        .cloned()
-                });
-            if let Err(error) = history::append(&file, &record) {
-                tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
-            }
-            let _ = sender.send(previous);
-        });
-        self.history_rx = Some(receiver);
+        self.history_rx = Some(spawn_history_write(file, Record::of(tree), true));
     }
 
     /// Set the running scan aside because the tree it belongs to is being
@@ -438,6 +430,15 @@ impl App {
                     total_dirs: tree.stats.total_dirs,
                     total_size: tree.stats.total_size,
                 });
+                // The scan is history whether or not it is ever shown: record
+                // its own tree, and leave the baseline of the displayed one.
+                if let Some(file) = self.history_file.clone() {
+                    drop(spawn_history_write(
+                        file,
+                        gravityfile_core::history::Record::of(&tree),
+                        false,
+                    ));
+                }
                 if let Some(cache) = &mut self.scanned_cache {
                     cache.insert(tree.root_path.clone(), Arc::new(*tree));
                 }
@@ -1021,4 +1022,34 @@ async fn next_parked(parked: &mut [ParkedScan]) -> (PathBuf, Option<ScanResult>)
         Poll::Pending
     })
     .await
+}
+
+/// Append `record` to the history file on the blocking pool. With `learn`, the
+/// answer is the latest earlier record of the same place measured the same
+/// way; without it nothing is read and the answer is always empty.
+fn spawn_history_write(
+    file: PathBuf,
+    record: gravityfile_core::history::Record,
+    learn: bool,
+) -> oneshot::Receiver<Option<gravityfile_core::history::Record>> {
+    use gravityfile_core::history;
+    let (sender, receiver) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        // A rescan moments ago is not a useful baseline.
+        let previous = learn
+            .then(|| {
+                history::read(&file, Some(&record.root))
+                    .ok()
+                    .and_then(|records| {
+                        history::previous(&records, &record, std::time::Duration::from_secs(60))
+                            .cloned()
+                    })
+            })
+            .flatten();
+        if let Err(error) = history::append(&file, &record) {
+            tracing::warn!(%error, file = %file.display(), "Cannot record the scan");
+        }
+        let _ = sender.send(previous);
+    });
+    receiver
 }
