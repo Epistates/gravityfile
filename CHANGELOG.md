@@ -147,6 +147,10 @@ behaviour changes before upgrading.
 
 ### Changed
 
+- On Windows, `gravityfile-ops` uses `windows-sys` 0.101 (was 0.61). On Unix the
+  no-replace rename goes through `rustix` and the macOS metadata copy through
+  `libc`'s own `copyfile`, instead of hand-written system calls and
+  declarations. Behaviour is unchanged.
 - Building gravityfile from source, or depending on its crates, now needs
   Rust 1.99 or newer (previously 1.90). Run `rustup update` if your
   toolchain is older. Prebuilt binaries are unaffected.
