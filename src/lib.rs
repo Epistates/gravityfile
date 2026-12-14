@@ -53,6 +53,17 @@ const EXIT_INCOMPLETE: u8 = 3;
 /// isolated plugin worker. Not part of the command-line interface.
 const PLUGIN_WORKER: &str = "__plugin-worker";
 
+/// Encode `tree` as `grav export` does. Not part of the interface: the fuzz
+/// targets exercise the encoder through it.
+#[doc(hidden)]
+pub fn export_json(tree: &gravityfile_core::FileTree, writer: &mut dyn Write) -> Result<()> {
+    let status = report::scan_status(tree);
+    tree_json::write(
+        writer,
+        &report::ReportEnvelope::new("scan", tree, &status, tree),
+    )
+}
+
 /// Process entry point: parse arguments, run, and map the outcome to an exit
 /// status.
 pub fn main_entry() -> ExitCode {

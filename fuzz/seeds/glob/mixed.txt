@@ -1,0 +1,6 @@
+**/{a,b}/*.rs
+!negated
+\\escaped
+?
+[a-z]*
+sub/dir/file.tmp

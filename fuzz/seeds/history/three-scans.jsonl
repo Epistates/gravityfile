@@ -1,0 +1,3 @@
+{"at":{"secs_since_epoch":1700000000,"nanos_since_epoch":0},"root":"/srv/data","apparent":false,"size":1000000,"files":10,"directories":2,"top":[{"name":"media","size":600000},{"name":"src","size":400000}]}
+{"at":{"secs_since_epoch":1700600000,"nanos_since_epoch":0},"root":"/srv/data","apparent":false,"size":1500000,"files":12,"directories":2,"top":[{"name":"media","size":1100000},{"name":"src","size":400000}]}
+{"at":{"secs_since_epoch":1701200000,"nanos_since_epoch":0},"root":"/srv/other","apparent":true,"size":9,"files":1,"directories":0,"top":[]}
