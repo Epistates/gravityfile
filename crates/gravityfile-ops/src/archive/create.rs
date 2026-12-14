@@ -1,8 +1,9 @@
 //! Archive creation.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use tokio_util::sync::CancellationToken;
 
@@ -94,21 +95,18 @@ pub fn create_archive_cancellable(
     let file = create_archive_file(&staged_path, cancel)?;
     let result = match format {
         ArchiveFormat::Zip => create_zip(files, file, cancel),
-        ArchiveFormat::Tar => create_tar_to_writer(files, file).map(|_| ()),
-        compressed => create_compressed_tar(files, file, compressed).map(|_| ()),
+        ArchiveFormat::Tar => create_tar_to_writer(files, file),
+        compressed => create_compressed_tar(files, file, compressed),
     };
-    if let Err(error) = result {
-        return Err(if cancel.is_cancelled() {
-            ArchiveError::Cancelled
-        } else {
-            error
-        });
-    }
+    let output = match result {
+        Ok(output) => output,
+        Err(_) if cancel.is_cancelled() => return Err(ArchiveError::Cancelled),
+        Err(error) => return Err(error),
+    };
     check_cancel(cancel)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&staged_path)?
-        .sync_all()?;
+    // Flush what is buffered and make it durable before it is published; a
+    // failure here must not be lost to a silent drop.
+    output.finish()?;
     rename_noreplace(&staged_path, archive_path).map_err(|error| match error {
         RenameError::DestinationExists => {
             ArchiveError::DestinationExists(archive_path.to_path_buf())
@@ -121,8 +119,12 @@ pub fn create_archive_cancellable(
     Ok(())
 }
 
+/// Archive file writes are many and small (tar headers, zip records); buffer
+/// them rather than paying a system call each.
+const OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
+
 pub(super) struct ArchiveOutput {
-    file: File,
+    file: BufWriter<File>,
     cancel: CancellationToken,
 }
 impl ArchiveOutput {
@@ -133,6 +135,12 @@ impl ArchiveOutput {
         } else {
             Ok(())
         }
+    }
+
+    /// Write out the buffer and sync the file to disk, reporting any failure.
+    pub(super) fn finish(mut self) -> std::io::Result<()> {
+        self.flush()?;
+        self.file.get_ref().sync_all()
     }
 }
 impl Write for ArchiveOutput {
@@ -166,7 +174,7 @@ pub(super) fn create_archive_file(
         options.mode(0o600);
     }
     Ok(ArchiveOutput {
-        file: options.open(path)?,
+        file: BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, options.open(path)?),
         cancel: cancel.clone(),
     })
 }
@@ -175,7 +183,7 @@ fn create_zip(
     files: &[PathBuf],
     file: ArchiveOutput,
     cancel: &CancellationToken,
-) -> ArchiveResult<()> {
+) -> ArchiveResult<ArchiveOutput> {
     let mut archive = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -191,11 +199,10 @@ fn create_zip(
                 )));
             }
         };
-        add_path_to_zip(&mut archive, path, &name, &options, cancel)?;
+        add_path_to_zip(&mut archive, path, &name, &options, cancel, true)?;
     }
 
-    archive.finish()?;
-    Ok(())
+    Ok(archive.finish()?)
 }
 
 /// Recursively add a path to a ZIP archive.
@@ -208,6 +215,7 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
     name: &str,
     options: &zip::write::SimpleFileOptions,
     cancel: &CancellationToken,
+    top_level: bool,
 ) -> ArchiveResult<()> {
     add_path_to_zip_with_visited(
         archive,
@@ -216,6 +224,65 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
         options,
         &mut std::collections::HashSet::new(),
         cancel,
+        top_level,
+    )
+}
+
+/// `options` carrying the modification time recorded in `metadata`: the
+/// extended timestamp field (exact, UTC; what extractors use) and the DOS
+/// date, which has no time zone and is written as UTC.
+fn with_modified_time(
+    options: &zip::write::SimpleFileOptions,
+    metadata: &std::fs::Metadata,
+) -> zip::write::FullFileOptions<'static, 'static> {
+    let plain = (*options).into_full_options();
+    let Some(seconds) = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
+    else {
+        return plain;
+    };
+    let mut full = plain.clone();
+    // Times beyond 2106 do not fit the field; the entry keeps none.
+    if let Some(seconds) = u32::try_from(seconds).ok()
+        && let Ok(with_field) = (*options).with_extended_timestamp(Some(seconds), None, None)
+    {
+        full = with_field;
+    }
+    let (year, month, day, hour, minute, second) = civil_from_unix(seconds);
+    match zip::DateTime::from_date_and_time(year, month, day, hour, minute, second) {
+        Ok(date_time) => full.last_modified_time(date_time),
+        Err(_) => full,
+    }
+}
+
+/// UTC calendar fields of a Unix time (days-from-civil inverse).
+fn civil_from_unix(seconds: u64) -> (u16, u8, u8, u8, u8, u8) {
+    let days = (seconds / 86_400) as i64;
+    let remainder = seconds % 86_400;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (
+        year.clamp(0, i64::from(u16::MAX)) as u16,
+        month as u8,
+        day as u8,
+        (remainder / 3_600) as u8,
+        (remainder % 3_600 / 60) as u8,
+        (remainder % 60) as u8,
     )
 }
 
@@ -236,17 +303,19 @@ fn add_path_to_zip_with_visited<W: Write + std::io::Seek>(
     options: &zip::write::SimpleFileOptions,
     visited: &mut std::collections::HashSet<PathBuf>,
     cancel: &CancellationToken,
+    top_level: bool,
 ) -> ArchiveResult<()> {
     check_cancel(cancel)?;
     // Use symlink_metadata to detect symlinks without following them
     let metadata = std::fs::symlink_metadata(path)?;
+    let entry_options = with_modified_time(options, &metadata);
 
     if metadata.is_symlink() {
         // Handle symlink
         let target = std::fs::read_link(path)?;
 
         let target = zip_utf8(target.as_os_str())?;
-        archive.add_symlink(name, target, *options)?;
+        archive.add_symlink(name, target, entry_options)?;
     } else if metadata.is_dir() {
         // Detect symlink loops by checking canonical path
         let canonical = match dunce::canonicalize(path) {
@@ -267,7 +336,7 @@ fn add_path_to_zip_with_visited<W: Write + std::io::Seek>(
         } else {
             format!("{}/", name)
         };
-        archive.add_directory(&dir_name, *options)?;
+        archive.add_directory(&dir_name, entry_options)?;
 
         // Recursively add contents
         for entry in std::fs::read_dir(path)? {
@@ -283,6 +352,7 @@ fn add_path_to_zip_with_visited<W: Write + std::io::Seek>(
                 options,
                 visited,
                 cancel,
+                false,
             )?;
         }
 
@@ -290,7 +360,7 @@ fn add_path_to_zip_with_visited<W: Write + std::io::Seek>(
         visited.remove(&canonical);
     } else if metadata.is_file() {
         // ZIP64 must be declared up front for entries of 4 GiB or more.
-        let file_options = options.large_file(metadata.len() >= u64::from(u32::MAX));
+        let file_options = entry_options.large_file(metadata.len() >= u64::from(u32::MAX));
         #[cfg(unix)]
         let file_options = {
             use std::os::unix::fs::PermissionsExt;
@@ -299,14 +369,22 @@ fn add_path_to_zip_with_visited<W: Write + std::io::Seek>(
         archive.start_file(name, file_options)?;
         let mut file = open_zip_source(path, &metadata)?;
         copy_zip_source(&mut file, &metadata, archive)?;
+    } else if top_level {
+        return Err(unsupported_file_type(path));
     } else {
-        return Err(ArchiveError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Unsupported file type: {}", path.display()),
-        )));
+        // A socket, FIFO or device inside a tree carries no data and cannot be
+        // extracted; leave it out rather than fail the whole archive.
+        tracing::warn!("Skipping special file {}", path.display());
     }
 
     Ok(())
+}
+
+fn unsupported_file_type(path: &Path) -> ArchiveError {
+    ArchiveError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("Unsupported file type: {}", path.display()),
+    ))
 }
 
 pub(super) fn copy_zip_source(
@@ -327,8 +405,16 @@ pub(super) fn copy_zip_source(
 }
 
 pub(super) fn open_zip_source(path: &Path, inspected: &std::fs::Metadata) -> std::io::Result<File> {
+    open_source(path, inspected, "ZIP")
+}
+
+/// Open the regular file `inspected` described, refusing a replacement that
+/// appeared since; `kind` names the archive format in errors.
+fn open_source(path: &Path, inspected: &std::fs::Metadata, kind: &str) -> std::io::Result<File> {
     if !inspected.is_file() {
-        return Err(std::io::Error::other("ZIP source is not a regular file"));
+        return Err(std::io::Error::other(format!(
+            "{kind} source is not a regular file"
+        )));
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -340,17 +426,17 @@ pub(super) fn open_zip_source(path: &Path, inspected: &std::fs::Metadata) -> std
     let file = options.open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() {
-        return Err(std::io::Error::other(
-            "ZIP source changed type while opening",
-        ));
+        return Err(std::io::Error::other(format!(
+            "{kind} source changed type while opening"
+        )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if inspected.dev() != opened.dev() || inspected.ino() != opened.ino() {
-            return Err(std::io::Error::other(
-                "ZIP source was replaced while opening",
-            ));
+            return Err(std::io::Error::other(format!(
+                "{kind} source was replaced while opening"
+            )));
         }
     }
     Ok(file)
@@ -391,8 +477,15 @@ pub(super) fn create_compressed_tar<W: Write>(
 
 /// Create a TAR archive to a writer.
 ///
-/// Handles regular files, directories, and symlinks.
-/// The `tar::Builder::append_dir_all` method handles symlinks within directories.
+/// Handles regular files, directories, and symlinks (stored as links). The
+/// tree is walked here, not by `tar::Builder::append_dir_all`, because that
+/// copies whatever a file holds when it gets there: a file that grows or
+/// shrinks mid-archive makes its header disagree with its data and
+/// misaligns every later entry. Sources are read the way ZIP creation reads
+/// them: a bounded length, checked for change before and after.
+///
+/// Sockets, FIFOs and devices inside a tree are skipped (they carry no data
+/// and cannot be extracted); naming one as a source is an error.
 pub(super) fn create_tar_to_writer<W: Write>(files: &[PathBuf], writer: W) -> ArchiveResult<W> {
     let mut archive = tar::Builder::new(writer);
     archive.follow_symlinks(false); // Store symlinks as symlinks, not as their targets
@@ -409,44 +502,99 @@ pub(super) fn create_tar_to_writer<W: Write>(files: &[PathBuf], writer: W) -> Ar
                 )));
             }
         };
-
-        // Use symlink_metadata to detect type without following symlinks
-        let metadata = std::fs::symlink_metadata(path)?;
-
-        if metadata.is_symlink() {
-            // Handle top-level symlink explicitly
-            let target = std::fs::read_link(path)?;
-
-            // Create symlink entry in TAR
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Symlink);
-            header.set_size(0);
-            header.set_mode(0o777);
-            header.set_mtime(
-                metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            );
-
-            // Set the link name (symlink target)
-            header.set_link_name(&target)?;
-            header.set_cksum();
-
-            archive.append_data(&mut header, name, std::io::empty())?;
-        } else if metadata.is_dir() {
-            archive.append_dir_all(name, path)?;
-        } else if metadata.is_file() {
-            archive.append_path_with_name(path, name)?;
-        } else {
-            return Err(ArchiveError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Unsupported file type: {}", path.display()),
-            )));
-        }
+        append_tree(&mut archive, path, name)?;
     }
 
     Ok(archive.into_inner()?)
+}
+
+/// Add `root` and everything beneath it, depth first with sorted siblings so
+/// the same tree always produces the same archive.
+fn append_tree<W: Write>(
+    archive: &mut tar::Builder<W>,
+    root: &Path,
+    name: &Path,
+) -> ArchiveResult<()> {
+    let mut pending = vec![(root.to_path_buf(), name.to_path_buf())];
+    while let Some((path, entry_name)) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let file_type = metadata.file_type();
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(&path)?;
+            header.set_size(0);
+            archive.append_link(&mut header, &entry_name, &target)?;
+        } else if file_type.is_dir() {
+            header.set_size(0);
+            archive.append_data(&mut header, &entry_name, std::io::empty())?;
+            let mut children = Vec::new();
+            for child in std::fs::read_dir(&path)? {
+                children.push(child?.file_name());
+            }
+            children.sort();
+            // Popped last-in-first-out: push in reverse to visit in order.
+            pending.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child| (path.join(&child), entry_name.join(&child))),
+            );
+        } else if file_type.is_file() {
+            append_file(archive, &mut header, &path, &entry_name, &metadata)?;
+        } else if path == root {
+            return Err(unsupported_file_type(&path));
+        } else {
+            tracing::warn!("Skipping special file {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Append a regular file, writing exactly the length its header declares.
+fn append_file<W: Write>(
+    archive: &mut tar::Builder<W>,
+    header: &mut tar::Header,
+    path: &Path,
+    entry_name: &Path,
+    inspected: &std::fs::Metadata,
+) -> ArchiveResult<()> {
+    let mut file = open_source(path, inspected, "TAR")?;
+    if !crate::fs::unchanged_file(inspected, &file.metadata()?) {
+        return Err(std::io::Error::other("TAR source changed before reading").into());
+    }
+    header.set_size(inspected.len());
+    let reader = ExactLength {
+        file: &mut file,
+        remaining: inspected.len(),
+    };
+    archive.append_data(header, entry_name, reader)?;
+    if !crate::fs::unchanged_file(inspected, &file.metadata()?) {
+        return Err(std::io::Error::other("TAR source changed while reading").into());
+    }
+    Ok(())
+}
+
+/// Yields exactly `remaining` bytes of a file: never more, and an error
+/// rather than a short end if the file shrank.
+struct ExactLength<'a> {
+    file: &'a mut File,
+    remaining: u64,
+}
+
+impl Read for ExactLength<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buffer.is_empty() {
+            return Ok(0);
+        }
+        let limit = buffer
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let read = self.file.read(&mut buffer[..limit])?;
+        if read == 0 {
+            return Err(std::io::Error::other("TAR source changed while reading"));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
 }

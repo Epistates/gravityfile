@@ -248,8 +248,8 @@ pub fn extract_archive_with(
     fs::create_dir(&payload)?;
     let payload = dunce::canonicalize(&payload)?;
 
-    let decoded = extract::decode(format, input, &payload, limits, cancel)
-        .and_then(|entries| reject_escaping_links(&payload, cancel).map(|()| entries));
+    // The decoders check every link once the last entry is written.
+    let decoded = extract::decode(format, input, &payload, limits, cancel);
     let entries = match decoded {
         Ok(entries) => entries,
         Err(_) if cancel.is_cancelled() => return Err(ArchiveError::Cancelled),

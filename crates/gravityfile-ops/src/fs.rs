@@ -621,6 +621,11 @@ pub(crate) fn unchanged_file(before: &fs::Metadata, after: &fs::Metadata) -> boo
 /// Unlike a lexical normalization this handles chained links such as
 /// `a -> ..` followed by `b -> a/../..`. Missing trailing components are
 /// resolved lexically. `root` must be canonical.
+///
+/// Leaving `root` even for a moment counts as escaping: `a -> ../root/x`
+/// resolves back inside today, but names the directory it lives in, so it
+/// points somewhere else once the tree is renamed (as staged extraction does
+/// when it publishes).
 pub(crate) fn resolves_within(root: &Path, path: &Path) -> io::Result<bool> {
     const MAX_LINKS: usize = 40;
     let mut resolved = PathBuf::new();
@@ -629,6 +634,9 @@ pub(crate) fn resolves_within(root: &Path, path: &Path) -> io::Result<bool> {
     let mut links = 0;
     while let Some(component) = pending.pop() {
         if component == ".." {
+            if resolved == root {
+                return Ok(false);
+            }
             resolved.pop();
             continue;
         }
@@ -648,6 +656,51 @@ pub(crate) fn resolves_within(root: &Path, path: &Path) -> io::Result<bool> {
         }
     }
     Ok(resolved.starts_with(root))
+}
+
+/// Bytes available to an unprivileged user on the filesystem holding `path`.
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    // SAFETY: an all-zero `statvfs` is a valid out-value for the call below.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: NUL-terminated path and a valid out-pointer.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+#[cfg(windows)]
+pub(crate) fn available_space(path: &Path) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide = platform::wide(path);
+    let mut available = 0u64;
+    // SAFETY: NUL-terminated UTF-16 path; the other out-pointers may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn available_space(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "free space is not available on this platform",
+    ))
 }
 
 /// Queue `path`'s components (reversed, for popping). Absolute paths reset
@@ -738,6 +791,26 @@ mod tests {
         assert!(resolves_within(&root, &root.join("d/l1")).unwrap());
         assert!(!resolves_within(&root, &root.join("d/esc")).unwrap());
         assert!(resolves_within(&root, &root.join("d/missing/file")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leaves_the_root_and_returns_by_name_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap().join("payload");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("x"), "x").unwrap();
+        std::os::unix::fs::symlink("../payload/x", root.join("a")).unwrap();
+        std::os::unix::fs::symlink("../x", root.join("sub/ok")).unwrap();
+        assert!(!resolves_within(&root, &root.join("a")).unwrap());
+        assert!(resolves_within(&root, &root.join("sub/ok")).unwrap());
+    }
+
+    #[test]
+    fn free_space_is_reported_for_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(available_space(dir.path()).unwrap() > 0);
+        assert!(available_space(&dir.path().join("missing")).is_err());
     }
 
     #[test]

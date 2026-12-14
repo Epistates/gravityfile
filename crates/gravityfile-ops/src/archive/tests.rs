@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 
 use super::create::*;
 use super::extract::*;
@@ -1689,4 +1691,734 @@ fn test_symlink_in_tar_archive() {
     let extract_dir = temp_dir.path().join("extracted");
     let result = extract_archive(&archive_path, &extract_dir);
     assert!(result.is_ok(), "extract failed: {:?}", result.err());
+}
+
+// ---------------------------------------------------------------------------
+// Hostile archives, extracted through the public entry point
+// ---------------------------------------------------------------------------
+
+/// A TAR entry with any name, including ones `tar::Builder` refuses.
+fn raw_tar_entry(
+    builder: &mut tar::Builder<Vec<u8>>,
+    name: &str,
+    kind: tar::EntryType,
+    link: Option<&str>,
+    mode: u32,
+    data: &[u8],
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(mode);
+    header.set_size(data.len() as u64);
+    header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+    if let Some(link) = link {
+        header.set_link_name(link).unwrap();
+    }
+    header.set_cksum();
+    builder.append(&header, data).unwrap();
+}
+
+/// `(name, type, link target, mode, data)`.
+type TarSpec<'a> = (&'a str, tar::EntryType, Option<&'a str>, u32, &'a [u8]);
+
+fn tar_archive(entries: &[TarSpec]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, link, mode, data) in entries {
+        raw_tar_entry(&mut builder, name, *kind, *link, *mode, data);
+    }
+    builder.into_inner().unwrap()
+}
+
+/// Write `bytes` as `archive.<extension>` in a fresh directory and extract it
+/// to `<directory>/out`.
+fn extract_bytes(
+    directory: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> (ArchiveResult<Vec<PathBuf>>, PathBuf) {
+    let archive = directory.join(file_name);
+    std::fs::write(&archive, bytes).unwrap();
+    let destination = directory.join("out");
+    (extract_archive(&archive, &destination), destination)
+}
+
+fn staging_leftovers(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(crate::STAGING_PREFIX))
+        .collect()
+}
+
+#[test]
+fn tar_entries_that_traverse_or_are_absolute_are_rejected_without_writing_anything() {
+    use tar::EntryType::{Directory, Regular};
+    for name in [
+        "../escaped.txt",
+        "a/../../escaped.txt",
+        "/tmp/gravityfile-escaped.txt",
+    ] {
+        let root = TempDir::new().unwrap();
+        let bytes = tar_archive(&[
+            ("fine/", Directory, None, 0o755, b""),
+            (name, Regular, None, 0o644, b"pwned"),
+        ]);
+        let (result, destination) = extract_bytes(root.path(), "hostile.tar", &bytes);
+        assert!(result.is_err(), "{name}");
+        assert!(!destination.exists(), "{name}");
+        assert!(!root.path().join("escaped.txt").exists(), "{name}");
+        assert!(
+            !Path::new("/tmp/gravityfile-escaped.txt").exists(),
+            "{name}"
+        );
+        assert!(staging_leftovers(root.path()).is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn zip_entries_that_traverse_or_are_absolute_are_rejected() {
+    // (The writer itself strips a leading slash, so absolute names cannot be
+    // made; their lexical rejection is covered by the path validation test.)
+    for name in ["../escaped.txt", "a/../../escaped.txt"] {
+        let root = TempDir::new().unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"pwned").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let (result, destination) = extract_bytes(root.path(), "hostile.zip", &bytes);
+        assert!(result.is_err(), "{name}");
+        assert!(!destination.exists(), "{name}");
+        assert!(!root.path().join("escaped.txt").exists(), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_cannot_write_through_a_symlink_it_planted() {
+    use tar::EntryType::{Regular, Symlink};
+    let root = TempDir::new().unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    for target in [outside.to_str().unwrap(), "../../outside"] {
+        let bytes = tar_archive(&[
+            ("link", Symlink, Some(target), 0o777, b""),
+            ("link/pwned.txt", Regular, None, 0o644, b"pwned"),
+        ]);
+        let (result, destination) = extract_bytes(root.path(), "hostile.tar", &bytes);
+        assert!(result.is_err(), "{target}");
+        assert!(!destination.exists(), "{target}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{target}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_cannot_write_through_a_symlink_it_planted() {
+    let root = TempDir::new().unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    writer
+        .add_symlink("link", outside.to_str().unwrap(), options)
+        .unwrap();
+    writer.start_file("link/pwned.txt", options).unwrap();
+    writer.write_all(b"pwned").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let (result, destination) = extract_bytes(root.path(), "hostile.zip", &bytes);
+    assert!(result.is_err());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retargeted_symlink_cannot_make_extraction_chmod_outside_the_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    use tar::EntryType::{Directory, Symlink};
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    // `d/esc` is first a harmless in-tree link, gets a directory entry that
+    // queues a mode through it, and is then retargeted to the directory that
+    // holds the extraction.
+    let bytes = tar_archive(&[
+        ("d/", Directory, None, 0o755, b""),
+        ("d/l1", Symlink, Some(".."), 0o777, b""),
+        ("sub/", Directory, None, 0o755, b""),
+        ("d/esc", Symlink, Some("../sub"), 0o777, b""),
+        ("d/esc/", Directory, None, 0o777, b""),
+        ("d/esc", Symlink, Some("l1/../.."), 0o777, b""),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "hostile.tar", &bytes);
+    assert!(result.is_err());
+    assert!(!destination.exists());
+    assert_eq!(
+        std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o777,
+        0o750,
+        "a directory outside the extraction was chmod'ed"
+    );
+    assert!(staging_leftovers(root.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn chained_symlinks_cannot_make_extraction_create_directories_outside() {
+    use tar::EntryType::{Directory, Regular, Symlink};
+    let root = TempDir::new().unwrap();
+    let bytes = tar_archive(&[
+        ("d/", Directory, None, 0o755, b""),
+        ("d/l1", Symlink, Some(".."), 0o777, b""),
+        ("d/esc", Symlink, Some("l1/../.."), 0o777, b""),
+        ("d/esc/newdir/f", Regular, None, 0o644, b"x"),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "hostile.tar", &bytes);
+    assert!(result.is_err());
+    assert!(!destination.exists());
+    assert!(
+        !root.path().join("newdir").exists(),
+        "a directory was created outside the extraction"
+    );
+
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    writer.add_directory("d/", options).unwrap();
+    writer.add_symlink("d/l1", "..", options).unwrap();
+    writer.add_symlink("d/esc", "l1/../..", options).unwrap();
+    writer
+        .add_symlink("d/esc/newdir/link", "x", options)
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let (result, destination) = extract_bytes(root.path(), "hostile.zip", &bytes);
+    assert!(result.is_err());
+    assert!(!destination.exists());
+    assert!(!root.path().join("newdir").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_walk_never_creates_through_a_link_that_leaves_the_root() {
+    let temp = TempDir::new().unwrap();
+    let root = dunce::canonicalize(temp.path().join("root")).unwrap_or_else(|_| {
+        std::fs::create_dir(temp.path().join("root")).unwrap();
+        dunce::canonicalize(temp.path().join("root")).unwrap()
+    });
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("d/esc")).unwrap();
+    let mut verified = None;
+    let result = prepare_parent(&root, &root, Path::new("d/esc/newdir/f"), &mut verified);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(verified.is_none());
+    // A link that stays inside is fine, and the chain is remembered.
+    std::fs::create_dir(root.join("inner")).unwrap();
+    std::os::unix::fs::symlink("../inner", root.join("d/ok")).unwrap();
+    prepare_parent(&root, &root, Path::new("d/ok/new/f"), &mut verified).unwrap();
+    assert!(root.join("inner/new").is_dir());
+    assert_eq!(verified.as_deref(), Some(Path::new("d/ok/new")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_that_only_resolves_inside_the_staging_directory_is_rejected() {
+    use tar::EntryType::{Regular, Symlink};
+    let root = TempDir::new().unwrap();
+    // Staging is `<staging>/payload`, so this names a sibling of the payload
+    // directory: inside staging today, outside the destination once renamed.
+    let bytes = tar_archive(&[
+        ("x", Regular, None, 0o644, b"x"),
+        ("a", Symlink, Some("../payload/x"), 0o777, b""),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "hostile.tar", &bytes);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("escapes"), "{error}");
+    assert!(!destination.exists());
+
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("x", options).unwrap();
+    writer.write_all(b"x").unwrap();
+    writer.add_symlink("a", "../payload/x", options).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let (result, destination) = extract_bytes(root.path(), "hostile.zip", &bytes);
+    assert!(result.is_err());
+    assert!(!destination.exists());
+
+    // Staying below the root, however far down, is fine.
+    let bytes = tar_archive(&[
+        ("p/x", Regular, None, 0o644, b"x"),
+        ("p/q/a", Symlink, Some("../x"), 0o777, b""),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "fine.tar", &bytes);
+    result.unwrap();
+    assert_eq!(std::fs::read(destination.join("p/q/a")).unwrap(), b"x");
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_entries_never_replace_earlier_files_or_links() {
+    use tar::EntryType::{Directory, Regular, Symlink};
+    let root = TempDir::new().unwrap();
+    for entries in [
+        vec![
+            ("f", Regular, None, 0o644, b"first".as_slice()),
+            ("f", Regular, None, 0o644, b"second".as_slice()),
+        ],
+        vec![
+            ("l", Symlink, Some("x"), 0o777, b"".as_slice()),
+            ("l", Symlink, Some("y"), 0o777, b"".as_slice()),
+        ],
+        vec![
+            ("l", Symlink, Some("."), 0o777, b"".as_slice()),
+            ("l/", Directory, None, 0o755, b"".as_slice()),
+        ],
+    ] {
+        let (result, destination) = extract_bytes(root.path(), "dups.tar", &tar_archive(&entries));
+        assert!(result.is_err(), "{entries:?}");
+        assert!(!destination.exists());
+    }
+    // Listing a directory twice is ordinary.
+    let bytes = tar_archive(&[
+        ("d/", Directory, None, 0o755, b""),
+        ("d/f", Regular, None, 0o644, b"x"),
+        ("d/", Directory, None, 0o755, b""),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "twice.tar", &bytes);
+    result.unwrap();
+    assert!(destination.join("d/f").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_modes_do_not_reject_a_legitimate_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    use tar::EntryType::{Directory, Regular};
+    let root = TempDir::new().unwrap();
+    let bytes = tar_archive(&[
+        ("closed/", Directory, None, 0o000, b""),
+        ("closed/f", Regular, None, 0o644, b"x"),
+        ("open/", Directory, None, 0o200, b""),
+        ("open/f", Regular, None, 0o644, b"y"),
+    ]);
+    let (result, destination) = extract_bytes(root.path(), "modes.tar", &bytes);
+    let extracted = result.unwrap();
+    let mode = |name: &str| {
+        std::fs::metadata(destination.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!((mode("closed"), mode("open")), (0o000, 0o200));
+    assert_eq!(extracted.len(), 4);
+    for name in ["closed", "open"] {
+        std::fs::set_permissions(
+            destination.join(name),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_extraction_with_read_only_directories_leaves_no_staging_copy() {
+    use tar::EntryType::{Directory, Regular};
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("ro"), "in the way").unwrap();
+    let bytes = tar_archive(&[
+        ("ro/", Directory, None, 0o555, b""),
+        ("ro/sub/", Directory, None, 0o500, b""),
+        ("ro/sub/f", Regular, None, 0o644, b"x"),
+    ]);
+    let archive = root.path().join("ro.tar");
+    std::fs::write(&archive, bytes).unwrap();
+    assert!(extract_archive(&archive, &destination).is_err());
+    assert_eq!(staging_leftovers(root.path()), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("ro")).unwrap(),
+        "in the way"
+    );
+}
+
+#[test]
+fn a_pax_global_header_is_not_reported_as_an_extracted_path() {
+    use tar::EntryType::Regular;
+    let root = TempDir::new().unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut global = tar::Header::new_ustar();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    let record = b"28 comment=made by git archive\n";
+    global.set_size(record.len() as u64);
+    global.set_path("pax_global_header").unwrap();
+    global.set_cksum();
+    builder.append(&global, record.as_slice()).unwrap();
+    raw_tar_entry(&mut builder, "file.txt", Regular, None, 0o644, b"data");
+    let bytes = builder.into_inner().unwrap();
+    let (result, destination) = extract_bytes(root.path(), "git.tar", &bytes);
+    assert_eq!(
+        result.unwrap(),
+        vec![
+            dunce::canonicalize(root.path())
+                .unwrap()
+                .join("out/file.txt")
+        ]
+    );
+    assert!(destination.join("file.txt").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Decompression bombs
+// ---------------------------------------------------------------------------
+
+fn zero_tar(size: usize) -> Vec<u8> {
+    tar_archive(&[(
+        "zeros",
+        tar::EntryType::Regular,
+        None,
+        0o644,
+        &vec![0u8; size],
+    )])
+}
+
+#[test]
+fn a_compressed_tar_that_expands_absurdly_is_stopped_while_streaming() {
+    let root = TempDir::new().unwrap();
+    let plain = zero_tar(8 * 1024 * 1024);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    let archive = root.path().join("bomb.tar.gz");
+    std::fs::write(&archive, &gzipped).unwrap();
+    let strict = ExtractLimits {
+        max_ratio: 50.0,
+        ..limits()
+    };
+    let decode = |limits: &ExtractLimits, grace: u64| {
+        let destination = root
+            .path()
+            .join(format!("out-{grace}-{}", limits.max_ratio));
+        std::fs::create_dir(&destination).unwrap();
+        let result = decode_with_grace(
+            ArchiveFormat::TarGz,
+            File::open(&archive).unwrap(),
+            &destination,
+            limits,
+            &CancellationToken::new(),
+            grace,
+        );
+        (result, destination)
+    };
+    let (result, destination) = decode(&strict, 1024 * 1024);
+    assert!(
+        matches!(result, Err(ArchiveError::DecompressionBomb(ref message)) if message.contains("ratio")),
+        "{result:?}"
+    );
+    // Stopped early: the whole 8 MiB never reached the disk.
+    let written = std::fs::metadata(destination.join("zeros")).map_or(0, |m| m.len());
+    assert!(written < 8 * 1024 * 1024, "{written}");
+    // Below the grace allowance the ratio is not judged.
+    assert!(decode(&strict, 64 * 1024 * 1024).0.is_ok());
+    // And a generous limit accepts it.
+    let generous = ExtractLimits {
+        max_ratio: 1e9,
+        ..limits()
+    };
+    assert!(decode(&generous, 1024 * 1024).0.is_ok());
+}
+
+#[test]
+fn a_tar_stream_larger_than_the_total_limit_is_stopped() {
+    let root = TempDir::new().unwrap();
+    let tight = ExtractLimits {
+        max_total_bytes: 1024 * 1024,
+        max_entry_bytes: 1024 * 1024,
+        max_entries: 10,
+        max_ratio: 1000.0,
+    };
+    // Entries declare small sizes, but there are many: the stream outgrows
+    // everything the limits allow, headers included.
+    let entries: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|index| (format!("f{index}"), vec![1u8; 900 * 1024]))
+        .collect();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in &entries {
+        raw_tar_entry(
+            &mut builder,
+            name,
+            tar::EntryType::Regular,
+            None,
+            0o644,
+            data,
+        );
+    }
+    let archive = root.path().join("big.tar");
+    std::fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+    let error = extract_archive_with(
+        &archive,
+        &root.path().join("out"),
+        &tight,
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::DecompressionBomb(_)),
+        "{error}"
+    );
+    assert!(!root.path().join("out").exists());
+}
+
+#[test]
+fn extraction_stops_before_the_disk_fills() {
+    let root = TempDir::new().unwrap();
+    let archive = root.path().join("a.tar");
+    std::fs::write(&archive, zero_tar(1024)).unwrap();
+    let trip = Rc::new(RefCell::new(None));
+    let mut guard = StreamGuard {
+        reader: std::fs::File::open(&archive).unwrap(),
+        destination: root.path().to_path_buf(),
+        compressed: None,
+        produced: 0,
+        next_space_check: 0,
+        max_stream: u64::MAX,
+        max_ratio: 1.0,
+        ratio_grace: u64::MAX,
+        // More than any disk has.
+        reserve: u64::MAX,
+        trip: trip.clone(),
+    };
+    let mut buffer = [0u8; 16];
+    let error = guard.read(&mut buffer).unwrap_err();
+    assert!(error.to_string().contains("free space"), "{error}");
+    assert!(
+        matches!(
+            trip.borrow().as_ref(),
+            Some(ArchiveError::Io(io)) if io.kind() == std::io::ErrorKind::StorageFull
+        ),
+        "{:?}",
+        trip.borrow()
+    );
+}
+
+#[test]
+fn zstd_frames_may_not_demand_huge_decoder_windows() {
+    let root = TempDir::new().unwrap();
+    let plain = zero_tar(64 * 1024);
+    let compress = |window_log: u32| {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.set_pledged_src_size(None).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        encoder
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(window_log))
+            .unwrap();
+        encoder.write_all(&plain).unwrap();
+        encoder.finish().unwrap()
+    };
+    let (result, destination) = extract_bytes(root.path(), "wide.tar.zst", &compress(31));
+    assert!(result.is_err(), "a 2 GiB window must be refused");
+    assert!(!destination.exists());
+    let (result, destination) = extract_bytes(root.path(), "ok.tar.zst", &compress(27));
+    result.unwrap();
+    assert_eq!(
+        std::fs::metadata(destination.join("zeros")).unwrap().len(),
+        64 * 1024
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Times
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zip_round_trip_preserves_modification_times_of_files_and_directories() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let root = TempDir::new().unwrap();
+    let source = root.path().join("tree");
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    std::fs::write(source.join("sub/file.txt"), "data").unwrap();
+    let file_time = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    let directory_time = UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+    let set = |path: PathBuf, time: SystemTime| {
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    set(source.join("sub/file.txt"), file_time);
+    set(source.join("sub"), directory_time);
+    let archive = root.path().join("times.zip");
+    create_archive(std::slice::from_ref(&source), &archive, ArchiveFormat::Zip).unwrap();
+    let destination = root.path().join("out");
+    extract_archive(&archive, &destination).unwrap();
+    let modified = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+    assert_eq!(modified(destination.join("tree/sub/file.txt")), file_time);
+    assert_eq!(modified(destination.join("tree/sub")), directory_time);
+}
+
+// ---------------------------------------------------------------------------
+// TAR creation
+// ---------------------------------------------------------------------------
+
+/// A writer that changes `path` when the second header is written (the first
+/// is the directory's), which is after the file was opened and inspected and
+/// before its data is read.
+struct MutatingTarOutput {
+    path: PathBuf,
+    mutation: fn(&Path),
+    writes: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for MutatingTarOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self.writes == 2 {
+            (self.mutation)(&self.path);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn tar_creation_rejects_a_source_that_grows_or_shrinks_while_archived() {
+    fn grow(path: &Path) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(&[7; 4096]).unwrap();
+    }
+    fn shrink(path: &Path) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+    }
+    fn rewrite_in_place(path: &Path) {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(&[9; 1024]).unwrap();
+    }
+    for mutation in [grow as fn(&Path), shrink, rewrite_in_place] {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let victim = tree.join("a-victim");
+        std::fs::write(&victim, [1u8; 1024]).unwrap();
+        std::fs::write(tree.join("z-after"), "later entry").unwrap();
+        let output = MutatingTarOutput {
+            path: victim,
+            mutation,
+            writes: 0,
+            bytes: Vec::new(),
+        };
+        let error = create_tar_to_writer(std::slice::from_ref(&tree), output)
+            .err()
+            .expect("a changing file must fail the archive, not corrupt it");
+        assert!(error.to_string().contains("TAR source changed"), "{error}");
+    }
+}
+
+#[test]
+fn tar_creation_is_deterministic_and_round_trips_through_odd_sizes() {
+    let root = TempDir::new().unwrap();
+    let tree = root.path().join("tree");
+    std::fs::create_dir_all(tree.join("b/c")).unwrap();
+    for (name, size) in [
+        ("a", 0),
+        ("b/one", 1),
+        ("b/c/block", 512),
+        ("b/c/odd", 513),
+        ("z", 70_000),
+    ] {
+        std::fs::write(tree.join(name), vec![size as u8; size]).unwrap();
+    }
+    let make = |name: &str| {
+        let archive = root.path().join(name);
+        create_archive(std::slice::from_ref(&tree), &archive, ArchiveFormat::Tar).unwrap();
+        std::fs::read(archive).unwrap()
+    };
+    assert_eq!(make("one.tar"), make("two.tar"));
+    let destination = root.path().join("out");
+    extract_archive(&root.path().join("one.tar"), &destination).unwrap();
+    for (name, size) in [
+        ("a", 0),
+        ("b/one", 1),
+        ("b/c/block", 512),
+        ("b/c/odd", 513),
+        ("z", 70_000),
+    ] {
+        assert_eq!(
+            std::fs::read(destination.join("tree").join(name)).unwrap(),
+            vec![size as u8; size],
+            "{name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn special_files_inside_a_tree_are_skipped_by_every_format_but_cannot_be_sources() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = TempDir::new().unwrap();
+    let tree = root.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("file"), "data").unwrap();
+    let fifo = |path: &Path| {
+        let native = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(native.as_ptr(), 0o600) }, 0);
+    };
+    fifo(&tree.join("pipe"));
+    for format in [ArchiveFormat::Tar, ArchiveFormat::Zip] {
+        let archive = root.path().join(format!("tree{}", format.extension()));
+        create_archive(std::slice::from_ref(&tree), &archive, format).unwrap();
+        let destination = root.path().join(format!("out{}", format.extension()));
+        extract_archive(&archive, &destination).unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("tree/file")).unwrap(),
+            b"data"
+        );
+        assert!(!destination.join("tree/pipe").exists());
+
+        let loose = root.path().join(format!("loose{}", format.extension()));
+        fifo(&loose);
+        let error = create_archive(
+            std::slice::from_ref(&loose),
+            &root
+                .path()
+                .join(format!("loose-archive{}", format.extension())),
+            format,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Unsupported file type"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn archive_output_is_buffered_and_finish_makes_it_durable() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("payload");
+    let mut output = create_archive_file(&path, &CancellationToken::new()).unwrap();
+    for _ in 0..100 {
+        output.write_all(b"small write ").unwrap();
+    }
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        0,
+        "small writes should be coalesced, not issued one by one"
+    );
+    output.finish().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1200);
 }
