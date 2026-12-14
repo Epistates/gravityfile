@@ -115,6 +115,49 @@ pub trait PluginRuntime: Send + Sync {
     /// Returns a handle that can be used to interact with the plugin.
     fn load_plugin(&mut self, id: &str, source: &Path) -> PluginResult<PluginHandle>;
 
+    /// Load a plugin under its own limits: the files it may read, its time
+    /// budget and its memory.
+    ///
+    /// The default ignores `sandbox` and loads with the runtime's defaults;
+    /// runtimes that can enforce per-plugin limits override it.
+    fn load_plugin_sandboxed(
+        &mut self,
+        id: &str,
+        source: &Path,
+        sandbox: &SandboxConfig,
+    ) -> PluginResult<PluginHandle> {
+        let _ = sandbox;
+        self.load_plugin(id, source)
+    }
+
+    /// Load a plugin without blocking the calling task.
+    ///
+    /// Loading can take seconds (a worker process is started, and the plugin's
+    /// top-level code runs), so a host on an async executor uses this rather
+    /// than [`load_plugin`](Self::load_plugin). The default simply loads inline.
+    fn load_plugin_async<'a>(
+        &'a mut self,
+        id: &'a str,
+        source: &'a Path,
+        sandbox: Option<&'a SandboxConfig>,
+    ) -> BoxFuture<'a, PluginResult<PluginHandle>> {
+        Box::pin(async move {
+            match sandbox {
+                Some(sandbox) => self.load_plugin_sandboxed(id, source, sandbox),
+                None => self.load_plugin(id, source),
+            }
+        })
+    }
+
+    /// Restart a plugin whose worker died or was given up on, from its source.
+    /// Plugin state is lost. The default does not support it.
+    fn reload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()> {
+        let _ = handle;
+        Err(PluginError::ConfigError {
+            message: format!("the {} runtime cannot reload plugins", self.name()),
+        })
+    }
+
     /// Unload a previously loaded plugin.
     fn unload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()>;
 

@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // 2: hook responses carry notices.
-const VERSION: u32 = 2;
+// 3: failures say whether the worker is still usable; loads carry a sandbox;
+//    paths that are not UTF-8 survive the wire.
+const VERSION: u32 = 3;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub(super) const MAX_LOG_BYTES: usize = 64 * 1024;
 
@@ -64,7 +66,9 @@ impl From<WireValue> for Value {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Context {
     data: HashMap<String, WireValue>,
+    #[serde(with = "crate::pathwire::option")]
     cwd: Option<PathBuf>,
+    #[serde(with = "crate::pathwire::option")]
     view_root: Option<PathBuf>,
     theme: Option<String>,
 }
@@ -98,7 +102,10 @@ pub(super) enum Request {
     Init(PluginConfig),
     Load {
         name: String,
+        #[serde(with = "crate::pathwire")]
         source: PathBuf,
+        /// The plugin's own limits; the worker's default when absent.
+        sandbox: Option<SandboxConfig>,
     },
     Hook {
         handle: usize,
@@ -179,19 +186,45 @@ impl Response {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Failure {
+    /// What went wrong. For an error in a named plugin, without the name.
     pub(super) message: String,
+    /// The plugin the error is about, when it is about one.
+    pub(super) plugin: Option<String>,
+    /// The plugin failed to load, rather than to run.
+    pub(super) load: bool,
     pub(super) timeout_ms: Option<u64>,
     pub(super) cancelled: bool,
+    /// The worker is healthy and keeps serving: an ordinary error in the
+    /// plugin's own code. Anything else leaves it in an unknown state.
+    pub(super) recoverable: bool,
 }
 impl From<PluginError> for Failure {
     fn from(error: PluginError) -> Self {
+        let (message, plugin, load) = match &error {
+            PluginError::ExecutionError { name, message } => {
+                (message.clone(), Some(name.clone()), false)
+            }
+            PluginError::LoadError { name, message } => (message.clone(), Some(name.clone()), true),
+            other => (other.to_string(), None, false),
+        };
         Self {
-            message: error.to_string(),
+            message,
+            plugin,
+            load,
             timeout_ms: match &error {
                 PluginError::Timeout { timeout_ms, .. } => Some(*timeout_ms),
                 _ => None,
             },
             cancelled: matches!(error, PluginError::Cancelled { .. }),
+            recoverable: matches!(
+                error,
+                PluginError::ExecutionError { .. }
+                    | PluginError::LoadError { .. }
+                    | PluginError::NotFound { .. }
+                    | PluginError::HookNotImplemented { .. }
+                    | PluginError::PermissionDenied { .. }
+                    | PluginError::ConfigError { .. }
+            ),
         }
     }
 }

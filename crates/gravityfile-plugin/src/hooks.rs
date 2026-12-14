@@ -20,8 +20,10 @@ pub enum Hook {
     /// The explorer moved to another directory.
     OnNavigate {
         /// Previous directory path.
+        #[serde(with = "crate::pathwire")]
         from: PathBuf,
         /// New directory path.
+        #[serde(with = "crate::pathwire")]
         to: PathBuf,
     },
 
@@ -29,12 +31,14 @@ pub enum Hook {
     /// A full scan started.
     OnScanStart {
         /// Root path being scanned.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
     },
 
     /// A full scan finished.
     OnScanComplete {
         /// Root path that was scanned.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
         /// Total files found.
         total_files: u64,
@@ -47,6 +51,7 @@ pub enum Hook {
     /// A full scan failed.
     OnScanError {
         /// Root path that failed.
+        #[serde(with = "crate::pathwire")]
         path: PathBuf,
         /// Error message.
         error: String,
@@ -55,7 +60,9 @@ pub enum Hook {
     // ==================== File Operation Events ====================
     /// A delete is about to start. Awaited; a plugin can veto it.
     OnDeleteStart {
-        /// Items to be deleted.
+        /// Items to be deleted. Paths that are not valid UTF-8 are carried
+        /// losslessly and reach the plugin as the raw bytes.
+        #[serde(with = "crate::pathwire::vec")]
         items: Vec<PathBuf>,
         /// Whether using trash (recoverable).
         use_trash: bool,
@@ -92,8 +99,10 @@ pub enum Hook {
     /// A rename finished.
     OnRenameComplete {
         /// Original path.
+        #[serde(with = "crate::pathwire")]
         source: PathBuf,
         /// New path after rename.
+        #[serde(with = "crate::pathwire")]
         new_path: PathBuf,
     },
 
@@ -141,6 +150,100 @@ impl Hook {
             Self::OnAgeAnalysisComplete { .. } => "on_age_analysis_complete",
             Self::OnStartup => "on_startup",
             Self::OnShutdown => "on_shutdown",
+        }
+    }
+}
+
+/// One field of a hook, as it reaches a plugin.
+pub(crate) enum Field<'a> {
+    Path(&'a std::path::Path),
+    Paths(&'a [PathBuf]),
+    Text(&'a str),
+    Unsigned(u64),
+    Flag(bool),
+}
+
+impl Hook {
+    /// Whether a plugin can veto the action this hook announces, by returning
+    /// `prevent_default`. A host that acts on the answer must treat a plugin
+    /// that failed to answer as a veto too (see [`GuardVerdict`](crate::GuardVerdict)),
+    /// and every plugin must be asked: `stop_propagation` does not skip a guard.
+    pub fn can_veto(&self) -> bool {
+        matches!(self, Self::OnDeleteStart { .. })
+    }
+
+    /// Whether a queued call of this hook is dropped when a newer one of the
+    /// same kind is queued behind it. Only navigation: the plugin has no use
+    /// for a position the explorer has already left.
+    pub(crate) fn supersedable(&self) -> bool {
+        matches!(self, Self::OnNavigate { .. })
+    }
+
+    /// The fields the plugin receives, besides `type` (the hook's name).
+    pub(crate) fn fields(&self) -> Vec<(&'static str, Field<'_>)> {
+        use Field::{Flag, Path, Paths, Text, Unsigned};
+        match self {
+            Self::OnNavigate { from, to } => vec![("from", Path(from)), ("to", Path(to))],
+            Self::OnScanStart { path } => vec![("path", Path(path))],
+            Self::OnScanComplete {
+                path,
+                total_files,
+                total_dirs,
+                total_size,
+            } => vec![
+                ("path", Path(path)),
+                ("total_files", Unsigned(*total_files)),
+                ("total_dirs", Unsigned(*total_dirs)),
+                ("total_size", Unsigned(*total_size)),
+            ],
+            Self::OnScanError { path, error } => {
+                vec![("path", Path(path)), ("error", Text(error))]
+            }
+            Self::OnDeleteStart { items, use_trash } => {
+                vec![("items", Paths(items)), ("use_trash", Flag(*use_trash))]
+            }
+            Self::OnDeleteComplete {
+                deleted,
+                failed,
+                bytes_freed,
+            } => vec![
+                ("deleted", Unsigned(*deleted as u64)),
+                ("failed", Unsigned(*failed as u64)),
+                ("bytes_freed", Unsigned(*bytes_freed)),
+            ],
+            Self::OnCopyComplete {
+                succeeded,
+                failed,
+                bytes_copied,
+            } => vec![
+                ("succeeded", Unsigned(*succeeded as u64)),
+                ("failed", Unsigned(*failed as u64)),
+                ("bytes_copied", Unsigned(*bytes_copied)),
+            ],
+            Self::OnMoveComplete { succeeded, failed } => vec![
+                ("succeeded", Unsigned(*succeeded as u64)),
+                ("failed", Unsigned(*failed as u64)),
+            ],
+            Self::OnRenameComplete { source, new_path } => {
+                vec![("source", Path(source)), ("new_path", Path(new_path))]
+            }
+            Self::OnDuplicatesFound {
+                group_count,
+                wasted_bytes,
+            } => vec![
+                ("group_count", Unsigned(*group_count as u64)),
+                ("wasted_bytes", Unsigned(*wasted_bytes)),
+            ],
+            Self::OnAgeAnalysisComplete {
+                stale_dirs,
+                files,
+                average_age_secs,
+            } => vec![
+                ("stale_dirs", Unsigned(*stale_dirs as u64)),
+                ("files", Unsigned(*files)),
+                ("average_age_secs", Unsigned(*average_age_secs)),
+            ],
+            Self::OnStartup | Self::OnShutdown => Vec::new(),
         }
     }
 }

@@ -3,16 +3,17 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue};
+use mlua::{Function, Lua, LuaOptions, MultiValue, Table, Value as LuaValue};
 
 use crate::config::{PluginConfig, PluginMetadata};
 use crate::hooks::{Hook, HookContext, HookResult, Notice, NoticeLevel};
 use crate::runtime::{BoxFuture, HOOK_NAMES, IsolatedContext, PluginHandle, PluginRuntime};
-use crate::sandbox::SandboxConfig;
+use crate::sandbox::{Permission, SandboxConfig};
 use crate::types::{PluginError, PluginResult, Value};
 
 use super::bindings;
-use super::convert::{context_to_lua, lua_to_value, value_to_lua};
+use super::convert::{ConvertError, context_to_lua, hook_to_lua, lua_to_value, value_to_lua};
+use super::guard::{Guard, Guarded, Interrupt};
 use super::isolate::LuaIsolatedContext;
 
 /// A loaded Lua plugin.
@@ -28,12 +29,18 @@ struct LoadedLuaPlugin {
 
     /// Hooks implemented by this plugin.
     hooks: Vec<String>,
+
+    /// This plugin's limits: its time budget and the files it may read.
+    sandbox: SandboxConfig,
 }
 
 /// Lua plugin runtime.
 pub struct LuaRuntime {
     /// The main Lua state.
     lua: Lua,
+
+    /// Interrupts runaway plugin code.
+    guard: Guard,
 
     /// Loaded plugins by handle.
     plugins: HashMap<PluginHandle, LoadedLuaPlugin>,
@@ -44,7 +51,7 @@ pub struct LuaRuntime {
     /// Runtime configuration.
     config: Option<PluginConfig>,
 
-    /// Sandbox configuration used to gate filesystem API access.
+    /// The limits a plugin loaded without its own get.
     sandbox: SandboxConfig,
 
     /// Notices raised with `gf.notify` during the current hook call.
@@ -54,69 +61,39 @@ pub struct LuaRuntime {
     initialized: bool,
 }
 
+fn setup_error(error: impl std::fmt::Display) -> PluginError {
+    PluginError::LoadError {
+        name: "lua".into(),
+        message: error.to_string(),
+    }
+}
+
+/// What a hook call produced, converted while the VM was still guarded.
+struct HookOutcome {
+    prevent_default: bool,
+    stop_propagation: bool,
+    value: Result<Option<Value>, ConvertError>,
+}
+
+fn truthy(value: &LuaValue) -> bool {
+    !matches!(value, LuaValue::Nil | LuaValue::Boolean(false))
+}
+
 impl LuaRuntime {
     /// Create a new Lua runtime.
+    ///
+    /// Only the string, table, math, utf8 and coroutine libraries are loaded,
+    /// and the base library's code-loading functions are removed: a plugin gets
+    /// no `io`, `os`, `package`, `debug`, `require`, `load` or `dofile`, and
+    /// only loads text chunks.
     pub fn new() -> PluginResult<Self> {
-        let lua = Lua::new();
-
-        // Disable potentially dangerous standard library functions
-        {
-            let globals = lua.globals();
-            let map_err = |e: mlua::Error| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            };
-            globals.set("loadfile", LuaValue::Nil).map_err(map_err)?;
-            globals
-                .set("dofile", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("load", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("os", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("io", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("debug", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("require", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            globals
-                .set("package", LuaValue::Nil)
-                .map_err(|e| PluginError::LoadError {
-                    name: "lua".into(),
-                    message: e.to_string(),
-                })?;
-            // Disable string.dump to prevent bytecode extraction
-            if let Ok(string_table) = globals.get::<mlua::Table>("string") {
-                string_table.set("dump", LuaValue::Nil).ok();
-            }
-        }
-
+        let lua =
+            Lua::new_with(super::sandboxed_stdlib(), LuaOptions::default()).map_err(setup_error)?;
+        super::harden(&lua, |line| tracing::info!(target: "plugin", "{}", line))?;
+        let guard = Guard::install(&lua).map_err(setup_error)?;
         Ok(Self {
             lua,
+            guard,
             plugins: HashMap::new(),
             next_handle: 0,
             config: None,
@@ -131,57 +108,35 @@ impl LuaRuntime {
         let globals = self.lua.globals();
 
         // Create the 'gf' namespace (gravityfile API)
-        let gf = self
-            .lua
-            .create_table()
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: format!("Failed to create gf table: {}", e),
-            })?;
-
-        // Add version info
+        let gf = self.lua.create_table().map_err(setup_error)?;
         gf.set("version", env!("CARGO_PKG_VERSION"))
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            })?;
+            .map_err(setup_error)?;
 
-        // Add logging functions
-        let log_info = self
-            .lua
-            .create_function(|_, msg: String| {
-                tracing::info!(target: "plugin", "{}", msg);
+        let logger = |level: tracing::Level| {
+            self.lua.create_function(move |_, msg: String| {
+                match level {
+                    tracing::Level::WARN => tracing::warn!(target: "plugin", "{}", msg),
+                    tracing::Level::ERROR => tracing::error!(target: "plugin", "{}", msg),
+                    _ => tracing::info!(target: "plugin", "{}", msg),
+                }
                 Ok(())
             })
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            })?;
-        gf.set("log_info", log_info).ok();
-
-        let log_warn = self
-            .lua
-            .create_function(|_, msg: String| {
-                tracing::warn!(target: "plugin", "{}", msg);
-                Ok(())
-            })
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            })?;
-        gf.set("log_warn", log_warn).ok();
-
-        let log_error = self
-            .lua
-            .create_function(|_, msg: String| {
-                tracing::error!(target: "plugin", "{}", msg);
-                Ok(())
-            })
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            })?;
-        gf.set("log_error", log_error).ok();
+        };
+        gf.set(
+            "log_info",
+            logger(tracing::Level::INFO).map_err(setup_error)?,
+        )
+        .map_err(setup_error)?;
+        gf.set(
+            "log_warn",
+            logger(tracing::Level::WARN).map_err(setup_error)?,
+        )
+        .map_err(setup_error)?;
+        gf.set(
+            "log_error",
+            logger(tracing::Level::ERROR).map_err(setup_error)?,
+        )
+        .map_err(setup_error)?;
 
         // gf.notify(message, level): shown by the explorer once the hook
         // returns. Bounded per call so a plugin cannot flood the screen.
@@ -196,103 +151,115 @@ impl LuaRuntime {
                 }
                 Ok(())
             })
-            .map_err(|e| PluginError::LoadError {
-                name: "lua".into(),
-                message: e.to_string(),
-            })?;
-        gf.set("notify", notify).ok();
+            .map_err(setup_error)?;
+        gf.set("notify", notify).map_err(setup_error)?;
 
-        globals.set("gf", gf).map_err(|e| PluginError::LoadError {
-            name: "lua".into(),
-            message: e.to_string(),
-        })?;
-
-        // Create the 'fs' namespace (filesystem API), gated by the runtime sandbox.
-        let fs = bindings::create_fs_api(&self.lua, Some(self.sandbox.clone()))?;
-        globals.set("fs", fs).map_err(|e| PluginError::LoadError {
-            name: "lua".into(),
-            message: e.to_string(),
-        })?;
-
+        globals.set("gf", gf).map_err(setup_error)?;
         Ok(())
     }
 
-    /// Convert a Hook to a Lua table.
-    fn hook_to_lua(&self, lua: &Lua, hook: &Hook) -> mlua::Result<Table> {
-        let table = lua.create_table()?;
-
-        // Serialize hook to JSON then to Lua table
-        let json = serde_json::to_string(hook).map_err(mlua::Error::external)?;
-        let json_val: serde_json::Value =
-            serde_json::from_str(&json).map_err(mlua::Error::external)?;
-
-        fn json_to_lua(lua: &Lua, val: &serde_json::Value) -> mlua::Result<LuaValue> {
-            match val {
-                serde_json::Value::Null => Ok(LuaValue::Nil),
-                serde_json::Value::Bool(b) => Ok(LuaValue::Boolean(*b)),
-                serde_json::Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        Ok(LuaValue::Integer(i))
-                    } else {
-                        Ok(LuaValue::Number(n.as_f64().unwrap_or(0.0)))
-                    }
-                }
-                serde_json::Value::String(s) => Ok(LuaValue::String(lua.create_string(s)?)),
-                serde_json::Value::Array(arr) => {
-                    let t = lua.create_table()?;
-                    for (i, v) in arr.iter().enumerate() {
-                        t.set(i + 1, json_to_lua(lua, v)?)?;
-                    }
-                    Ok(LuaValue::Table(t))
-                }
-                serde_json::Value::Object(obj) => {
-                    let t = lua.create_table()?;
-                    for (k, v) in obj {
-                        t.set(k.as_str(), json_to_lua(lua, v)?)?;
-                    }
-                    Ok(LuaValue::Table(t))
-                }
-            }
+    /// The global environment one plugin runs in. Plugins share the state's
+    /// libraries and `gf`, but not their globals, and each gets the `fs` its own
+    /// sandbox allows, or none without the read permission.
+    fn plugin_env(&self, sandbox: &SandboxConfig) -> PluginResult<Table> {
+        let env = self.lua.create_table().map_err(setup_error)?;
+        let metatable = self.lua.create_table().map_err(setup_error)?;
+        metatable
+            .raw_set("__index", self.lua.globals())
+            .map_err(setup_error)?;
+        env.set_metatable(Some(metatable)).map_err(setup_error)?;
+        env.raw_set("_G", env.clone()).map_err(setup_error)?;
+        if sandbox.has_permission(Permission::Read) {
+            let fs = bindings::create_fs_api(&self.lua, Some(sandbox.clone()))?;
+            env.raw_set("fs", fs).map_err(setup_error)?;
         }
-
-        if let serde_json::Value::Object(obj) = json_val {
-            for (k, v) in obj {
-                table.set(k.as_str(), json_to_lua(lua, &v)?)?;
-            }
-        }
-
-        Ok(table)
+        Ok(env)
     }
 
-    /// Run `f` under a CPU watchdog: an instruction-count hook aborts execution
-    /// once the wall-clock deadline (from the sandbox timeout) passes. This
-    /// bounds runaway plugins on the shared Lua state without requiring the state
-    /// to be `Send` (so we avoid `spawn_blocking`). A timeout surfaces as an
-    /// execution error from the wrapped Lua call.
-    fn with_deadline<T>(&self, f: impl FnOnce() -> PluginResult<T>) -> PluginResult<T> {
-        use std::time::{Duration, Instant};
+    fn load_with(
+        &mut self,
+        id: &str,
+        source: &Path,
+        sandbox: SandboxConfig,
+    ) -> PluginResult<PluginHandle> {
+        let code = crate::runtime::read_plugin_source(source)?;
+        let env = self.plugin_env(&sandbox)?;
 
-        let timeout_ms = self.sandbox.timeout_ms;
-        if timeout_ms == 0 {
-            return f();
-        }
-
-        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(timeout_ms)) else {
-            return f();
-        };
-        let _ = self.lua.set_hook(
-            mlua::HookTriggers::new().every_nth_instruction(100_000),
-            move |_lua, _debug| {
-                if Instant::now() >= deadline {
-                    Err(mlua::Error::external("plugin execution timed out"))
-                } else {
-                    Ok(mlua::VmState::Continue)
+        // The top-level chunk is plugin code like any hook: it runs under the
+        // deadline, as does finding the hooks the module defines, which can go
+        // through the module's own metatable.
+        let lua = &self.lua;
+        let loaded = self.guard.run(sandbox.timeout_ms, None, || {
+            let module: Table = lua
+                .load(&code)
+                .set_name(id)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .set_environment(env)
+                .eval()?;
+            let mut hooks = vec![];
+            for hook_name in HOOK_NAMES {
+                if module.contains_key(*hook_name)? {
+                    hooks.push(hook_name.to_string());
                 }
+            }
+            let key = lua.create_registry_value(module)?;
+            Ok((key, hooks))
+        });
+        let (key, hooks) = match loaded {
+            Guarded::Done(Ok(loaded)) => loaded,
+            Guarded::Done(Err(error)) => {
+                return Err(PluginError::LoadError {
+                    name: id.to_string(),
+                    message: error.to_string(),
+                });
+            }
+            Guarded::Interrupted(interrupt) => {
+                return Err(interrupt_error(interrupt, id, sandbox.timeout_ms));
+            }
+        };
+
+        let handle = PluginHandle::new(self.next_handle);
+        self.next_handle += 1;
+
+        // Metadata proper comes from plugin.toml; the runtime only knows the name.
+        let metadata = PluginMetadata {
+            name: id.to_string(),
+            runtime: "lua".to_string(),
+            ..Default::default()
+        };
+
+        self.plugins.insert(
+            handle,
+            LoadedLuaPlugin {
+                name: id.to_string(),
+                module: key,
+                metadata,
+                hooks,
+                sandbox,
             },
         );
-        let result = f();
-        self.lua.remove_hook();
-        result
+
+        Ok(handle)
+    }
+
+    fn plugin(&self, handle: PluginHandle) -> PluginResult<&LoadedLuaPlugin> {
+        self.plugins
+            .get(&handle)
+            .ok_or_else(|| PluginError::NotFound {
+                path: std::path::PathBuf::new(),
+            })
+    }
+}
+
+fn interrupt_error(interrupt: Interrupt, name: &str, timeout_ms: u64) -> PluginError {
+    match interrupt {
+        Interrupt::TimedOut => PluginError::Timeout {
+            name: name.to_string(),
+            timeout_ms,
+        },
+        Interrupt::Cancelled => PluginError::Cancelled {
+            name: name.to_string(),
+        },
     }
 }
 
@@ -335,56 +302,17 @@ impl PluginRuntime for LuaRuntime {
     }
 
     fn load_plugin(&mut self, id: &str, source: &Path) -> PluginResult<PluginHandle> {
-        // Read the plugin source
-        let code = crate::runtime::read_plugin_source(source)?;
+        let sandbox = self.sandbox.clone();
+        self.load_with(id, source, sandbox)
+    }
 
-        // Load and execute the plugin
-        let chunk = self.lua.load(&code).set_name(id);
-
-        let module: Table = chunk.eval().map_err(|e| PluginError::LoadError {
-            name: id.to_string(),
-            message: e.to_string(),
-        })?;
-
-        // Detect which hooks are implemented, using the shared canonical list
-        // so Lua plugins can register every hook the host dispatches.
-        let mut hooks = vec![];
-        for hook_name in HOOK_NAMES {
-            if module.contains_key(*hook_name).unwrap_or(false) {
-                hooks.push(hook_name.to_string());
-            }
-        }
-
-        // Store in registry
-        let key = self
-            .lua
-            .create_registry_value(module)
-            .map_err(|e| PluginError::LoadError {
-                name: id.to_string(),
-                message: e.to_string(),
-            })?;
-
-        let handle = PluginHandle::new(self.next_handle);
-        self.next_handle += 1;
-
-        // Create default metadata (would normally come from plugin.toml)
-        let metadata = PluginMetadata {
-            name: id.to_string(),
-            runtime: "lua".to_string(),
-            ..Default::default()
-        };
-
-        self.plugins.insert(
-            handle,
-            LoadedLuaPlugin {
-                name: id.to_string(),
-                module: key,
-                metadata,
-                hooks,
-            },
-        );
-
-        Ok(handle)
+    fn load_plugin_sandboxed(
+        &mut self,
+        id: &str,
+        source: &Path,
+        sandbox: &SandboxConfig,
+    ) -> PluginResult<PluginHandle> {
+        self.load_with(id, source, sandbox.clone())
     }
 
     fn unload_plugin(&mut self, handle: PluginHandle) -> PluginResult<()> {
@@ -401,7 +329,7 @@ impl PluginRuntime for LuaRuntime {
     fn has_hook(&self, handle: PluginHandle, hook_name: &str) -> bool {
         self.plugins
             .get(&handle)
-            .map(|p| p.hooks.contains(&hook_name.to_string()))
+            .map(|p| p.hooks.iter().any(|hook| hook == hook_name))
             .unwrap_or(false)
     }
 
@@ -420,69 +348,47 @@ impl PluginRuntime for LuaRuntime {
             )
         };
         take_notices();
-        let plugin = self
-            .plugins
-            .get(&handle)
-            .ok_or_else(|| PluginError::NotFound {
-                path: std::path::PathBuf::new(),
-            })?;
-
-        let module: Table =
-            self.lua
-                .registry_value(&plugin.module)
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let hook_name = hook.name();
-        let func: Function = match module.get(hook_name) {
-            Ok(f) => f,
-            Err(_) => return Ok(HookResult::default()),
+        let plugin = self.plugin(handle)?;
+        let execution_error = |message: String| PluginError::ExecutionError {
+            name: plugin.name.clone(),
+            message,
         };
 
-        // Convert hook and context to Lua
+        // Building the arguments is host code and cannot hang.
         let hook_table =
-            self.hook_to_lua(&self.lua, hook)
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                })?;
-
+            hook_to_lua(&self.lua, hook).map_err(|e| execution_error(e.to_string()))?;
         let context_table =
-            context_to_lua(&self.lua, ctx).map_err(|e| PluginError::ExecutionError {
-                name: plugin.name.clone(),
-                message: e.to_string(),
-            })?;
+            context_to_lua(&self.lua, ctx).map_err(|e| execution_error(e.to_string()))?;
 
-        // Call the function under the CPU/time watchdog.
-        let result: LuaValue = self.with_deadline(|| {
-            func.call((module.clone(), hook_table, context_table))
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                })
-        })?;
+        // Finding the function, calling it and reading its answer are all
+        // plugin-reachable (metatables, `__index`), so all of it is guarded.
+        let hook_name = hook.name();
+        let timeout_ms = plugin.sandbox.timeout_ms;
+        let called = self.guard.run(timeout_ms, None, || {
+            let module: Table = self.lua.registry_value(&plugin.module)?;
+            let Ok(func) = module.get::<Function>(hook_name) else {
+                return Ok(None);
+            };
+            let result: LuaValue = func.call((module.clone(), hook_table, context_table))?;
+            Ok(Some(read_outcome(&result)))
+        });
+        let outcome = match called {
+            Guarded::Done(Ok(Some(outcome))) => outcome,
+            Guarded::Done(Ok(None)) => return Ok(HookResult::default()),
+            Guarded::Done(Err(error)) => return Err(execution_error(error.to_string())),
+            Guarded::Interrupted(interrupt) => {
+                take_notices();
+                return Err(interrupt_error(interrupt, &plugin.name, timeout_ms));
+            }
+        };
 
-        // Convert result
         let mut hook_result = HookResult::ok();
         hook_result.notices = take_notices();
-        if let LuaValue::Table(t) = result {
-            if let Ok(prevent) = t.get::<bool>("prevent_default")
-                && prevent
-            {
-                hook_result = hook_result.prevent_default();
-            }
-            if let Ok(stop) = t.get::<bool>("stop_propagation")
-                && stop
-            {
-                hook_result = hook_result.stop_propagation();
-            }
-            if let Ok(val) = t.get::<LuaValue>("value") {
-                hook_result.value = Some(lua_to_value(val));
-            }
-        }
-
+        hook_result.prevent_default = outcome.prevent_default;
+        hook_result.stop_propagation = outcome.stop_propagation;
+        hook_result.value = outcome
+            .value
+            .map_err(|error| execution_error(error.to_string()))?;
         Ok(hook_result)
     }
 
@@ -492,9 +398,10 @@ impl PluginRuntime for LuaRuntime {
         hook: &'a Hook,
         ctx: &'a HookContext,
     ) -> BoxFuture<'a, PluginResult<HookResult>> {
-        // The main Lua state is shared with synchronous render hooks, so calls
-        // remain serialized. `with_deadline` enforces the VM instruction/time
-        // budget even though this future resolves synchronously.
+        // The Lua state is single-threaded, so the call runs inline. The
+        // deadline guard interrupts Lua code, not a single long native call;
+        // the worker process that normally hosts this runtime is what bounds
+        // those, by being killed.
         Box::pin(async move { self.call_hook_sync(handle, hook, ctx) })
     }
 
@@ -505,50 +412,38 @@ impl PluginRuntime for LuaRuntime {
         args: Vec<Value>,
     ) -> BoxFuture<'a, PluginResult<Value>> {
         Box::pin(async move {
-            let plugin = self
-                .plugins
-                .get(&handle)
-                .ok_or_else(|| PluginError::NotFound {
-                    path: std::path::PathBuf::new(),
-                })?;
+            let plugin = self.plugin(handle)?;
+            let execution_error = |message: String| PluginError::ExecutionError {
+                name: plugin.name.clone(),
+                message,
+            };
 
-            let module: Table = self.lua.registry_value(&plugin.module).map_err(|e| {
-                PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                }
-            })?;
-
-            let func: Function = module
-                .get(method)
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: format!("Method '{}' not found: {}", method, e),
-                })?;
-
-            // Convert args to Lua
             let lua_args: Vec<LuaValue> = args
                 .iter()
                 .map(|v| value_to_lua(&self.lua, v))
                 .collect::<Result<_, _>>()
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                })?;
+                .map_err(|e| execution_error(e.to_string()))?;
 
-            let result: LuaValue = self.with_deadline(|| {
-                func.call(MultiValue::from_vec(
+            let timeout_ms = plugin.sandbox.timeout_ms;
+            let called = self.guard.run(timeout_ms, None, || {
+                let module: Table = self.lua.registry_value(&plugin.module)?;
+                let func: Function = module.get(method).map_err(|e| {
+                    mlua::Error::external(format!("Method '{method}' not found: {e}"))
+                })?;
+                let result: LuaValue = func.call(MultiValue::from_vec(
                     std::iter::once(LuaValue::Table(module))
                         .chain(lua_args)
                         .collect(),
-                ))
-                .map_err(|e| PluginError::ExecutionError {
-                    name: plugin.name.clone(),
-                    message: e.to_string(),
-                })
-            })?;
-
-            Ok(lua_to_value(result))
+                ))?;
+                Ok(lua_to_value(result))
+            });
+            match called {
+                Guarded::Done(Ok(value)) => value.map_err(|e| execution_error(e.to_string())),
+                Guarded::Done(Err(error)) => Err(execution_error(error.to_string())),
+                Guarded::Interrupted(interrupt) => {
+                    Err(interrupt_error(interrupt, &plugin.name, timeout_ms))
+                }
+            }
         })
     }
 
@@ -567,6 +462,27 @@ impl PluginRuntime for LuaRuntime {
         self.plugins.clear();
         Ok(())
     }
+}
+
+/// Read a hook's returned table with raw access only, so a returned table's
+/// metamethods cannot run plugin code after the guard is gone.
+fn read_outcome(result: &LuaValue) -> HookOutcome {
+    let mut outcome = HookOutcome {
+        prevent_default: false,
+        stop_propagation: false,
+        value: Ok(None),
+    };
+    if let LuaValue::Table(table) = result {
+        let flag = |key: &str| table.raw_get::<LuaValue>(key).is_ok_and(|v| truthy(&v));
+        outcome.prevent_default = flag("prevent_default");
+        outcome.stop_propagation = flag("stop_propagation");
+        if let Ok(value) = table.raw_get::<LuaValue>("value")
+            && !matches!(value, LuaValue::Nil)
+        {
+            outcome.value = lua_to_value(value).map(Some);
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]

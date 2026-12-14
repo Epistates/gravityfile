@@ -3,6 +3,7 @@
 mod config;
 mod hooks;
 pub mod lua;
+mod pathwire;
 mod process;
 mod runtime;
 mod sandbox;

@@ -11,9 +11,11 @@ use crate::types::PluginKind;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginConfig {
     /// Directory where plugins are stored.
+    #[serde(with = "crate::pathwire")]
     pub plugin_dir: PathBuf,
 
     /// Directory for plugin configuration files.
+    #[serde(with = "crate::pathwire")]
     pub config_dir: PathBuf,
 
     /// Whether to enable the plugin system.
@@ -33,6 +35,7 @@ pub struct PluginConfig {
 
     /// Directories the plugin filesystem API may read from (e.g. the scan root).
     /// Empty means the filesystem API denies all reads (the safe default).
+    #[serde(with = "crate::pathwire::vec")]
     pub fs_read_roots: Vec<PathBuf>,
 }
 
