@@ -1361,6 +1361,88 @@ async fn bookmarks_are_written_off_the_ui_thread_one_after_another() {
     assert!(harness.app.error.is_none());
 }
 
+/// Open the settings modal with `scan_on_startup` flipped, as the user would
+/// before pressing the save key. Returns the new value.
+fn edit_scan_on_startup(harness: &mut Harness) -> bool {
+    let edited = !harness.app.user_settings.scan_on_startup;
+    let mut state = super::state::SettingsState::new(harness.app.user_settings.clone());
+    state.settings.scan_on_startup = edited;
+    state.dirty = true;
+    harness.app.settings_state = Some(state);
+    harness.app.mode = AppMode::Settings;
+    edited
+}
+
+#[tokio::test]
+async fn saving_settings_is_queued_with_bookmark_writes_so_the_latest_state_wins() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut harness = Harness::scanned().await;
+    // (bookmarks, scan_on_startup, thread) of each write, in landing order.
+    let written: Arc<Mutex<Vec<(usize, bool, std::thread::ThreadId)>>> = Arc::default();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let blocked = AtomicBool::new(false);
+    let log = Arc::clone(&written);
+    harness.app.settings_writer = Arc::new(move |settings: &UserSettings| {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            gate.lock().unwrap().recv().unwrap();
+        }
+        log.lock().unwrap().push((
+            settings.bookmarks.marks.len(),
+            settings.scan_on_startup,
+            std::thread::current().id(),
+        ));
+        Ok(())
+    });
+    let base = harness.app.user_settings.bookmarks.marks.len();
+    let before = harness.app.user_settings.scan_on_startup;
+    // A bookmark write is stalled on the disk when the settings are saved
+    // and another bookmark is made.
+    harness.app.set_bookmark('1');
+    let edited = edit_scan_on_startup(&mut harness);
+    harness.press_unsettled("s").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    harness.app.set_bookmark('2');
+    assert!(
+        written.lock().unwrap().is_empty(),
+        "nothing is written on the UI thread"
+    );
+
+    release.send(()).unwrap();
+    harness.settle().await;
+    let written = written.lock().unwrap();
+    let writes: Vec<(usize, bool)> = written.iter().map(|(n, on, _)| (*n, *on)).collect();
+    // Each write holds the state when it was queued, in that order, and the
+    // last holds everything: no older snapshot lands after a newer one.
+    assert_eq!(
+        writes,
+        [(base + 1, before), (base + 1, edited), (base + 2, edited)]
+    );
+    assert!(
+        written
+            .iter()
+            .all(|(_, _, thread)| *thread != std::thread::current().id())
+    );
+    assert!(harness.app.error.is_none());
+    assert_eq!(harness.app.user_settings.scan_on_startup, edited);
+}
+
+#[tokio::test]
+async fn a_failed_settings_write_is_reported() {
+    let mut harness = Harness::scanned().await;
+    harness.app.settings_writer =
+        std::sync::Arc::new(|_| Err(std::io::Error::other("disk is full")));
+    let edited = edit_scan_on_startup(&mut harness);
+    harness.press("s").await;
+    let error = harness.app.error.as_ref().expect("the failure is shown");
+    assert!(
+        error.contains("Failed to save settings: disk is full"),
+        "{error}"
+    );
+    assert_eq!(harness.app.user_settings.scan_on_startup, edited);
+}
+
 #[tokio::test]
 async fn a_failed_bookmark_write_is_reported() {
     let mut harness = Harness::scanned().await;

@@ -6,7 +6,7 @@ use crossterm::event::Event;
 
 use super::commands::CommandKeyResult;
 use super::input::{InputResult, InputState};
-use super::state::{AppMode, BookmarkListState, LayoutMode, SettingsState, UserSettings, View};
+use super::state::{AppMode, BookmarkListState, LayoutMode, SettingsState, View};
 use super::{App, bulk_edit, constants, state};
 use crate::event::{KeyAction, MouseAction};
 
@@ -945,7 +945,7 @@ impl App {
         use crossterm::event::{KeyCode, KeyModifiers};
         match (key.code, key.modifiers) {
             (KeyCode::Char('s'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
-                self.save_settings_with(UserSettings::save);
+                self.save_settings();
             }
             _ => {
                 let action = self.keymap.action(key);
