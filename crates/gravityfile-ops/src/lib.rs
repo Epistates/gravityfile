@@ -7,6 +7,7 @@ mod create;
 mod delete;
 mod error;
 mod fs;
+mod metadata;
 mod progress;
 mod rename;
 mod transfer;

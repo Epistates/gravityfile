@@ -49,6 +49,10 @@ pub(crate) struct Transfer<'a> {
     omitted_errors: usize,
     /// First destination path for each multiply-linked source inode.
     links: HashMap<(u64, u64), PathBuf>,
+    /// Device of the staging directory, once known.
+    destination_device: Option<u64>,
+    /// Source devices already found unable to clone into the destination's.
+    no_reflink: HashSet<u64>,
 }
 
 impl<'a> Transfer<'a> {
@@ -60,6 +64,8 @@ impl<'a> Transfer<'a> {
             errors: Vec::new(),
             omitted_errors: 0,
             links: HashMap::new(),
+            destination_device: None,
+            no_reflink: HashSet::new(),
         }
     }
 
@@ -101,6 +107,10 @@ impl<'a> Transfer<'a> {
     ) -> io::Result<()> {
         let staging = staging_dir(destination, ".gravityfile-copy-")?;
         let payload = staging.path().join("payload");
+        self.destination_device = fs::metadata(staging.path())
+            .ok()
+            .and_then(|metadata| identity(&metadata))
+            .map(|(device, _)| device);
         self.copy_entry(source, &payload)?;
         self.check()?;
         let warning = publish(&payload, destination, replace).map_err(|error| match error {
@@ -142,11 +152,22 @@ impl<'a> Transfer<'a> {
     fn copy_symlink(&mut self, source: &Path, destination: &Path) -> io::Result<()> {
         let target = fs::read_link(source)?;
         crate::fs::symlink(&target, source, destination)?;
+        if self.preserve.xattrs {
+            self.copy_attributes(source, destination);
+        }
         if self.preserve.times {
             let metadata = fs::symlink_metadata(source)?;
             crate::fs::set_symlink_times(destination, &metadata)?;
         }
         Ok(())
+    }
+
+    /// Copy extended attributes, recording each failure so a move keeps its
+    /// source rather than deleting the only copy of them.
+    fn copy_attributes(&mut self, source: &Path, destination: &Path) {
+        for failure in crate::metadata::copy_xattrs(source, destination) {
+            self.record(destination, failure);
+        }
     }
 
     fn copy_tree(&mut self, source: &Path, destination: &Path) -> io::Result<()> {
@@ -243,10 +264,11 @@ impl<'a> Transfer<'a> {
         for (source_dir, directory, metadata) in finished.into_iter().rev() {
             self.check()?;
             if self.preserve.xattrs {
-                copy_xattrs(&source_dir, &directory);
+                self.copy_attributes(&source_dir, &directory);
             }
             if self.preserve.times {
                 let _ = crate::fs::set_times(&directory, &metadata);
+                self.copy_platform_attributes(&metadata, &directory);
             }
             if let Err(error) = fs::set_permissions(&directory, metadata.permissions()) {
                 self.record(&directory, format!("cannot restore permissions: {error}"));
@@ -264,6 +286,9 @@ impl<'a> Transfer<'a> {
         if let Some(key) = identity(metadata).filter(|_| link_count(metadata) > 1) {
             if let Some(first) = self.links.get(&key) {
                 if fs::hard_link(first, destination).is_ok() {
+                    // The names count toward the total even though the data
+                    // is stored once.
+                    self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
                     return Ok(());
                 }
             } else {
@@ -271,21 +296,48 @@ impl<'a> Transfer<'a> {
             }
         }
 
-        // Copy-on-write clone: instant on APFS, Btrfs, XFS, ReFS. The
-        // destination lives in private staging, so cleanup after a failed
-        // attempt cannot touch anything else.
-        if metadata.len() > 0 && reflink_copy::reflink(source, destination).is_ok() {
-            self.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
-            self.finish_file(source, destination, metadata, cfg!(target_vendor = "apple"))?;
-            return Ok(());
-        }
-        let _ = fs::remove_file(destination);
-
         let mut input = open_regular(source)?;
         let opened = input.metadata()?;
         if !unchanged_file(metadata, &opened) {
             return Err(io::Error::other("file changed while opening"));
         }
+
+        // Copy-on-write clone: instant on APFS, Btrfs, XFS, ReFS. Cloning
+        // from the descriptor just checked keeps the safety of the byte copy
+        // below. The destination lives in private staging, so cleanup after
+        // a failed attempt cannot touch anything else.
+        let device = identity(&opened).map(|(device, _)| device);
+        if opened.len() > 0 && !device.is_some_and(|device| self.no_reflink.contains(&device)) {
+            match reflink_copy::reflink_file_to_path(&input, destination) {
+                Ok(()) => {
+                    if !unchanged_file(&opened, &input.metadata()?) {
+                        let _ = fs::remove_file(destination);
+                        return Err(io::Error::other("file changed while copying"));
+                    }
+                    self.bytes.fetch_add(opened.len(), Ordering::Relaxed);
+                    return self.finish_file(
+                        source,
+                        destination,
+                        &opened,
+                        cfg!(target_vendor = "apple"),
+                    );
+                }
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        let _ = fs::remove_file(destination);
+                    }
+                    // Remember, so a filesystem without cloning (ext4, NTFS,
+                    // exFAT) costs one failed attempt, not one per file.
+                    if let Some(device) = device
+                        && self.destination_device.is_some()
+                        && is_reflink_unsupported(&error)
+                    {
+                        self.no_reflink.insert(device);
+                    }
+                }
+            }
+        }
+
         let mut output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -294,25 +346,39 @@ impl<'a> Transfer<'a> {
         if !unchanged_file(&opened, &input.metadata()?) {
             return Err(io::Error::other("file changed while copying"));
         }
+        // Attributes first: setting one needs write access, which the
+        // restored mode may take away.
+        if self.preserve.xattrs {
+            self.copy_attributes(source, destination);
+        }
         output.set_permissions(opened.permissions())?;
         drop(output);
-        self.finish_file(source, destination, &opened, false)
+        self.finish_file(source, destination, &opened, true)
     }
 
+    /// Final metadata for a copied file. `attributes_done` skips the extended
+    /// attributes a clone or an earlier step already carried over.
     fn finish_file(
-        &self,
+        &mut self,
         source: &Path,
         destination: &Path,
         metadata: &fs::Metadata,
-        metadata_cloned: bool,
+        attributes_done: bool,
     ) -> io::Result<()> {
-        if self.preserve.xattrs && !metadata_cloned {
-            copy_xattrs(source, destination);
+        if self.preserve.xattrs && !attributes_done {
+            self.copy_attributes(source, destination);
         }
         if self.preserve.times {
             crate::fs::set_times(destination, metadata)?;
+            self.copy_platform_attributes(metadata, destination);
         }
         Ok(())
+    }
+
+    fn copy_platform_attributes(&mut self, source: &fs::Metadata, destination: &Path) {
+        for failure in crate::metadata::copy_platform_metadata(source, destination) {
+            self.record(destination, failure);
+        }
     }
 
     /// Copy exactly `length` bytes in cancellable chunks.
@@ -504,24 +570,25 @@ fn link_count(_metadata: &fs::Metadata) -> u64 {
     1
 }
 
-/// Best-effort extended attribute copy (Finder tags, quarantine, SELinux
-/// labels...). Filesystems without xattr support are silently skipped.
-#[cfg(unix)]
-fn copy_xattrs(source: &Path, destination: &Path) {
-    let Ok(names) = xattr::list(source) else {
-        return;
-    };
-    for name in names {
-        if let Ok(Some(value)) = xattr::get(source, &name)
-            && let Err(error) = xattr::set(destination, &name, &value)
-        {
-            tracing::debug!(path = %destination.display(), ?name, %error, "xattr not copied");
-        }
+/// Whether a failed clone says the filesystem pair cannot clone at all, as
+/// opposed to a problem with this one file.
+fn is_reflink_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if [libc::EOPNOTSUPP, libc::ENOTSUP, libc::EXDEV, libc::ENOTTY, libc::EINVAL, libc::ENOSYS]
+                .contains(&code)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
-
-#[cfg(not(unix))]
-fn copy_xattrs(_source: &Path, _destination: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -714,5 +781,90 @@ mod tests {
         assert!(move_replacing(&missing, &destination, ReplacePolicy::Permanent).is_err());
         assert_eq!(fs::read_to_string(&destination).unwrap(), "old");
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extended_attributes_follow_files_directories_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, "").unwrap();
+        if xattr::set(&probe, "user.gravityfile.tag", b"1").is_err() {
+            return;
+        }
+        let source = dir.path().join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), "x").unwrap();
+        for path in [source.clone(), source.join("file")] {
+            xattr::set(&path, "user.gravityfile.tag", b"red").unwrap();
+        }
+        fs::set_permissions(source.join("file"), fs::Permissions::from_mode(0o444)).unwrap();
+        let destination = dir.path().join("dst");
+        let (result, errors, _) = run(&source, &destination);
+        result.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        for path in [destination.clone(), destination.join("file")] {
+            assert_eq!(
+                xattr::get(&path, "user.gravityfile.tag").unwrap(),
+                Some(b"red".to_vec()),
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::metadata(destination.join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_names_all_count_toward_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a"), vec![1u8; 1000]).unwrap();
+        fs::hard_link(source.join("a"), source.join("b")).unwrap();
+        let (result, errors, bytes) = run(&source, &dir.path().join("dst"));
+        result.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bytes, 2000, "progress must reach the total of both names");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_of_a_tree_with_read_only_directories_leaves_no_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        let locked = source.join("locked/deeper");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("big"), vec![0u8; 4096]).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+        // The destination is taken, so the finished copy cannot be published.
+        let destination = dir.path().join("dst");
+        fs::write(&destination, "in the way").unwrap();
+        let (result, _, _) = run(&source, &destination);
+        fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gravityfile-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leaked: {leftovers:?}");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "in the way");
     }
 }
