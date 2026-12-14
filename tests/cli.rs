@@ -423,6 +423,24 @@ fn printing_commands_treat_a_closed_stdout_as_success() {
 }
 
 #[test]
+fn the_explorer_refuses_to_run_without_a_terminal() {
+    use std::process::Stdio;
+    let directory = tempfile::tempdir().unwrap();
+    let output = grav()
+        .arg(directory.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    // Nothing for a terminal: no mode switches, no escape sequences.
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: the explorer needs a terminal; try `grav scan` for a report\n"
+    );
+}
+
+#[test]
 fn strict_mode_does_not_report_success_when_stdout_is_closed() {
     use std::process::Stdio;
     let directory = tempfile::tempdir().unwrap();

@@ -27,7 +27,7 @@ mod terminal;
 mod tree_json;
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -240,6 +240,11 @@ fn explore(
         dunce::canonicalize(&requested)
             .wrap_err_with(|| format!("cannot open {}", escape_filename(requested.as_os_str())))?
     };
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(eyre!(
+            "the explorer needs a terminal; try `grav scan` for a report"
+        ));
+    }
     // Without --scan, the saved setting decides.
     if scan {
         config = config.with_scan_on_startup(true);
