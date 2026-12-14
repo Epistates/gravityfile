@@ -126,9 +126,12 @@ pub fn append(file: &Path, record: &Record) -> std::io::Result<()> {
 fn lock(file: &Path) -> Option<std::fs::File> {
     let mut name = file.as_os_str().to_owned();
     name.push(".lock");
+    // Windows refuses to lock a file opened for append alone, so it is opened
+    // for reading too.
     let lock = std::fs::OpenOptions::new()
-        .create(true)
+        .read(true)
         .append(true)
+        .create(true)
         .open(name)
         .ok()?;
     lock.lock().ok()?;
@@ -269,6 +272,28 @@ mod tests {
     }
 
     #[test]
+    fn the_history_lock_is_taken_and_excludes_another_holder() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("history.jsonl");
+        // Windows cannot lock a file opened for append alone; without a lock
+        // the history is written unprotected, so it must be held here.
+        let held = lock(&file).expect("the history lock can be taken");
+        let mut name = file.as_os_str().to_owned();
+        name.push(".lock");
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(name)
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().expect("free once released");
+    }
+
+    #[test]
     fn concurrent_appends_survive_trimming_and_a_failed_trim_is_not_an_error() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("history.jsonl");
@@ -283,10 +308,12 @@ mod tests {
         // race appends; every writer's newest record must still be there.
         let writers = 8u64;
         let per_writer = 200u64;
+        let start = std::sync::Barrier::new(writers as usize);
         std::thread::scope(|scope| {
             for writer in 0..writers {
-                let (file, top) = (&file, &top);
+                let (file, top, start) = (&file, &top, &start);
                 scope.spawn(move || {
+                    start.wait();
                     for n in 0..per_writer {
                         let mut record = record("/home", writer * 1_000 + n, writer, top);
                         record.files = n;
@@ -295,14 +322,30 @@ mod tests {
                 });
             }
         });
+        // What a trim promises is not that a writer's newest record stays: it
+        // keeps the newer half of the file, so a writer that finishes early
+        // can lose every record to the later ones. What it must never do is
+        // lose, tear or reorder an append made meanwhile. So: every line is a
+        // whole record, and each writer's survivors are an unbroken run, in
+        // order, up to its newest.
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines = text.lines().count();
         let records = read(&file, None).unwrap();
+        assert!(!records.is_empty());
+        assert_eq!(records.len(), lines, "a line is torn or unreadable");
         for writer in 0..writers {
-            assert!(
-                records
-                    .iter()
-                    .any(|record| record.size == writer && record.files == per_writer - 1),
-                "writer {writer}'s newest record was lost to a trim"
-            );
+            let kept: Vec<u64> = records
+                .iter()
+                .filter(|record| record.size == writer)
+                .map(|record| record.files)
+                .collect();
+            if let Some(&last) = kept.last() {
+                assert_eq!(last, per_writer - 1, "writer {writer}'s newest was lost");
+                assert!(
+                    kept.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                    "writer {writer}'s records have a gap or are out of order: {kept:?}"
+                );
+            }
         }
         assert!(std::fs::metadata(&file).unwrap().len() <= MAX_BYTES);
         let leftovers: Vec<_> = std::fs::read_dir(directory.path())

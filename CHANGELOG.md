@@ -33,6 +33,10 @@ behaviour changes before upgrading.
 
 ### Fixed
 
+- On Windows the scan history was written with no lock. Its lock file was
+  opened for append alone, which Windows refuses to lock, so a trim could
+  lose a record appended meanwhile. The lock file is now opened for reading
+  too, and a test holds the lock.
 - Switching between disk usage and apparent sizes (`b`) while a directory listing or
   cached-scan copy was loading could show that directory in the old measure.
   The listing is now brought to the current measure when it arrives.
