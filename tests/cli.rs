@@ -656,19 +656,49 @@ fn shell_wrappers_pass_every_command_through() {
         assert!(!stderr.contains("unexpected argument"), "{shell}: {stderr}");
         assert!(
             stdout.trim_end().ends_with(&*work.path().to_string_lossy())
-                || stdout.trim_end().ends_with(
-                    &*work
-                        .path()
-                        .canonicalize()
-                        .unwrap()
-                        .to_string_lossy()
-                ),
+                || stdout
+                    .trim_end()
+                    .ends_with(&*work.path().canonicalize().unwrap().to_string_lossy()),
             "{shell}: the working directory moved\n{stdout}"
         );
         // The wrapper's handoff file is removed again.
         assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0, "{shell}");
     }
     assert!(qualified > 0, "no shell to test with");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_replaces_a_file_without_changing_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("file"), b"data").unwrap();
+    let destination = fixture.path().join("shared.json");
+    std::fs::write(&destination, b"old").unwrap();
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let export = |destination: &std::path::Path| {
+        let output = run(&[
+            "export",
+            tree.to_str().unwrap(),
+            "-o",
+            destination.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    export(&destination);
+    assert_eq!(mode(&destination), 0o644);
+    assert!(
+        std::fs::read_to_string(&destination)
+            .unwrap()
+            .contains("schema_version")
+    );
+    let fresh = fixture.path().join("private.json");
+    export(&fresh);
+    assert_eq!(mode(&fresh), 0o600);
 }
 
 #[test]

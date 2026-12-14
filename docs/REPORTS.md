@@ -147,6 +147,11 @@ file survives any failure up to that rename. A symlink at `FILE` is replaced,
 not followed. On Unix the containing directory is synced afterwards; if that
 fails the error says the export was published but durability is uncertain.
 
+A new export file is readable by its owner alone (mode 0600), because file
+names can be private. Replacing an existing regular file keeps that file's
+permission bits (setuid, setgid and sticky bits excepted), so a shared export
+stays shared; `chmod` a new file to share it.
+
 `--max-entries N` fails the command before any output if the scan reaches more
 than `N` entries below the root, and leaves an existing export untouched. It
 bounds the scanner's work, not total memory.

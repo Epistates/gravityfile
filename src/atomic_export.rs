@@ -1,4 +1,5 @@
-//! Private export staging. Unix operations remain relative to one open parent.
+//! Private export staging: the file is created readable by its owner alone and
+//! takes the permissions of the file it replaces only when it is published. Unix operations remain relative to one open parent.
 //! This does not protect against writers who can replace entries inside that
 //! directory, nor constrain ancestor resolution when the parent is first opened.
 
@@ -89,8 +90,25 @@ impl StagedExport {
             .staging_name
             .as_ref()
             .ok_or_else(|| io::Error::other("export already published"))?;
+        self.inherit_permissions()?;
         rustix::fs::renameat(&self.parent, name, &self.parent, &self.output_name)?;
         self.staging_name = None;
+        Ok(())
+    }
+
+    /// Give the staged file the permission bits of the regular file it is about
+    /// to replace, so that re-exporting to a shared file keeps it shared. A new
+    /// file, or a replaced symlink or special file, stays private.
+    fn inherit_permissions(&self) -> io::Result<()> {
+        use rustix::fs::{AtFlags, FileType, Mode, fchmod, statat};
+        match statat(&self.parent, &self.output_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(previous) if FileType::from_raw_mode(previous.st_mode) == FileType::RegularFile => {
+                // Setuid, setgid and sticky bits are not carried over.
+                fchmod(&self.file, Mode::from_raw_mode(previous.st_mode & 0o777))?;
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
@@ -144,5 +162,78 @@ impl StagedExport {
 
     pub(crate) fn sync_parent(&self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn publish(path: &Path) {
+        let mut staged = StagedExport::new(path).unwrap();
+        // Until it is published the file stays private, whatever it replaces.
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|entry| entry.to_string_lossy().contains(".gravityfile-export-"))
+                .map(|entry| mode(&entry))
+                .collect::<Vec<_>>(),
+            [0o600]
+        );
+        staged.file_mut().write_all(b"new").unwrap();
+        staged.persist().unwrap();
+    }
+
+    #[test]
+    fn new_exports_are_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("export.json");
+        publish(&path);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        for old in [0o644, 0o664, 0o640, 0o400, 0o755] {
+            let path = directory.path().join(format!("export-{old:o}.json"));
+            std::fs::write(&path, b"old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(old)).unwrap();
+            publish(&path);
+            assert_eq!(mode(&path), old, "{old:o}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn special_bits_and_symlink_targets_are_not_inherited() {
+        let directory = tempfile::tempdir().unwrap();
+        let sticky = directory.path().join("sticky.json");
+        std::fs::write(&sticky, b"old").unwrap();
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        publish(&sticky);
+        assert_eq!(mode(&sticky), 0o755);
+
+        let target = directory.path().join("target.json");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let link = directory.path().join("link.json");
+        symlink(&target, &link).unwrap();
+        publish(&link);
+        assert_eq!(mode(&link), 0o600);
+        assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        assert_eq!(mode(&target), 0o666);
     }
 }
