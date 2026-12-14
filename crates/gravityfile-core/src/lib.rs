@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod bounded;
 mod config;
 mod error;
 pub mod history;
@@ -11,6 +12,7 @@ pub mod time_serde;
 mod tree;
 pub mod units;
 
+pub use bounded::NodeBudget;
 pub use config::{ScanConfig, ScanConfigBuilder};
 pub use error::{ScanError, ScanWarning, WarningKind};
 pub use node::{ContentHash, FileNode, GitStatus, InodeInfo, NodeKind, Timestamps};

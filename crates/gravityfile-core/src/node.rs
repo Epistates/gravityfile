@@ -270,20 +270,20 @@ fn serialize_children<S: serde::Serializer>(
 /// leaving zero, which would zero every size when the tree is re-measured as
 /// apparent lengths.
 #[derive(Deserialize)]
-struct StoredFileNode {
-    name: CompactString,
+pub(crate) struct StoredFileNode {
+    pub(crate) name: CompactString,
     #[serde(default)]
-    native_name: Option<Box<std::ffi::OsString>>,
-    kind: NodeKind,
-    size: u64,
+    pub(crate) native_name: Option<Box<std::ffi::OsString>>,
+    pub(crate) kind: NodeKind,
+    pub(crate) size: u64,
     #[serde(default)]
-    len: Option<u64>,
-    blocks: u64,
-    timestamps: Timestamps,
-    inode: Option<InodeInfo>,
+    pub(crate) len: Option<u64>,
+    pub(crate) blocks: u64,
+    pub(crate) timestamps: Timestamps,
+    pub(crate) inode: Option<InodeInfo>,
     #[serde(default)]
-    git_status: Option<GitStatus>,
-    children: Vec<FileNode>,
+    pub(crate) git_status: Option<GitStatus>,
+    pub(crate) children: Vec<FileNode>,
 }
 
 impl From<StoredFileNode> for FileNode {
