@@ -103,18 +103,16 @@ impl<'a> Transfer<'a> {
         let payload = staging.path().join("payload");
         self.copy_entry(source, &payload)?;
         self.check()?;
-        if let Some(policy) = replace
-            && fs::symlink_metadata(destination).is_ok()
-        {
-            dispose(destination, policy)?;
-        }
-        rename_noreplace(&payload, destination).map_err(|error| match error {
+        let warning = publish(&payload, destination, replace).map_err(|error| match error {
             RenameError::DestinationExists => io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("'{}' appeared while copying", destination.display()),
             ),
             other => other.into(),
         })?;
+        if let Some(warning) = warning {
+            self.record(destination, warning);
+        }
         if let Err(error) = staging.close() {
             tracing::warn!(%error, "copy published; staging cleanup incomplete");
         }
@@ -365,7 +363,7 @@ impl<'a> Transfer<'a> {
     }
 }
 
-/// Dispose of an existing destination before replacing it.
+/// Dispose of an existing item the user chose to overwrite.
 pub(crate) fn dispose(path: &Path, policy: ReplacePolicy) -> io::Result<()> {
     match policy {
         ReplacePolicy::Trash => crate::delete::trash_context()
@@ -375,7 +373,95 @@ pub(crate) fn dispose(path: &Path, policy: ReplacePolicy) -> io::Result<()> {
                     "could not move the existing item to the Trash ({error}); it was left in place"
                 ))
             }),
-        ReplacePolicy::Permanent => crate::fs::remove_path(path),
+        ReplacePolicy::Permanent => crate::fs::remove_path_forced(path),
+    }
+}
+
+/// Put the complete item `new` at `destination` without clobbering anything
+/// unless `replace` says to, and without ever being left with neither item.
+///
+/// Replacing under [`ReplacePolicy::Permanent`] sets the old item aside,
+/// renames the new one in, and only then deletes the old one; if the rename
+/// fails the old item is put back. Under [`ReplacePolicy::Trash`] the old item
+/// is trashed first (so the system records its real path), then the new one is
+/// renamed in; the old item stays recoverable if that fails.
+///
+/// `Ok(Some(message))` means the item was published but cleanup left
+/// something behind.
+pub(crate) fn publish(
+    new: &Path,
+    destination: &Path,
+    replace: Option<ReplacePolicy>,
+) -> Result<Option<String>, RenameError> {
+    let Some(policy) = replace.filter(|_| fs::symlink_metadata(destination).is_ok()) else {
+        return rename_noreplace(new, destination).map(|()| None);
+    };
+    match policy {
+        ReplacePolicy::Trash => {
+            dispose(destination, policy).map_err(RenameError::Io)?;
+            rename_noreplace(new, destination).map_err(|error| match error {
+                RenameError::Io(error) => RenameError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{error}; the item that was being replaced is in the Trash"),
+                )),
+                other => other,
+            })?;
+            Ok(None)
+        }
+        ReplacePolicy::Permanent => {
+            let aside =
+                staging_dir(destination, ".gravityfile-replaced-").map_err(RenameError::Io)?;
+            let old = aside.path().join("old");
+            fs::rename(destination, &old).map_err(RenameError::Io)?;
+            if let Err(error) = rename_noreplace(new, destination) {
+                if let Err(restore) = fs::rename(&old, destination) {
+                    let kept = aside.keep();
+                    return Err(RenameError::Io(io::Error::other(format!(
+                        "{error}; the previous item could not be put back ({restore}) and is at '{}'",
+                        kept.join("old").display()
+                    ))));
+                }
+                return Err(error);
+            }
+            Ok(aside
+                .close()
+                .err()
+                .map(|error| format!("the replaced item could not be fully removed: {error}")))
+        }
+    }
+}
+
+/// Rename `source` over the existing `destination` on the same filesystem,
+/// under the replacement rules of [`publish`]. A source that cannot be
+/// renamed (another filesystem, permissions) leaves both items untouched.
+pub(crate) fn move_replacing(
+    source: &Path,
+    destination: &Path,
+    policy: ReplacePolicy,
+) -> Result<Option<String>, RenameError> {
+    match policy {
+        ReplacePolicy::Permanent => publish(source, destination, Some(policy)),
+        ReplacePolicy::Trash => {
+            // Prove the source can move before anything is trashed, and keep
+            // it out of harm's way meanwhile.
+            let staging =
+                staging_dir(destination, ".gravityfile-move-").map_err(RenameError::Io)?;
+            let staged = staging.path().join("payload");
+            rename_noreplace(source, &staged)?;
+            match publish(&staged, destination, Some(policy)) {
+                Ok(warning) => Ok(warning),
+                Err(error) => {
+                    if let Err(restore) = rename_noreplace(&staged, source) {
+                        let kept = staging.keep();
+                        return Err(RenameError::Io(io::Error::other(format!(
+                            "{error}; the source could not be put back ({restore}) and is at '{}'",
+                            kept.join("payload").display()
+                        ))));
+                    }
+                    Err(error)
+                }
+            }
+        }
     }
 }
 
@@ -586,5 +672,47 @@ mod tests {
             .copy_staged(&source, &destination, Some(ReplacePolicy::Permanent))
             .unwrap();
         assert_eq!(fs::read_to_string(&destination).unwrap(), "new");
+    }
+
+    #[test]
+    fn failed_replacement_puts_the_old_item_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("old");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep"), "precious").unwrap();
+        let missing = dir.path().join("missing");
+        assert!(publish(&missing, &destination, Some(ReplacePolicy::Permanent)).is_err());
+        assert_eq!(
+            fs::read_to_string(destination.join("keep")).unwrap(),
+            "precious"
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replacement_swaps_in_the_new_item_and_removes_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, destination) = (dir.path().join("new"), dir.path().join("old"));
+        fs::write(&new, "new").unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("file"), "old").unwrap();
+        assert_eq!(
+            publish(&new, &destination, Some(ReplacePolicy::Permanent)).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "new");
+        assert!(!new.exists());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn move_replacing_failure_keeps_source_and_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("old");
+        fs::write(&destination, "old").unwrap();
+        let missing = dir.path().join("missing");
+        assert!(move_replacing(&missing, &destination, ReplacePolicy::Permanent).is_err());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "old");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

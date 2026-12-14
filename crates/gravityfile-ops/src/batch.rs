@@ -13,9 +13,12 @@ use crate::conflict::{
     Conflict, ConflictKind, ConflictRequest, ConflictResolution, auto_rename_path,
     request_resolution,
 };
-use crate::fs::{RenameError, is_within_directory, remove_path, rename_noreplace, same_object};
+use crate::fs::{
+    RenameError, canonicalize_lenient, is_within_directory, remove_path_forced, rename_noreplace,
+    same_object,
+};
 use crate::progress::{OperationComplete, OperationProgress, OperationType, publish_progress};
-use crate::transfer::{Preserve, ReplacePolicy, Transfer, dispose};
+use crate::transfer::{Preserve, ReplacePolicy, Transfer, move_replacing};
 use crate::{OPERATION_CHANNEL_SIZE, OperationError};
 
 /// How often live byte counts are published while an item is transferring.
@@ -167,8 +170,13 @@ struct Batch {
 
 enum Plan {
     Skip,
+    /// Already counted and reported as a failure.
+    Failed,
     Abort,
-    Publish { destination: PathBuf, replace: bool },
+    Publish {
+        destination: PathBuf,
+        replace: bool,
+    },
 }
 
 impl Batch {
@@ -199,12 +207,14 @@ impl Batch {
             self.failed = sources.len();
             return self.finish(false).await;
         }
-        for source in sources {
+        for (index, source) in sources.iter().enumerate() {
             if self.token.is_cancelled() {
                 break;
             }
-            match self.plan(&source, &destination).await {
+            let source = source.clone();
+            match self.plan(&source, &destination, &sources[index..]).await {
                 Plan::Skip => self.skipped += 1,
+                Plan::Failed => {}
                 Plan::Abort => return self.finish(true).await,
                 Plan::Publish {
                     destination,
@@ -264,10 +274,12 @@ impl Batch {
         Ok(())
     }
 
-    async fn plan(&mut self, source: &Path, destination_dir: &Path) -> Plan {
+    /// Decide what to do with `source`; `pending` is `source` and every source
+    /// after it in the batch.
+    async fn plan(&mut self, source: &Path, destination_dir: &Path, pending: &[PathBuf]) -> Plan {
         let Some(name) = source.file_name() else {
             self.fail(source, "path has no file name");
-            return Plan::Skip;
+            return Plan::Failed;
         };
         let destination = destination_dir.join(name);
         if source == destination || same_object(source, &destination) {
@@ -308,10 +320,41 @@ impl Batch {
         };
         match answer.to_single() {
             ConflictResolution::Abort => Plan::Abort,
-            ConflictResolution::Overwrite => Plan::Publish {
-                destination,
-                replace: true,
-            },
+            ConflictResolution::Overwrite => {
+                if let Some(inside) = pending
+                    .iter()
+                    .find(|pending| is_inside_existing_directory(pending, &destination))
+                {
+                    let message = if inside == source {
+                        format!(
+                            "cannot replace '{}': the item being {} is inside it",
+                            destination.display(),
+                            if self.kind == Kind::Copy {
+                                "copied"
+                            } else {
+                                "moved"
+                            },
+                        )
+                    } else {
+                        format!(
+                            "cannot replace '{}': it contains '{}', which is still to be {}",
+                            destination.display(),
+                            inside.display(),
+                            if self.kind == Kind::Copy {
+                                "copied"
+                            } else {
+                                "moved"
+                            },
+                        )
+                    };
+                    self.fail(source, message);
+                    return Plan::Failed;
+                }
+                Plan::Publish {
+                    destination,
+                    replace: true,
+                }
+            }
             ConflictResolution::AutoRename => Plan::Publish {
                 destination: auto_rename_path(&destination),
                 replace: false,
@@ -447,14 +490,23 @@ fn transfer_item(
     let replace = replace.then_some(options.replace_policy);
 
     if kind == Kind::Move {
-        if let Some(policy) = replace
-            && fs::symlink_metadata(destination).is_ok()
-            && !moves_across_devices(source, destination)
-        {
-            dispose(destination, policy).map_err(|e| error(e.to_string()))?;
-        }
-        match rename_noreplace(source, destination) {
-            Ok(()) => return Ok(ItemOutcome { errors: Vec::new() }),
+        let result = match replace {
+            Some(policy)
+                if fs::symlink_metadata(destination).is_ok()
+                    && !moves_across_devices(source, destination) =>
+            {
+                move_replacing(source, destination, policy)
+            }
+            _ => rename_noreplace(source, destination).map(|()| None),
+        };
+        match result {
+            Ok(warning) => {
+                let errors = warning
+                    .map(|warning| OperationError::new(destination.to_path_buf(), warning))
+                    .into_iter()
+                    .collect();
+                return Ok(ItemOutcome { errors });
+            }
             Err(RenameError::CrossDevice) => {}
             Err(RenameError::DestinationExists) => {
                 return Err(error(format!("'{}' already exists", destination.display())));
@@ -476,7 +528,7 @@ fn transfer_item(
             ));
             return Ok(ItemOutcome { errors });
         }
-        remove_path(source).map_err(|e| {
+        remove_path_forced(source).map_err(|e| {
             error(format!(
                 "copied to '{}', but removing the source failed: {e}",
                 destination.display()
@@ -484,6 +536,25 @@ fn transfer_item(
         })?;
     }
     Ok(ItemOutcome { errors })
+}
+
+/// Whether `item` lies inside the existing real directory `directory`
+/// (symlinked ancestors resolved; `item` itself is judged as a link, not as
+/// what it points to). Replacing such a directory would destroy `item`.
+fn is_inside_existing_directory(item: &Path, directory: &Path) -> bool {
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    let Some(name) = item.file_name() else {
+        return false;
+    };
+    match (
+        canonicalize_lenient(crate::fs::parent_or_current(item)),
+        canonicalize_lenient(directory),
+    ) {
+        (Some(parent), Some(directory)) => parent.join(name).starts_with(directory),
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
