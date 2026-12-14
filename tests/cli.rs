@@ -808,6 +808,27 @@ fn documented_flags_exist() {
     }
 }
 
+/// Every published crate carries the licence texts, which `cargo package` only
+/// includes when they sit in the crate's own directory.
+#[test]
+fn every_crate_carries_the_workspace_licences() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut crates = 0;
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let directory = entry.unwrap().path();
+        crates += 1;
+        for name in ["LICENSE-MIT", "LICENSE-APACHE"] {
+            assert_eq!(
+                std::fs::read(directory.join(name)).unwrap_or_default(),
+                std::fs::read(root.join(name)).unwrap(),
+                "{} differs from the workspace {name}",
+                directory.display()
+            );
+        }
+    }
+    assert!(crates >= 6);
+}
+
 #[test]
 fn logging_is_opt_in() {
     let fixture = tempfile::tempdir().unwrap();
