@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     /// A minimal runtime whose async hook sleeps for a configurable delay,
-    /// letting us exercise the Tower dispatch timeout budget deterministically.
+    /// letting us exercise the dispatch time budget deterministically.
     #[derive(Default)]
     struct SleepRuntime {
         delay: Duration,
