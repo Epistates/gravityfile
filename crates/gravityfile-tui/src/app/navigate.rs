@@ -5,10 +5,11 @@
 //! history, every layout's selection and the state derived from the view in
 //! step, so no caller has to remember which caches to refresh.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gravityfile_core::FileNode;
+use gravityfile_core::{FileNode, FileTree};
 
 use super::state::{
     AppMode, Arrival, LayoutMode, Listed, ListingFor, PendingReach, ReachStage, Resolved, View,
@@ -40,6 +41,22 @@ impl SelectionMemo {
             }
         }
         self
+    }
+}
+
+/// Replace each directory in `node`'s children that has a finished scan in
+/// `cache` with that scan, so its sizes and contents show at once.
+fn merge_cached_scans(
+    cache: &HashMap<PathBuf, Arc<FileTree>>,
+    node: &mut FileNode,
+    node_path: &Path,
+) {
+    for child in &mut node.children {
+        if child.is_dir()
+            && let Some(cached) = cache.get(&node_path.join(child.file_name()))
+        {
+            *child = cached.root.clone();
+        }
     }
 }
 
@@ -542,9 +559,7 @@ impl App {
         };
         self.needs_redraw = true;
         match listing {
-            Ok(mut listing) => {
-                let root = listing.root_path.clone();
-                self.merge_cached_scans_into_tree(&mut listing.root, &root);
+            Ok(listing) => {
                 let root = self.replace_tree(Arc::new(*listing), false, scan);
                 self.arrive(root, then);
             }
@@ -670,9 +685,29 @@ impl App {
         }
         let settings = self.user_settings.clone();
         let apparent = self.apparent_size;
+        // Cached scans replace the listing's directories with copies of the
+        // scanned subtrees, which is as slow as the tree is big: done here,
+        // on the blocking pool, rather than when the listing arrives.
+        let mut cache = (purpose != ListingFor::Children)
+            .then(|| self.scanned_cache.clone())
+            .flatten();
+        // Replacing the tree keeps a finished scan of it, which the new
+        // listing shows if it lists the directory that holds it.
+        if matches!(purpose, ListingFor::Reach(_))
+            && self.has_full_scan
+            && let (Some(cache), Some(tree)) = (&mut cache, &self.tree)
+        {
+            cache.insert(tree.root_path.clone(), Arc::clone(tree));
+        }
         let list = move || {
             let result = quick_list_with_settings(&dir, &settings, apparent)
-                .map(Box::new)
+                .map(|mut listing| {
+                    if let Some(cache) = &cache {
+                        let root = listing.root_path.clone();
+                        merge_cached_scans(cache, &mut listing.root, &root);
+                    }
+                    Box::new(listing)
+                })
                 .map_err(|error| format!("Cannot list {}: {error}", dir.display()));
             Listed {
                 dir,
@@ -738,7 +773,6 @@ impl App {
                         && tree.root_path.parent() == Some(listed.dir.as_path())
                 });
                 if current {
-                    self.merge_cached_scans_into_tree(&mut listing.root, &listed.dir);
                     self.cached_parent_tree = Some(listing);
                     self.needs_redraw = true;
                 }
@@ -764,27 +798,6 @@ impl App {
                 .find(|child| child.file_name() == name)?;
         }
         Some(found)
-    }
-
-    /// Merge cached scan data into a tree node's children.
-    /// For each child directory in the node, if we have cached scan data,
-    /// replace the placeholder child with the fully scanned version.
-    pub(super) fn merge_cached_scans_into_tree(
-        &self,
-        node: &mut gravityfile_core::FileNode,
-        node_path: &Path,
-    ) {
-        for child in &mut node.children {
-            if child.is_dir() {
-                let child_path = node_path.join(child.file_name());
-                if let Some(cached_tree) =
-                    self.scanned_cache.as_ref().and_then(|c| c.get(&child_path))
-                {
-                    // Replace this child with the cached scan data
-                    *child = cached_tree.root.clone();
-                }
-            }
-        }
     }
 
     /// Update the cached parent tree for Miller columns display.

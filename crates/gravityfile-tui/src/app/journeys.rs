@@ -1326,6 +1326,28 @@ async fn a_failed_bookmark_write_is_reported() {
 }
 
 #[tokio::test]
+async fn going_up_keeps_the_finished_scan_of_the_directory_just_left() {
+    // Temporary directories are named with a leading dot.
+    let settings = UserSettings {
+        show_hidden: true,
+        ..UserSettings::default()
+    };
+    let mut harness = Harness::scanned_with(100, 30, settings).await;
+    let root = harness.root().to_path_buf();
+    harness.press("<bs>").await;
+    let parent = root.parent().unwrap().to_path_buf();
+    let tree = harness.app.tree.as_ref().unwrap();
+    assert_eq!(tree.root_path, parent);
+    // The listing of the parent shows the directory left with its scanned
+    // contents, merged in where the listing was made (off the UI thread).
+    assert!(
+        tree.find(&root.join("src/nested")).is_some(),
+        "the scan of {} was not kept",
+        root.display()
+    );
+}
+
+#[tokio::test]
 async fn the_saved_default_layout_is_used_at_startup() {
     let settings = UserSettings {
         default_layout: LayoutMode::Miller,

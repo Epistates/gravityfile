@@ -1447,11 +1447,11 @@ mod tests {
             let origin = app.path.clone();
             app.user_settings.bookmarks.set('d', destination);
             app.jump_to_bookmark('d');
-            pump(&mut app, |_| false).await;
+            finish_navigation(&mut app).await;
             let current = app.nav.view_root.clone();
             let token = app.scan_token.clone();
             app.go_back();
-            pump(&mut app, |_| false).await;
+            finish_navigation(&mut app).await;
             assert!(token.is_cancelled());
             assert_eq!(app.nav.view_root, origin);
             assert_eq!(app.tree.as_ref().unwrap().root_path, origin);
@@ -1466,13 +1466,13 @@ mod tests {
             assert!(app.nav.back.is_empty());
             assert_eq!(app.nav.forward.last().unwrap().dir, current);
             app.jump_to_bookmark('d');
-            pump(&mut app, |_| false).await;
+            finish_navigation(&mut app).await;
             let before = Arc::clone(app.tree.as_ref().unwrap());
             let history = app.nav.back.clone();
             let forward = app.nav.forward.clone();
             std::fs::rename(&origin, fixture.path().join("moved-origin")).unwrap();
             app.go_back();
-            pump(&mut app, |_| false).await;
+            finish_navigation(&mut app).await;
             assert_eq!(app.nav.view_root, current);
             assert!(Arc::ptr_eq(app.tree.as_ref().unwrap(), &before));
             assert_eq!(app.nav.back, history);
@@ -2774,7 +2774,7 @@ mod tests {
             .to_path_buf();
 
         app.go_back();
-        pump(&mut app, |_| false).await;
+        finish_navigation(&mut app).await;
         assert_eq!(app.nav.view_root, parent);
     }
 
@@ -3564,7 +3564,7 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                pump(&mut app, |_| false).await;
+                finish_navigation(&mut app).await;
                 assert_eq!(app.nav.view_root, destination, "{action}");
                 assert!(app.nav.forward.is_empty(), "{action}");
                 let origin = app.nav.back.last().unwrap();
@@ -4460,6 +4460,20 @@ mod tests {
             if done {
                 return;
             }
+        }
+    }
+
+    /// Deliver results until the navigation waiting on the filesystem, if
+    /// any, and the listings it started have finished. Unlike [`pump`], it
+    /// does not wait for unrelated work such as plugin hooks.
+    async fn finish_navigation(app: &mut App) {
+        while app.pending_reach.is_some() || app.resolves_in_flight > 0 || !app.listings.is_empty()
+        {
+            let background =
+                tokio::time::timeout(std::time::Duration::from_secs(10), app.next_background())
+                    .await
+                    .expect("the navigation stopped making progress");
+            app.handle_background(background);
         }
     }
 
