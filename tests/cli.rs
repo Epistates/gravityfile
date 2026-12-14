@@ -816,6 +816,10 @@ fn every_crate_carries_the_workspace_licences() {
     let mut crates = 0;
     for entry in std::fs::read_dir(root.join("crates")).unwrap() {
         let directory = entry.unwrap().path();
+        // Stray files such as .DS_Store sit beside the crates.
+        if !directory.join("Cargo.toml").is_file() {
+            continue;
+        }
         crates += 1;
         for name in ["LICENSE-MIT", "LICENSE-APACHE"] {
             assert_eq!(

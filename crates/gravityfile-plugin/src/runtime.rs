@@ -808,7 +808,7 @@ impl PluginManager {
     /// `error` set, so the caller sees it. A hook that can veto an action
     /// ([`Hook::can_veto`]) is asked of every plugin regardless of
     /// `stop_propagation`, and a host that acts on the answer should ask
-    /// [`GuardVerdict::of`] rather than look only at `prevent_default`.
+    /// [`crate::GuardVerdict::of`] rather than look only at `prevent_default`.
     ///
     /// The whole dispatch has a time budget, but running out of it never
     /// discards answers already in: plugins not heard from in time get an
