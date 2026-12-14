@@ -1272,7 +1272,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "trash",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "xattr",
  "xz2",
  "zip",
