@@ -16,7 +16,7 @@ use gravityfile_core::{FileNode, GitStatus, NodeKind};
 use crate::app::state::{ClipboardMode, ClipboardState};
 use ratatui_image::Image as RatatuiImage;
 
-use crate::preview::PreviewContent;
+use crate::preview::{PreviewContent, archive_page};
 use crate::theme::Theme;
 use crate::ui::{CompactSizeBar, fit_to_width, format_size};
 
@@ -573,7 +573,10 @@ impl<'a> MillerColumns<'a> {
                     )]);
 
                     let mut display_lines = vec![header, summary, Line::raw("")];
-                    let max_lines = inner.height.saturating_sub(3) as usize;
+                    // The "more entries" line takes the last row when entries
+                    // remain, so the final entry is always reachable.
+                    let (max_lines, show_more) =
+                        archive_page(usize::from(inner.height), self.preview_scroll, *entry_count);
 
                     for archive_entry in entries.iter().skip(self.preview_scroll).take(max_lines) {
                         // Distinguish symlinks from directories with a
@@ -628,7 +631,7 @@ impl<'a> MillerColumns<'a> {
                     }
 
                     let below = entry_count.saturating_sub(self.preview_scroll + max_lines);
-                    if below > 0 {
+                    if show_more && below > 0 {
                         display_lines.push(Line::styled(
                             format!("... and {below} more entries"),
                             Style::default().fg(self.theme.muted),
@@ -642,6 +645,7 @@ impl<'a> MillerColumns<'a> {
                     width,
                     height,
                     format,
+                    ..
                 } => {
                     // One header line, then the image fills the remainder. The
                     // protocol was already encoded off-thread, so rendering is
@@ -667,7 +671,11 @@ impl<'a> MillerColumns<'a> {
                             inner.width,
                             inner.height.saturating_sub(1),
                         );
-                        RatatuiImage::new(&protocol.0).render(image_area, buf);
+                        // A pane that shrank since the encode clips the old image
+                        // until the re-encode arrives, rather than showing nothing.
+                        RatatuiImage::new(&protocol.0)
+                            .allow_clipping(true)
+                            .render(image_area, buf);
                     }
                 }
                 PreviewContent::Error(msg) => {
@@ -738,6 +746,23 @@ impl<'a> MillerColumns<'a> {
     }
 }
 
+impl MillerColumns<'_> {
+    /// Split the view into three columns: Parent (25%) | Current (35%) | Preview (40%).
+    fn columns(area: Rect) -> [Rect; 3] {
+        Layout::horizontal([
+            Constraint::Percentage(25),
+            Constraint::Percentage(35),
+            Constraint::Percentage(40),
+        ])
+        .areas(area)
+    }
+
+    /// The preview column, with its border, when the view fills `area`.
+    pub fn preview_column(area: Rect) -> Rect {
+        Self::columns(area)[2]
+    }
+}
+
 impl StatefulWidget for MillerColumns<'_> {
     type State = MillerState;
 
@@ -746,13 +771,7 @@ impl StatefulWidget for MillerColumns<'_> {
             return;
         }
 
-        // Split into three columns: Parent (25%) | Current (35%) | Preview (40%)
-        let [parent_area, current_area, preview_area] = Layout::horizontal([
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(40),
-        ])
-        .areas(inner_area);
+        let [parent_area, current_area, preview_area] = Self::columns(inner_area);
 
         let current_children = &self.current.children;
         let parent_children = self.parent.map_or(&[][..], |p| &p.children);
@@ -1175,5 +1194,103 @@ mod tests {
         // A corrupt or absurd mtime must not panic the preview pane.
         assert_eq!(format_timestamp(i64::MAX as u64), "—");
         assert_ne!(format_timestamp(0), "—");
+    }
+
+    /// A preview of an archive with `entries` entries, `loaded` of them listed.
+    fn archive(entries: usize, loaded: usize) -> PreviewContent {
+        PreviewContent::Archive {
+            format: "ZIP".into(),
+            entry_count: entries,
+            total_size: 0,
+            entries: (0..loaded)
+                .map(|n| crate::preview::ArchiveEntry {
+                    path: format!("entry-{n:03}"),
+                    size: 1,
+                    is_dir: false,
+                    is_symlink: false,
+                    link_target: None,
+                    compression_ratio: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Scroll the archive as far as the keys can, then draw it.
+    fn archive_scrolled_to_the_end(content: PreviewContent, height: u16) -> String {
+        let mut preview = crate::preview::PreviewState {
+            content,
+            ..Default::default()
+        };
+        let root = sample_node_tree();
+        let mut state = MillerState {
+            selected: root
+                .children
+                .iter()
+                .position(|child| !child.is_dir())
+                .unwrap(),
+            ..MillerState::default()
+        };
+        let area = Rect::new(0, 0, 160, height);
+        // The pane is inside a border.
+        preview.scroll_by(10_000, preview.visible_rows(usize::from(height) - 2));
+        let parent = sample_node_tree();
+        let root_path = sample_root_path();
+        let theme = Theme::dark();
+        let marked = HashSet::new();
+        let clipboard = ClipboardState::default();
+        let mut buf = Buffer::empty(area);
+        let miller = MillerColumns::new(
+            &root,
+            Some(&parent),
+            "src",
+            &root_path,
+            &marked,
+            &clipboard,
+            &theme,
+        )
+        .file_preview(&preview.content, preview.scroll);
+        StatefulWidget::render(miller, area, &mut buf, &mut state);
+        buf.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn an_archive_scrolls_far_enough_to_show_its_last_entry() {
+        // Every row is spoken for: 3 header rows, then entries.
+        for height in [10u16, 14, 24] {
+            let text = archive_scrolled_to_the_end(archive(30, 30), height);
+            assert!(
+                text.contains("entry-029"),
+                "height {height}: last entry hidden"
+            );
+            assert!(!text.contains("more entries"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_archive_listing_ends_with_its_more_line_and_its_last_loaded_entry() {
+        let text = archive_scrolled_to_the_end(archive(500, 30), 14);
+        assert!(text.contains("entry-029"), "last loaded entry hidden");
+        assert!(text.contains("... and 470 more entries"), "{text}");
+    }
+
+    #[test]
+    fn the_more_line_is_drawn_not_clipped_when_entries_remain() {
+        let mut preview = crate::preview::PreviewState {
+            content: archive(30, 30),
+            ..Default::default()
+        };
+        preview.scroll = 0;
+        let root = sample_node_tree();
+        let mut state = MillerState {
+            selected: root
+                .children
+                .iter()
+                .position(|child| !child.is_dir())
+                .unwrap(),
+            ..MillerState::default()
+        };
+        let buffer = render_at(Rect::new(0, 0, 160, 14), &mut state, Some(&preview.content));
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("more entries"), "the more line was clipped");
     }
 }

@@ -84,6 +84,22 @@ const BINARY_CHECK_BYTES: usize = 1024;
 /// Tab size for display.
 const TAB_SIZE: u8 = 4;
 
+/// Rows above the first line of text, hex or listing content: the file name
+/// header and a blank line.
+const TEXT_HEADER_ROWS: usize = 2;
+/// Rows above the first archive entry: the header, the summary and a blank line.
+const ARCHIVE_HEADER_ROWS: usize = 3;
+
+/// How an archive listing fills a pane `inner_height` rows tall when scrolled
+/// `scroll` entries down: how many entries it lists, and whether the last row
+/// is the "... and N more entries" line. That line takes a row from the
+/// entries, so it appears whenever a full page would leave entries unseen.
+pub fn archive_page(inner_height: usize, scroll: usize, entry_count: usize) -> (usize, bool) {
+    let rows = inner_height.saturating_sub(ARCHIVE_HEADER_ROWS);
+    let more = rows > 0 && scroll.saturating_add(rows) < entry_count;
+    (if more { rows - 1 } else { rows }, more)
+}
+
 /// Error that can occur during preview loading.
 #[derive(Debug, Clone)]
 pub enum PreviewError {
@@ -224,6 +240,9 @@ pub enum PreviewContent {
         height: u32,
         /// Detected image format (e.g. "PNG").
         format: String,
+        /// The pane size, in cells, the protocol was encoded for. A pane of a
+        /// different size needs a fresh encode.
+        area: Size,
     },
     /// Error message.
     Error(String),
@@ -297,6 +316,7 @@ impl PreviewLoader {
             width,
             height,
             format,
+            area: context.area,
         })
     }
 
@@ -863,6 +883,38 @@ impl PreviewState {
         };
         let max = rows.saturating_sub(visible);
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+
+    /// Whether the shown image was encoded for a pane of another size, so it
+    /// would be drawn too small, or not at all if it no longer fits.
+    pub fn image_needs_refit(&self, area: Size) -> bool {
+        !self.loading
+            && matches!(&self.content, PreviewContent::Image { area: encoded, .. } if *encoded != area)
+    }
+
+    /// Rows of the preview that scroll, given the pane's inner height: what is
+    /// left once the header lines the content draws above its rows are taken.
+    pub fn visible_rows(&self, inner_height: usize) -> usize {
+        match &self.content {
+            PreviewContent::Text { .. }
+            | PreviewContent::Hex { .. }
+            | PreviewContent::Directory { .. } => inner_height.saturating_sub(TEXT_HEADER_ROWS),
+            PreviewContent::Archive {
+                entries,
+                entry_count,
+                ..
+            } => {
+                // At the end the listing still has its "more" line when the
+                // preview did not load every entry.
+                let rows = inner_height.saturating_sub(ARCHIVE_HEADER_ROWS);
+                if *entry_count > entries.len() {
+                    rows.saturating_sub(1)
+                } else {
+                    rows
+                }
+            }
+            _ => inner_height,
+        }
     }
 
     /// Cycle to the next preview mode. The application schedules the reload.

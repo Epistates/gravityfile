@@ -606,16 +606,16 @@ impl App {
                     self.rendered_offsets.set((tree_state.offset, miller));
                 }
                 LayoutMode::Miller => {
-                    // Record the preview column's inner size so the next image
-                    // preview is encoded at the size it will actually occupy.
-                    // Mirrors the 40% third column in `MillerColumns`, less the
-                    // block border and the one-line image header.
-                    let preview_width = layout.main.width * 40 / 100;
+                    // Record the size an image will occupy in the preview column
+                    // (inside its border, below the one-line header) so images
+                    // are encoded for it, and again when it changes.
+                    let column = MillerColumns::preview_column(layout.main);
+                    let inner = Block::default().borders(Borders::ALL).inner(column);
                     self.preview_area.set(Rect::new(
-                        layout.main.right().saturating_sub(preview_width) + 1,
-                        layout.main.y + 2,
-                        preview_width.saturating_sub(2).max(1),
-                        layout.main.height.saturating_sub(3).max(1),
+                        inner.x,
+                        inner.y + 1,
+                        inner.width.max(1),
+                        inner.height.saturating_sub(1).max(1),
                     ));
 
                     let parent_node = self.get_parent_node();

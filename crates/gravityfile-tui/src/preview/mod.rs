@@ -11,4 +11,5 @@ mod syntax;
 pub use content::ArchiveEntry;
 pub use content::{
     ImageContext, PreviewContent, PreviewError, PreviewLoader, PreviewMode, PreviewState,
+    archive_page,
 };

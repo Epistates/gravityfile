@@ -497,6 +497,7 @@ impl App {
     /// Keep the scroll offsets the last frame actually used.
     pub(super) fn adopt_rendered_offsets(&mut self) {
         (self.nav.tree_state.offset, self.nav.miller_state.offset) = self.rendered_offsets.get();
+        self.refit_image_preview();
         // A resize changes how many treemap tiles fit; keep the selection on one.
         if self.view == View::Treemap && self.treemap_area.get() != self.treemap_len_area {
             self.update_cached_treemap_len();
