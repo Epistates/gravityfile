@@ -1125,7 +1125,10 @@ fn age_reports_files_with_no_recorded_modification_time() {
     let text = run(&["age", dump]);
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
-    assert!(text.contains("none with a recorded modification time"), "{text}");
+    assert!(
+        text.contains("none with a recorded modification time"),
+        "{text}"
+    );
     assert!(text.contains("Unknown age"), "{text}");
     assert!(!text.contains("average age"), "{text}");
 
