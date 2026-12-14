@@ -19,8 +19,10 @@ impl App {
 
     /// Update the file preview for the currently selected item in Miller mode.
     pub(super) fn update_preview(&mut self) {
-        // Only update preview in Miller mode for non-directory items
-        if self.layout_mode != LayoutMode::Miller {
+        // Only update preview in Miller mode for non-directory items. A
+        // snapshot's paths belong to another machine, or another time, so the
+        // file at one is not the file that was scanned.
+        if self.layout_mode != LayoutMode::Miller || self.snapshot.is_some() {
             self.clear_preview();
             return;
         }

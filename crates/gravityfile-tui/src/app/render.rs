@@ -237,11 +237,7 @@ impl App {
             };
             Span::styled(format!(" {} ", msg), Style::default().fg(color))
         } else if !self.marked.is_empty() {
-            let total_size: u64 = self
-                .marked
-                .iter()
-                .filter_map(|p| self.get_path_size(p))
-                .fold(0u64, u64::saturating_add);
+            let total_size = self.marked_total_size();
             Span::styled(
                 format!(
                     " {} selected ({}) ",

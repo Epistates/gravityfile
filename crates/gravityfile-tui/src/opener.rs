@@ -248,7 +248,7 @@ fn open_with_system(path: &Path, openers: &FileOpeners) -> OpenResult {
 
     if opener == "open" || opener == "system" {
         // Use the `open` crate for cross-platform system open
-        match open::that(path) {
+        match open::that_detached(path) {
             Ok(()) => OpenResult::Opened,
             Err(e) => OpenResult::Error(format!("Failed to open with system: {e}")),
         }

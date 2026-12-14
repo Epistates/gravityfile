@@ -570,6 +570,24 @@ impl App {
                 let error_count = errors.iter().fold(0usize, |total, error| {
                     total.saturating_add(error.represented_count())
                 });
+                // A move that failed or was cancelled leaves its remaining
+                // items cut, ready to paste again.
+                let mut left_cut = 0;
+                if operation_type == gravityfile_ops::OperationType::Move
+                    && let Some(mut cut) = self.active_cut.take()
+                    && (cancelled || failed > 0 || error_count > 0)
+                {
+                    if let Some(gravityfile_ops::UndoableOperation::FilesMoved { moves }) =
+                        &undo_info
+                    {
+                        let moved: HashSet<&PathBuf> = moves.iter().map(|(from, _)| from).collect();
+                        cut.paths.retain(|path| !moved.contains(path));
+                    }
+                    left_cut = cut.paths.len();
+                    if left_cut > 0 {
+                        self.clipboard = cut;
+                    }
+                }
                 let undo_incomplete = undo_remaining.is_some();
                 if let Some(entry) = undo_remaining {
                     let count = entry.operation.item_count();
@@ -664,6 +682,9 @@ impl App {
                 }
                 if cancelled {
                     msg.push_str("; operation cancelled");
+                }
+                if left_cut > 0 {
+                    msg.push_str(&format!("; {left_cut} still cut, paste to retry"));
                 }
                 self.operation_message = Some((success, msg));
                 self.mode = AppMode::Normal;

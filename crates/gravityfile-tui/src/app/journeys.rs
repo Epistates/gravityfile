@@ -657,6 +657,56 @@ async fn age_view_selection_is_the_row_that_marking_marks() {
     }
 }
 
+// --- Clipboard and totals --------------------------------------------------
+
+#[tokio::test]
+async fn a_cancelled_move_leaves_its_items_cut_for_another_try() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("x").await;
+    harness.select("src").await;
+    harness.press_unsettled("p").await;
+    assert_eq!(harness.app.mode, AppMode::Moving);
+    assert!(harness.app.clipboard.is_empty(), "empty while it runs");
+    harness.press_unsettled("<esc>").await;
+    harness.settle().await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.clipboard.mode, super::state::ClipboardMode::Cut);
+    assert_eq!(harness.app.clipboard.paths, [harness.path("copy-a.bin")]);
+    assert!(harness.path("copy-a.bin").exists());
+
+    // Pasting again completes the move and empties the clipboard.
+    harness.press("p").await;
+    assert!(harness.path("src/copy-a.bin").exists());
+    assert!(!harness.path("copy-a.bin").exists());
+    assert!(harness.app.clipboard.is_empty());
+}
+
+#[tokio::test]
+async fn the_marked_total_counts_each_mark_once_wherever_it_is() {
+    let mut harness = Harness::scanned().await;
+    let size_of = |harness: &Harness, name: &str| {
+        harness
+            .app
+            .tree
+            .as_ref()
+            .unwrap()
+            .find(&harness.path(name))
+            .unwrap()
+            .size
+    };
+    let expected = ["copy-a.bin", "copy-b.bin", "src/modified.rs"]
+        .iter()
+        .map(|name| size_of(&harness, name))
+        .sum::<u64>();
+    assert!(expected > 0);
+    harness.app.marked.insert(harness.path("copy-a.bin"));
+    harness.app.marked.insert(harness.path("copy-b.bin"));
+    harness.app.marked.insert(harness.path("src/modified.rs"));
+    harness.app.marked.insert(harness.path("src/missing.rs"));
+    assert_eq!(harness.app.marked_total_size(), expected);
+}
+
 #[tokio::test]
 async fn page_down_moves_by_a_screenful() {
     let mut harness = Harness::scanned_sized(100, 20).await;

@@ -276,6 +276,8 @@ pub struct App {
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
     /// Hooks fired and not yet reported back.
     hooks_in_flight: usize,
+    /// The clipboard of the move in progress, to restore what it leaves behind.
+    active_cut: Option<ClipboardState>,
     /// Entries renamed since the last refresh, so a cursor on one follows it.
     renamed: Vec<(PathBuf, PathBuf)>,
     /// Quitting was asked for while work was still stopping; the app exits
@@ -470,6 +472,7 @@ impl App {
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
+            active_cut: None,
             renamed: Vec::new(),
             pending_quit: false,
             viewport_height: 40, // reasonable default before first render

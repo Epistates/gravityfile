@@ -71,6 +71,10 @@ impl App {
         self.operation_message = None;
         self.deletion_message = None;
         self.active_paste_mode = ClipboardMode::Empty;
+        // Whether the move happened is unknown; keep the items cut to look again.
+        if let Some(cut) = self.active_cut.take() {
+            self.clipboard = cut;
+        }
         if matches!(
             self.mode,
             AppMode::Copying
@@ -300,7 +304,9 @@ impl App {
                     self.op_token.clone(),
                 );
                 self.op_rx = Some(Self::adapt_transfer_rx(rx));
-                self.clipboard.clear();
+                // Emptied while the move runs; whatever it did not move is put
+                // back when it ends, so a failed or cancelled move can be retried.
+                self.active_cut = Some(std::mem::take(&mut self.clipboard));
             }
             ClipboardMode::Empty => {}
         }
@@ -313,14 +319,19 @@ impl App {
     pub(super) fn get_paste_destination(&self) -> PathBuf {
         // Try to get the currently selected item
         if let Some(selected_path) = self.get_selected_path() {
-            // Check if the selected item is a directory
-            if selected_path.is_dir() {
+            // The tree knows what is a directory; asking the filesystem would
+            // block the explorer on a slow mount.
+            let is_dir = self
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.find(&selected_path))
+                .is_some_and(gravityfile_core::FileNode::is_dir);
+            if is_dir {
                 return selected_path;
-            } else {
-                // It's a file, use its parent directory
-                if let Some(parent) = selected_path.parent() {
-                    return parent.to_path_buf();
-                }
+            }
+            // It's a file, use its parent directory
+            if let Some(parent) = selected_path.parent() {
+                return parent.to_path_buf();
             }
         }
         // Default to view_root if nothing selected

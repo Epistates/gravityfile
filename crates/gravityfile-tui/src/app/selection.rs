@@ -1,5 +1,6 @@
 //! Moving the selection, expanding rows and marking entries.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::state::{LayoutMode, View};
@@ -106,6 +107,36 @@ impl App {
     /// The size of the entry at `target`, looked up by its path's components.
     pub(super) fn get_path_size(&self, target: &Path) -> Option<u64> {
         Some(self.tree.as_ref()?.find(target)?.size)
+    }
+
+    /// The combined size of the marked entries, as the header shows it.
+    ///
+    /// Looks each directory's children up once rather than searching the tree
+    /// for every mark: with a whole directory marked, a search per mark is
+    /// quadratic in its size, on every frame.
+    pub(super) fn marked_total_size(&self) -> u64 {
+        let Some(tree) = &self.tree else {
+            return 0;
+        };
+        let mut by_parent: std::collections::HashMap<&Path, std::collections::HashSet<&OsStr>> =
+            std::collections::HashMap::new();
+        for path in &self.marked {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                by_parent.entry(parent).or_default().insert(name);
+            }
+        }
+        let mut total = 0u64;
+        for (parent, names) in by_parent {
+            let Some(node) = tree.find(parent) else {
+                continue;
+            };
+            for child in &node.children {
+                if names.contains(child.file_name()) {
+                    total = total.saturating_add(child.size);
+                }
+            }
+        }
+        total
     }
 
     pub(super) fn move_up(&mut self) {
