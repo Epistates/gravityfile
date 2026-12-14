@@ -127,23 +127,12 @@ mod platform {
 
 #[cfg(target_vendor = "apple")]
 mod platform {
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::ffi::CString;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     use super::{WritableGuard, is_unsupported};
-
-    unsafe extern "C" {
-        /// `copyfile(3)`: declared here because the `libc` crate has the
-        /// flags but not the function.
-        fn copyfile(
-            from: *const c_char,
-            to: *const c_char,
-            state: *mut c_void,
-            flags: u32,
-        ) -> c_int;
-    }
 
     fn c_path(path: &Path) -> Result<CString, String> {
         CString::new(path.as_os_str().as_bytes()).map_err(|_| "path contains a NUL byte".into())
@@ -160,7 +149,7 @@ mod platform {
         let flags = libc::COPYFILE_ACL | libc::COPYFILE_XATTR | libc::COPYFILE_NOFOLLOW;
         // SAFETY: both strings are NUL-terminated and outlive the call; a null
         // state asks for a temporary one.
-        let result = unsafe { copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
+        let result = unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) };
         if result == 0 {
             return Vec::new();
         }
