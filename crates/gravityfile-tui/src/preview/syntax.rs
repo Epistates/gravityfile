@@ -88,9 +88,22 @@ impl SyntaxHighlighter {
         let tab_replacement = " ".repeat(tab_size as usize);
 
         let mut output = Vec::with_capacity(lines.len());
+        let mut terminated = String::new();
         for line in lines {
-            match highlighter.highlight_line(line, syntaxes) {
-                Ok(regions) => output.push(Self::regions_to_line(regions, &tab_replacement)),
+            // The newline syntaxes loaded above expect every line to end in
+            // `\n`: it is what closes a line comment or an unterminated string.
+            // Without it that scope would carry into the next line.
+            terminated.clear();
+            terminated.push_str(line);
+            terminated.push('\n');
+            match highlighter.highlight_line(&terminated, syntaxes) {
+                Ok(mut regions) => {
+                    if let Some((_, last)) = regions.last_mut() {
+                        *last = last.strip_suffix('\n').unwrap_or(last);
+                    }
+                    regions.retain(|(_, text)| !text.is_empty());
+                    output.push(Self::regions_to_line(regions, &tab_replacement));
+                }
                 Err(_) => return (Self::plain_lines(lines, tab_size), false),
             }
         }
@@ -217,5 +230,36 @@ mod tests {
             assert_eq!(rendered, expected);
         }
         assert!(input[0].contains('\u{1b}'));
+    }
+
+    /// The foreground colours of each span in a highlighted line.
+    fn colours(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
+        line.spans
+            .iter()
+            .map(|span| (span.content.to_string(), span.style.fg))
+            .collect()
+    }
+
+    #[test]
+    fn a_line_comment_does_not_colour_the_next_line() {
+        for (file, comment, code) in [
+            ("probe.py", "# a comment", "x = 1"),
+            ("probe.sh", "# a comment", "echo hello"),
+            ("probe.rs", "// a comment", "let x = 1;"),
+        ] {
+            let syntax = SyntaxHighlighter::find_syntax(Path::new(file), None).unwrap();
+            let alone = SyntaxHighlighter::highlight_with_status(&[code.into()], syntax, 4).0;
+            let after =
+                SyntaxHighlighter::highlight_with_status(&[comment.into(), code.into()], syntax, 4)
+                    .0;
+            assert_eq!(
+                colours(&after[1]),
+                colours(&alone[0]),
+                "{file}: the comment's colour leaked into the next line"
+            );
+            // The text itself is untouched: no newline survives.
+            let text: String = after[0].spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(text, comment);
+        }
     }
 }
