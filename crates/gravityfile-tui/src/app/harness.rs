@@ -44,6 +44,45 @@ impl Harness {
         Self::scanned_with(width, height, settings).await
     }
 
+    /// The explorer showing only the quick listing of the fixture, before any
+    /// scan has finished.
+    pub async fn listed() -> Self {
+        let fixture = sample_dir_on_disk();
+        let root = dunce::canonicalize(fixture.path()).expect("canonical fixture");
+        let settings = super::UserSettings {
+            scan_on_startup: false,
+            ..super::UserSettings::default()
+        };
+        let mut app = App::with_loaded_settings(
+            root.clone(),
+            crate::TuiConfig {
+                replace_policy: gravityfile_ops::ReplacePolicy::Permanent,
+                delete_mode: gravityfile_ops::DeleteMode::Permanent,
+                ..crate::TuiConfig::default()
+            },
+            Ok(settings),
+        );
+        app.search_state.enable_background();
+        let mut harness = Self {
+            app,
+            terminal: Terminal::new(TestBackend::new(100, 30)).expect("test terminal"),
+            root,
+            _fixture: fixture,
+        };
+        harness.settle().await;
+        harness
+    }
+
+    /// A full scan of the fixture, as the scanner delivers it.
+    pub fn scan_of_fixture(&self) -> gravityfile_core::FileTree {
+        gravityfile_scan::JwalkScanner::new()
+            .scan(
+                &gravityfile_core::ScanConfig::new(&self.root),
+                CancellationToken::new(),
+            )
+            .expect("scan the fixture")
+    }
+
     /// The fixture's scan opened as a snapshot rooted at a directory that
     /// does not exist, so any attempt to read the filesystem would show.
     pub async fn snapshot() -> Self {

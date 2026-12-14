@@ -102,6 +102,9 @@ pub struct VisualState {
     pub anchor: usize,
     /// Current cursor index (selection extends from anchor to cursor).
     pub cursor: usize,
+    /// The entry the selection started on. The indices above are rows, which
+    /// move when the listing changes underneath; this finds the anchor again.
+    pub anchor_path: Option<PathBuf>,
 }
 
 impl VisualState {
@@ -110,7 +113,14 @@ impl VisualState {
         Self {
             anchor: start_index,
             cursor: start_index,
+            anchor_path: None,
         }
+    }
+
+    /// Remember the entry the selection started on.
+    pub fn anchored_at(mut self, path: Option<PathBuf>) -> Self {
+        self.anchor_path = path;
+        self
     }
 
     /// Get the selection range as (start, end) inclusive.
@@ -443,6 +453,9 @@ pub struct DuplicatesViewState {
     /// When a group is expanded, the selected file index within that group (0 = group header).
     /// Key is group index, value is selected item (0 = header, 1..=n = files).
     pub selected_in_group: std::collections::HashMap<usize, usize>,
+    /// The directory whose groups these indices refer to. Another directory,
+    /// or a new analysis, lists different groups, so the indices start over.
+    pub scope: Option<PathBuf>,
 }
 
 impl DuplicatesViewState {

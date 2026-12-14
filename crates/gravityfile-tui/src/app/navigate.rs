@@ -10,9 +10,35 @@ use std::sync::Arc;
 
 use gravityfile_core::FileNode;
 
-use super::state::{LayoutMode, Listed, ListingFor, View, Visit};
+use super::state::{AppMode, LayoutMode, Listed, ListingFor, View, Visit};
 use super::{App, quick_list_with_settings};
 use crate::ui::{TreeState, TreeView};
+
+/// Where each layout's cursor was, as entries; see [`App::capture_selection`].
+pub(super) struct SelectionMemo {
+    tree: Option<PathBuf>,
+    miller: Option<PathBuf>,
+    treemap: Option<PathBuf>,
+}
+
+impl SelectionMemo {
+    /// Follow entries that were renamed (or whose directory was), so a cursor
+    /// on one stays on it under its new name.
+    pub(super) fn after_renames(mut self, renames: &[(PathBuf, PathBuf)]) -> Self {
+        for path in [&mut self.tree, &mut self.miller, &mut self.treemap]
+            .into_iter()
+            .flatten()
+        {
+            for (from, to) in renames {
+                if let Ok(rest) = path.strip_prefix(from) {
+                    *path = to.join(rest);
+                    break;
+                }
+            }
+        }
+        self
+    }
+}
 
 impl App {
     /// Go into `dir`, recording the current place so going back returns to
@@ -207,38 +233,137 @@ impl App {
         }
     }
 
+    /// The tree layout's row showing `target`, if it is visible.
+    pub(super) fn tree_row_of(&self, target: &Path) -> Option<usize> {
+        let (node, root) = self.get_view_root_node()?;
+        TreeView::new(node, &root, &self.theme, &self.marked, &self.clipboard)
+            .position(&self.nav.tree_state, target)
+    }
+
+    /// The name of the viewed directory's child that is or contains `target`.
+    fn child_name_of<'a>(&self, target: &'a Path) -> Option<&'a std::ffi::OsStr> {
+        target
+            .strip_prefix(&self.nav.view_root)
+            .ok()?
+            .components()
+            .next()
+            .map(|component| component.as_os_str())
+    }
+
+    /// Miller's index of the viewed directory's child that is or contains
+    /// `target`.
+    pub(super) fn child_index_of(&self, target: &Path) -> Option<usize> {
+        let (node, _) = self.get_view_root_node()?;
+        let name = self.child_name_of(target)?;
+        node.children
+            .iter()
+            .position(|child| child.file_name() == name)
+    }
+
+    /// The treemap's index of the viewed directory's child that is or
+    /// contains `target`.
+    pub(super) fn treemap_index_of(&self, target: &Path) -> Option<usize> {
+        let (node, _) = self.get_view_root_node()?;
+        let name = self.child_name_of(target)?;
+        Self::treemap_order(node)
+            .iter()
+            .position(|child| child.file_name() == name)
+    }
+
     /// Select `target` in every layout, or the first entry where it is not
     /// shown. The tree selects its row; Miller and the treemap select the
     /// viewed directory's child that is or contains it.
     pub(super) fn select_entry(&mut self, target: Option<&Path>) {
-        let (row, child, area) = match (self.get_view_root_node(), target) {
-            (Some((node, root)), Some(target)) => {
-                let row = TreeView::new(node, &root, &self.theme, &self.marked, &self.clipboard)
-                    .position(&self.nav.tree_state, target);
-                let name = target
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(|rest| rest.components().next())
-                    .map(|component| component.as_os_str());
-                let child = name.and_then(|name| {
-                    node.children
-                        .iter()
-                        .position(|child| child.file_name() == name)
-                });
-                let area = name.and_then(|name| {
-                    Self::treemap_order(node)
-                        .iter()
-                        .position(|child| child.file_name() == name)
-                });
-                (row, child, area)
-            }
-            _ => (None, None, None),
+        let (row, child, area) = match target {
+            Some(target) => (
+                self.tree_row_of(target),
+                self.child_index_of(target),
+                self.treemap_index_of(target),
+            ),
+            None => (None, None, None),
         };
         self.nav.tree_state.selected = row.unwrap_or(0);
         self.nav.tree_state.offset = 0;
         self.nav.miller_state.selected = child.unwrap_or(0);
         self.nav.miller_state.offset = 0;
         self.nav.treemap_state.selected = area.unwrap_or(0);
+    }
+
+    /// What each layout's cursor is on, as entries rather than rows. Rows
+    /// move when the listing changes (a scan finishing, a rename, a re-sort);
+    /// the entry is what the person was pointing at.
+    pub(super) fn capture_selection(&self) -> SelectionMemo {
+        SelectionMemo {
+            tree: self.tree_cursor_path(),
+            miller: self.miller_cursor_path(),
+            treemap: self.get_selected_treemap_child().map(|(_, path)| path),
+        }
+    }
+
+    /// Put each layout's cursor back on the entry it was on, or leave it at
+    /// its row (kept in range) where that entry is gone. Keeps visual
+    /// selection anchored to the same entry and brings the preview and the
+    /// derived state up to date.
+    pub(super) fn restore_selection(&mut self, memo: SelectionMemo) {
+        if let Some(row) = memo.tree.as_deref().and_then(|path| self.tree_row_of(path)) {
+            self.nav.tree_state.selected = row;
+        }
+        if let Some(index) = memo
+            .miller
+            .as_deref()
+            .and_then(|path| self.child_index_of(path))
+        {
+            self.nav.miller_state.selected = index;
+        }
+        if let Some(index) = memo
+            .treemap
+            .as_deref()
+            .and_then(|path| self.treemap_index_of(path))
+        {
+            self.nav.treemap_state.selected = index;
+        }
+        self.view_changed();
+        self.reanchor_visual();
+    }
+
+    /// Find a visual selection's anchor again after the rows moved, and end
+    /// the selection if its anchor is gone: marking whichever entries now sit
+    /// between the old row numbers would mark files that were never shown as
+    /// selected.
+    fn reanchor_visual(&mut self) {
+        let Some(anchor) = self
+            .visual_state
+            .as_ref()
+            .and_then(|state| state.anchor_path.clone())
+        else {
+            return;
+        };
+        let (index, cursor) = match self.layout_mode {
+            LayoutMode::Tree => (self.tree_row_of(&anchor), self.nav.tree_state.selected),
+            LayoutMode::Miller => (
+                self.child_index_of(&anchor).filter(|_| {
+                    // Miller anchors are the viewed directory's own children.
+                    anchor.parent() == Some(self.nav.view_root.as_path())
+                }),
+                self.nav.miller_state.selected,
+            ),
+        };
+        match (index, &mut self.visual_state) {
+            (Some(index), Some(state)) => {
+                state.anchor = index;
+                state.cursor = cursor;
+            }
+            _ => {
+                self.visual_state = None;
+                if self.mode == AppMode::Visual {
+                    self.mode = AppMode::Normal;
+                }
+                self.operation_message = Some((
+                    false,
+                    "Visual selection ended: its start was removed".into(),
+                ));
+            }
+        }
     }
 
     /// Bring what depends on the view up to date: row counts, selections
@@ -256,8 +381,22 @@ impl App {
             &mut self.nav.treemap_state.selected,
             self.cached_treemap_len,
         );
+        // A list that shrank can leave its scroll position past the new end,
+        // which would draw nothing.
+        let height = self.viewport_height.max(1);
+        let scroll =
+            |offset: &mut usize, len: usize| *offset = (*offset).min(len.saturating_sub(height));
+        scroll(&mut self.nav.tree_state.offset, self.cached_tree_len);
+        scroll(&mut self.nav.miller_state.offset, self.cached_miller_len);
         self.nav.tree_state.ensure_visible(self.viewport_height);
         self.nav.miller_state.ensure_visible(self.viewport_height);
+        // Duplicate groups and stale directories are indexed by position, and
+        // another directory (or a new analysis) lists different ones.
+        if self.duplicates_state.scope.as_deref() != Some(self.nav.view_root.as_path()) {
+            self.duplicates_state.reset();
+            self.duplicates_state.scope = Some(self.nav.view_root.clone());
+            self.selected_stale_dir = 0;
+        }
         if self.layout_mode == LayoutMode::Miller {
             self.update_cached_parent();
         }
@@ -415,7 +554,7 @@ impl App {
         match listed.purpose {
             ListingFor::Children => {
                 let sort_mode = self.sort_mode;
-                let selected = self.get_selected_path();
+                let memo = self.capture_selection();
                 let Some(tree) = &mut self.tree else {
                     return;
                 };
@@ -431,8 +570,7 @@ impl App {
                 node.children = std::mem::take(&mut listing.root.children);
                 Self::order_new_subtree(node, sort_mode);
                 // New rows can shift the selection; keep the same entry.
-                self.select_entry(selected.as_deref());
-                self.view_changed();
+                self.restore_selection(memo);
             }
             ListingFor::Parent => {
                 let current = self.tree.as_ref().is_some_and(|tree| {

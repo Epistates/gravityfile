@@ -276,6 +276,8 @@ pub struct App {
     hook_rx: mpsc::UnboundedReceiver<Vec<gravityfile_plugin::HookResult>>,
     /// Hooks fired and not yet reported back.
     hooks_in_flight: usize,
+    /// Entries renamed since the last refresh, so a cursor on one follows it.
+    renamed: Vec<(PathBuf, PathBuf)>,
     /// Quitting was asked for while work was still stopping; the app exits
     /// once that work has reported back, or at the next request to quit.
     pending_quit: bool,
@@ -468,6 +470,7 @@ impl App {
             hook_tx,
             hook_rx,
             hooks_in_flight: 0,
+            renamed: Vec::new(),
             pending_quit: false,
             viewport_height: 40, // reasonable default before first render
         };
@@ -536,6 +539,7 @@ impl App {
                 event = events.next() => {
                     let event = event
                         .ok_or_else(|| color_eyre::eyre::eyre!("terminal event stream closed"))??;
+                    let mut changed = Self::event_may_change_view(&event);
                     self.handle_terminal_event(event);
 
                     // Drain a bounded batch. An unbounded drain can starve scan,
@@ -545,7 +549,10 @@ impl App {
                             break;
                         }
                         match events.try_next() {
-                            Ok(Ok(event)) => self.handle_terminal_event(event),
+                            Ok(Ok(event)) => {
+                                changed |= Self::event_may_change_view(&event);
+                                self.handle_terminal_event(event);
+                            }
                             Ok(Err(error)) => return Err(error.into()),
                             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                 return Err(color_eyre::eyre::eyre!(
@@ -555,14 +562,16 @@ impl App {
                             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                         }
                     }
-                    self.needs_redraw = true;
+                    // A pointer merely moving over the window, which the
+                    // terminal reports continuously, changes nothing to draw.
+                    self.needs_redraw |= changed;
                 }
 
                 background = self.next_background(), if self.has_background() => {
                     self.handle_background(background);
                 }
 
-                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.search_state.has_background_work() => {
+                _ = interval.tick(), if self.scan_progress.is_some() || self.deletion_progress.is_some() || self.operation_progress.is_some() || self.search_state.has_background_work() => {
                     // Poll search completions without blocking input or accumulating queries.
                     self.search_state.poll_background();
                     self.needs_redraw = true;

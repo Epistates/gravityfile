@@ -60,6 +60,16 @@ impl App {
         }
     }
 
+    /// Whether `event` can change what is on screen. Pointer movement and
+    /// key releases, which terminals report in volume, cannot.
+    pub(super) fn event_may_change_view(event: &Event) -> bool {
+        match event {
+            Event::Mouse(mouse) => !matches!(mouse.kind, crossterm::event::MouseEventKind::Moved),
+            Event::Key(key) => key.kind == crossterm::event::KeyEventKind::Press,
+            _ => true,
+        }
+    }
+
     pub(super) fn handle_terminal_event(&mut self, event: Event) {
         match event {
             Event::Key(key_event) if key_event.kind == crossterm::event::KeyEventKind::Press => {
@@ -324,7 +334,9 @@ impl App {
                     LayoutMode::Tree => self.nav.tree_state.selected,
                     LayoutMode::Miller => self.nav.miller_state.selected,
                 };
-                self.visual_state = Some(state::VisualState::new(start_index));
+                self.visual_state = Some(
+                    state::VisualState::new(start_index).anchored_at(self.explorer_selected_path()),
+                );
                 self.mode = AppMode::Visual;
             }
             KeyAction::EnterVisual => {}

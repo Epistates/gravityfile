@@ -72,14 +72,13 @@ impl App {
                 group.paths.get(selected - 1).cloned()
             }
             View::Age => {
-                if let Some(filtered) = self.get_filtered_stale_dirs() {
-                    let selected = self
-                        .selected_stale_dir
-                        .min(filtered.len().saturating_sub(1));
-                    filtered.get(selected).map(|d| d.path.clone())
-                } else {
-                    None
-                }
+                // The same row `y`, `d` and Enter act on; the selection is kept
+                // in range where the list changes, not corrected here.
+                self.get_filtered_stale_dirs().and_then(|filtered| {
+                    filtered
+                        .get(self.selected_stale_dir)
+                        .map(|d| d.path.clone())
+                })
             }
             View::Errors => {
                 // Only allow marking broken symlinks for deletion
@@ -403,30 +402,37 @@ impl App {
             }
         }
 
+        self.explorer_selected_path()
+    }
+
+    /// The entry under the explorer's cursor in the active layout, whatever
+    /// view is showing.
+    pub(super) fn explorer_selected_path(&self) -> Option<PathBuf> {
         match self.layout_mode {
-            LayoutMode::Tree => {
-                if let Some((view_node, view_path)) = self.get_view_root_node() {
-                    return TreeView::new(
-                        view_node,
-                        &view_path,
-                        &self.theme,
-                        &self.marked,
-                        &self.clipboard,
-                    )
-                    .row(&self.nav.tree_state, self.nav.tree_state.selected)
-                    .map(|item| item.path);
-                }
-                None
-            }
-            LayoutMode::Miller => {
-                if let Some((view_node, _)) = self.get_view_root_node()
-                    && let Some(child) = view_node.children.get(self.nav.miller_state.selected)
-                {
-                    return Some(self.nav.view_root.join(child.file_name()));
-                }
-                None
-            }
+            LayoutMode::Tree => self.tree_cursor_path(),
+            LayoutMode::Miller => self.miller_cursor_path(),
         }
+    }
+
+    /// The entry on the tree layout's cursor row.
+    pub(super) fn tree_cursor_path(&self) -> Option<PathBuf> {
+        let (view_node, view_path) = self.get_view_root_node()?;
+        TreeView::new(
+            view_node,
+            &view_path,
+            &self.theme,
+            &self.marked,
+            &self.clipboard,
+        )
+        .row(&self.nav.tree_state, self.nav.tree_state.selected)
+        .map(|item| item.path)
+    }
+
+    /// The entry under the Miller layout's cursor.
+    pub(super) fn miller_cursor_path(&self) -> Option<PathBuf> {
+        let (view_node, _) = self.get_view_root_node()?;
+        let child = view_node.children.get(self.nav.miller_state.selected)?;
+        Some(self.nav.view_root.join(child.file_name()))
     }
 
     /// Sync the visual cursor position to the actual view selection state.
