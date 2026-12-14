@@ -70,6 +70,7 @@ impl Side {
 struct SideSummary<'a> {
     #[serde(serialize_with = "gravityfile_core::path_serde::serialize")]
     root: &'a Path,
+    #[serde(with = "gravityfile_core::time_serde")]
     scanned_at: SystemTime,
     /// Read from a saved snapshot rather than scanned now.
     snapshot: bool,

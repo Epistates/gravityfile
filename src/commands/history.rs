@@ -123,7 +123,9 @@ struct RootSummary<'a> {
     #[serde(serialize_with = "gravityfile_core::path_serde::serialize")]
     root: &'a Path,
     scans: usize,
+    #[serde(with = "gravityfile_core::time_serde")]
     first: SystemTime,
+    #[serde(with = "gravityfile_core::time_serde")]
     last: SystemTime,
     /// The size at the latest scan.
     size: u64,

@@ -151,6 +151,8 @@ pub struct Entry<'a> {
     pub directories: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<&'a str>,
+    /// Modification time; the Unix epoch when it is not known.
+    #[serde(with = "gravityfile_core::time_serde")]
     pub modified: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitStatus>,
