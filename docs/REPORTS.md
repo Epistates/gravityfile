@@ -169,7 +169,11 @@ dumps made by `ncdu -o` and by grav 0.3. Because every entry keeps its own
 length and blocks, `-A` and `-l` re-measure a snapshot exactly as a fresh scan
 would. Options that only make sense while walking a filesystem (`-L`,
 `--cross-fs`, `--no-hidden`, `-e`, `-j`, `--git`) are rejected. `duplicates`
-re-reads the files the snapshot names, so it only works where they still exist.
+re-reads the files the snapshot names, because a snapshot holds no contents: it
+only works where those files still exist, and it describes them as they are
+now, not as they were when the snapshot was taken. It says so on stderr, and
+its JSON `parameters` carry `"input": "snapshot"` and `"contents": "live_files"`
+(a directory scan has `"input": "directory"` and no `contents`).
 
 Both readers stream: neither the nesting depth nor the size of a snapshot is
 limited by the stack, and a 300,000-entry snapshot loads in a fraction of the

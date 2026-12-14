@@ -702,6 +702,53 @@ fn export_replaces_a_file_without_changing_its_permissions() {
 }
 
 #[test]
+fn duplicates_of_a_snapshot_say_they_read_live_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), b"original").unwrap();
+    std::fs::write(tree.join("b"), b"original").unwrap();
+    let snapshot = fixture.path().join("snapshot.json");
+    let output = run(&[
+        "export",
+        tree.to_str().unwrap(),
+        "-o",
+        snapshot.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    // The files change after the snapshot was taken.
+    std::fs::write(tree.join("a"), b"replaced and longer").unwrap();
+    std::fs::write(tree.join("b"), b"replaced and longer").unwrap();
+    let snapshot = snapshot.to_str().unwrap();
+
+    let output = run(&["duplicates", snapshot, "--min-size", "0", "-f", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: a snapshot holds no file contents"),
+        "{stderr}"
+    );
+    let report = json(&output);
+    assert_eq!(report["parameters"]["input"], "snapshot");
+    assert_eq!(report["parameters"]["contents"], "live_files");
+    assert_eq!(report["parameters"]["min_size"], 0);
+
+    let output = run(&[
+        "duplicates",
+        tree.to_str().unwrap(),
+        "--min-size",
+        "0",
+        "-f",
+        "json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let report = json(&output);
+    assert_eq!(report["parameters"]["input"], "directory");
+    assert!(report["parameters"].get("contents").is_none());
+}
+
+#[test]
 fn logging_is_opt_in() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("file"), b"data").unwrap();
