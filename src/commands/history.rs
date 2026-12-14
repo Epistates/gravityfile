@@ -154,8 +154,7 @@ fn summarize(records: &[Record]) -> Vec<RootSummary<'_>> {
 }
 
 fn date(at: SystemTime) -> String {
-    let at: chrono::DateTime<chrono::Local> = at.into();
-    at.format("%Y-%m-%d %H:%M").to_string()
+    super::local_time(at, "%Y-%m-%d %H:%M")
 }
 
 fn signed(change: i128, context: &Context) -> String {

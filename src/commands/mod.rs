@@ -43,6 +43,20 @@ impl Context {
     }
 }
 
+/// `at` in the local time zone, formatted with the `strftime` pattern
+/// `format`; a time outside the supported calendar range reads as unknown.
+pub fn local_time(at: std::time::SystemTime, format: &str) -> String {
+    jiff::Timestamp::try_from(at).map_or_else(
+        |_| "an unknown time".to_string(),
+        |timestamp| {
+            timestamp
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime(format)
+                .to_string()
+        },
+    )
+}
+
 /// `count` followed by the singular or plural noun: `1 file`, `2,048 files`.
 pub fn counted(count: u64, one: &str, many: &str) -> String {
     let noun = if count == 1 { one } else { many };
@@ -77,4 +91,37 @@ pub fn scan_tree(args: &ScanArgs, context: &Context) -> Result<FileTree> {
     let config = args.config(&root);
     crate::progress::scan(&config, &context.cancel, context.units)
         .wrap_err_with(|| format!("cannot scan {}", escape_filename(root.as_os_str())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::local_time;
+
+    /// Local dates read `YYYY-MM-DD HH:MM`, whatever the zone, with the day
+    /// within a zone's offset of the UTC one.
+    #[test]
+    fn local_times_keep_the_report_format() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000); // 2023-11-14 22:13:20 UTC
+        let text = local_time(at, "%Y-%m-%d %H:%M");
+        let (date, clock) = text.split_once(' ').unwrap();
+        assert!(["2023-11-14", "2023-11-15"].contains(&date), "{text}");
+        let (hour, minute) = clock.split_once(':').unwrap();
+        assert_eq!((hour.len(), minute.len()), (2, 2), "{text}");
+        assert!(
+            local_time(at, "%Y-%m-%d").starts_with("2023-11-1"),
+            "{text}"
+        );
+        // Before 1970 is a real date.
+        let early = local_time(UNIX_EPOCH - Duration::from_secs(86_400 * 365), "%Y");
+        assert!(["1968", "1969"].contains(&early.as_str()), "{early}");
+    }
+
+    /// A time beyond the calendar must not panic: a snapshot is untrusted.
+    #[test]
+    fn a_time_beyond_the_calendar_reads_as_unknown() {
+        let far = UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+        assert_eq!(local_time(far, "%Y-%m-%d"), "an unknown time");
+    }
 }

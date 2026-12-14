@@ -291,8 +291,8 @@ fn write_heading(
         paint(styles.size, context.size(tree.root.size))
     )?;
     let when = if snapshot {
-        let saved: chrono::DateTime<chrono::Local> = tree.scanned_at.into();
-        format!("from a snapshot taken {}", saved.format("%Y-%m-%d %H:%M"))
+        let saved = super::local_time(tree.scanned_at, "%Y-%m-%d %H:%M");
+        format!("from a snapshot taken {saved}")
     } else {
         format!("scanned in {:.2}s", tree.scan_duration.as_secs_f64())
     };

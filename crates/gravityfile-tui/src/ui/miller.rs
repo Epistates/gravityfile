@@ -893,9 +893,14 @@ impl StatefulWidget for MillerColumns<'_> {
 
 /// Format a Unix timestamp as a human-readable local date-time string.
 fn format_timestamp(secs: u64) -> String {
-    use chrono::{Local, TimeZone};
-    match Local.timestamp_opt(secs as i64, 0).single() {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+    match i64::try_from(secs)
+        .ok()
+        .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
+    {
+        Some(at) => at
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
         None => "—".to_string(),
     }
 }

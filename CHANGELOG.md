@@ -104,6 +104,16 @@ behaviour changes before upgrading.
   codes into the pipe.
 - `gravityfile-ops` no longer lists `serde_json` as a normal dependency. Only
   its tests use it.
+- Git status is loaded only for entries the scan keeps. Before, the status
+  query ignored `--no-hidden`, ignore patterns and `max_depth`, so it did work
+  and held memory for entries the tree never contained. The tree is unchanged.
+- Scanning with ignore patterns allocates less: each directory builds the
+  paths it matches in one buffer instead of one allocation per entry (about
+  27% fewer allocations on a large tree with a pattern set). Results are the
+  same.
+- `grav scan`, `diff` and `history` no longer panic on a snapshot whose time is
+  outside the calendar range (a hostile or corrupt file); they show
+  "an unknown time".
 
 ### Changed
 
@@ -112,6 +122,11 @@ behaviour changes before upgrading.
   toolchain is older. Prebuilt binaries are unaffected.
 - Copies preserve file, directory and symlink times through the standard
   library, and `gravityfile-ops` no longer depends on `filetime`.
+- `chrono`, which is unmaintained (RUSTSEC-2026-0543), is replaced by `jiff`.
+  Local dates print as before; no file format changes. The advisory exception
+  for it is gone from `deny.toml`. The exception for `bincode` (RUSTSEC-2025-0141,
+  reached through `syntect`) stays: syntect 5.3.0 is its latest release and
+  every parsing feature of it needs bincode.
 - Every dependency is updated to its latest release, including `zip` 9.9,
   `mlua` 0.12.3, `clap` 4.6.9 and `ratatui-image` 12.
 - Search: smart case now applies to glob and regex (regex was always
@@ -142,8 +157,9 @@ behaviour changes before upgrading.
   can disable plugins or set their timeout and memory.
 - The age report gains `undated_files` and `undated_size` (0 when absent). ncdu
   dumps written by grav carry `grav_target`, `grav_broken` and `mode`; other
-  readers ignore them. A theme's `muted` colour is adjusted in Latte, Nord and
-  Dracula for contrast, and text on filled cells picks the better-reading ink.
+  readers ignore them. Dumps also carry `nlink` on hard-linked files, and grav
+  reads it back (see Added). A theme's `muted` colour is adjusted in Latte,
+  Nord and Dracula for contrast, and text on filled cells picks the better-reading ink.
 - The release workflow runs with a read-only token except where it publishes,
   and only builds tags that are plain version strings on `main` with a passing
   CI run. Release archives include `THIRD-PARTY-NOTICES.html`, and every crate
@@ -151,6 +167,16 @@ behaviour changes before upgrading.
 
 ### Added
 
+- Hard-link counts: a multiply linked file now keeps its link count in the
+  tree (`FileNode::nlink`, 0 when it has a single link or the count was not
+  recorded). `grav export -f ncdu` writes it as `nlink`, as ncdu 1.16 and later
+  do, and imports of ncdu and grav dumps restore it. JSON snapshots carry an
+  `nlink` field on hard-linked files only, so exports of trees without hard
+  links are byte for byte what they were, and older snapshots still load.
+  `FileNode` gains a public field, so code that builds one with a struct
+  literal needs `nlink: 0`.
+- `GitStatusCache::initialize_filtered`, which loads git status only for what
+  a scan with a given `ScanConfig` keeps.
 - Public API: `gravityfile_core::time_serde`, `Timestamps::unknown` and
   `known_modified`, `FileNode::is_truncated`, `FileTree::{remove_all,
   is_truncated}`, `NodeBudget`, `FileTree::deserialize_with_budget`;

@@ -89,13 +89,6 @@ override-git-commit = "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
 path = "LICENSE"
 checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
 
-[chrono.clarify]
-license = "MIT"
-
-[[chrono.clarify.files]]
-path = "LICENSE.txt"
-checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
-
 [icy_sixel.clarify]
 license = "MIT"
 override-git-commit = "7baecc1bbb18ddf0ff0de83d296b4509a1b64b0f"

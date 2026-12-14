@@ -173,9 +173,9 @@ fn signed(delta: i64, context: &Context) -> String {
 }
 
 fn describe(side: &Side) -> String {
-    let when: chrono::DateTime<chrono::Local> = side.tree.scanned_at.into();
     if side.snapshot {
-        format!("a snapshot taken {}", when.format("%Y-%m-%d %H:%M"))
+        let when = super::local_time(side.tree.scanned_at, "%Y-%m-%d %H:%M");
+        format!("a snapshot taken {when}")
     } else {
         "a scan now".to_string()
     }
