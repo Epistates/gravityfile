@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "git")]
 use globset::GlobSet;
 use gravityfile_core::{GitStatus, ScanConfig};
 use tokio_util::sync::CancellationToken;
@@ -18,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 /// everything below `max_depth`. Git status must not be loaded for those: the
 /// tree has no node to carry it, and a cache that held it would disagree with
 /// the tree about what exists.
+#[cfg(feature = "git")]
 #[derive(Debug, Clone, Default)]
 struct EntryFilter {
     ignore: Option<GlobSet>,
@@ -25,6 +27,7 @@ struct EntryFilter {
     max_depth: Option<usize>,
 }
 
+#[cfg(feature = "git")]
 impl EntryFilter {
     /// Keep everything, as an unfiltered cache does.
     fn all() -> Self {
@@ -73,6 +76,23 @@ impl EntryFilter {
             }
         }
         true
+    }
+}
+
+/// Without the `git` feature nothing is queried, so there is nothing to filter.
+#[cfg(not(feature = "git"))]
+#[derive(Debug, Clone, Default)]
+struct EntryFilter;
+
+#[cfg(not(feature = "git"))]
+impl EntryFilter {
+    #[cfg(test)]
+    fn all() -> Self {
+        Self
+    }
+
+    fn from_config(_config: &ScanConfig) -> Self {
+        Self
     }
 }
 
@@ -318,7 +338,7 @@ impl GitStatusCache {
     }
 
     /// Whether the scan keeps `path` (an absolute, comparable path).
-    #[cfg(any(feature = "git", test))]
+    #[cfg(feature = "git")]
     fn in_scope(&self, path: &Path, filter: &EntryFilter) -> bool {
         if filter.is_all() {
             return true;
