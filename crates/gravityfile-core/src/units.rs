@@ -37,8 +37,10 @@ pub fn format_size(bytes: u64, units: Units) -> String {
         value /= base;
         unit += 1;
     }
-    // Rounding can carry into the next unit (999.96 kB -> "1000 kB").
-    if value >= 999.5 && unit < names.len() - 1 {
+    // Rounding can carry into the next unit (999.96 kB -> "1000 kB"; 1023.6
+    // KiB -> "1024 KiB"). Binary values from 1000 to 1023.4 stay as they are,
+    // like `du -h`, and like 1000 to 1023 bytes, which have no smaller unit.
+    if value >= base - 0.5 && unit < names.len() - 1 {
         value /= base;
         unit += 1;
     }
@@ -91,14 +93,29 @@ pub fn parse_size(input: &str) -> Result<u64, String> {
             .and_then(|value| value.checked_mul(multiplier))
             .ok_or_else(too_large);
     }
-    let value: f64 = number
-        .parse()
-        .map_err(|_| format!("{input:?} is not a size: expected a number such as 1.5GB"))?;
-    let scaled = value * multiplier as f64;
-    if !scaled.is_finite() || scaled >= u64::MAX as f64 {
-        return Err(too_large());
+    // A decimal amount is scaled exactly, in integers, and rounded to the
+    // nearest byte: a float product can land a byte away from the true value.
+    let not_a_size = || format!("{input:?} is not a size: expected a number such as 1.5GB");
+    let (whole, fraction) = number.split_once('.').ok_or_else(not_a_size)?;
+    if (whole.is_empty() && fraction.is_empty()) || fraction.contains('.') {
+        return Err(not_a_size());
     }
-    Ok(scaled as u64)
+    // Digits beyond the 18th change the result by less than a byte.
+    let fraction = &fraction[..fraction.len().min(18)];
+    let scale = 10u128.pow(fraction.len() as u32);
+    let digits = |text: &str| -> Result<u128, String> {
+        if text.is_empty() {
+            Ok(0)
+        } else {
+            text.parse().map_err(|_| too_large())
+        }
+    };
+    let scaled = digits(whole)?
+        .checked_mul(scale)
+        .and_then(|whole| whole.checked_add(digits(fraction).ok()?))
+        .and_then(|amount| amount.checked_mul(u128::from(multiplier)))
+        .ok_or_else(too_large)?;
+    u64::try_from((scaled + scale / 2) / scale).map_err(|_| too_large())
 }
 
 /// Format a count with thousands separators: `300,020`.
@@ -193,6 +210,12 @@ mod tests {
         assert_eq!(format_size(140_000_000_000, Units::Si), "140 GB");
         assert_eq!(format_size(999_960, Units::Si), "1.00 MB");
         assert_eq!(format_size(1023, Units::Binary), "1023 B");
+        // Binary values just under the next unit read like `du -h`, as bytes do.
+        assert_eq!(format_size(1000 * 1024, Units::Binary), "1000 KiB");
+        assert_eq!(format_size(1023 * 1024, Units::Binary), "1023 KiB");
+        assert_eq!(format_size(1024 * 1024 - 1, Units::Binary), "1.00 MiB");
+        assert_eq!(format_size(1024 * 1024, Units::Binary), "1.00 MiB");
+        assert_eq!(format_size(1000 * 1024 * 1024, Units::Binary), "1000 MiB");
         assert_eq!(format_size(1 << 30, Units::Binary), "1.00 GiB");
         assert_eq!(format_size(u64::MAX, Units::Si), "18.4 EB");
         assert_eq!(format_size(u64::MAX, Units::Binary), "16.0 EiB");
@@ -213,6 +236,21 @@ mod tests {
         assert_eq!(parse_size(" 100MB "), Ok(100_000_000));
         assert_eq!(parse_size("1.5 gb"), Ok(1_500_000_000));
         assert_eq!(parse_size("1GiB"), Ok(1 << 30));
+        // Scaled exactly, then rounded to the nearest byte.
+        assert_eq!(parse_size("0.1GiB"), Ok(107_374_182));
+        // A float product of these came out a byte or more short.
+        assert_eq!(parse_size("1.001kB"), Ok(1_001));
+        assert_eq!(parse_size("1.003MB"), Ok(1_003_000));
+        assert_eq!(parse_size("1.003GB"), Ok(1_003_000_000));
+        assert_eq!(parse_size("0.3kB"), Ok(300));
+        assert_eq!(parse_size("2.3 kB"), Ok(2_300));
+        assert_eq!(parse_size("1.1MiB"), Ok(1_153_434));
+        assert_eq!(parse_size(".5kB"), Ok(500));
+        assert_eq!(parse_size("5.kB"), Ok(5_000));
+        assert_eq!(parse_size("0.5"), Ok(1));
+        assert_eq!(parse_size("0.4999"), Ok(0));
+        assert_eq!(parse_size("1.0000000000000000000009GB"), Ok(1_000_000_000));
+        assert_eq!(parse_size("18446744073709551615.4"), Ok(u64::MAX));
         assert_eq!(parse_size("18446744073709551615"), Ok(u64::MAX));
         for invalid in [
             "",
@@ -222,6 +260,11 @@ mod tests {
             "1e400GB",
             "18446744073709551616",
             "20000PB",
+            ".",
+            ".kB",
+            "1.2.3kB",
+            "18446744073709551615.5",
+            "99999999999999999999999999999999999999999.5",
         ] {
             assert!(parse_size(invalid).is_err(), "{invalid}");
         }
