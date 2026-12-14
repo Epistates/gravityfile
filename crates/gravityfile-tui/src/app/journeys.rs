@@ -1241,7 +1241,8 @@ async fn a_scan_that_finishes_in_the_background_is_recorded_in_the_history() {
     let file = place.path().join("history.jsonl");
     harness.app.history_file = Some(file.clone());
     let finished = harness.scan_of_fixture();
-    let expected = finished.stats.total_size;
+    // The record holds the root's size, directories' own blocks included.
+    let expected = finished.total_size();
     let (sender, _token, _outside, far) = running_scan_with_a_tab_outside(&mut harness).await;
     harness.press_unsettled("2").await;
     deliver_until(&mut harness, |app| app.pending_reach.is_none()).await;
@@ -1536,8 +1537,11 @@ async fn right_clicking_marks_the_row_under_the_pointer_after_scrolling() {
 
 #[tokio::test]
 async fn clicks_outside_the_list_rows_do_nothing() {
+    // Wide enough for Miller's list column to show whole names, whichever
+    // entry a platform sorts first.
+    const WIDTH: u16 = 160;
     for miller in [false, true] {
-        let mut harness = Harness::scanned().await;
+        let mut harness = Harness::scanned_sized(WIDTH, 30).await;
         if miller {
             harness.app.toggle_layout();
         }
@@ -1545,9 +1549,9 @@ async fn clicks_outside_the_list_rows_do_nothing() {
         let row = harness.row_of("copy-a.bin");
         let selected = harness.selected();
         // Beside the list: the details panel, or Miller's preview column.
-        harness.right_click(98, row).await;
+        harness.right_click(WIDTH - 2, row).await;
         assert!(harness.app.marked.is_empty(), "{miller} right click aside");
-        harness.click(98, row + 1).await;
+        harness.click(WIDTH - 2, row + 1).await;
         assert_eq!(harness.selected(), selected, "{miller} click aside");
         // The border under the list and the footer below it.
         let rows = harness.app.list_rows.get();
@@ -1741,7 +1745,8 @@ async fn unread_directories_are_listed_in_the_background() {
 /// The quick listing of the fixture, as before a scan finishes, with a finished
 /// scan of `src` kept in the cache. Returns that scan's size for `src`.
 async fn quick_listing_with_a_cached_scan_of_src() -> (Harness, u64) {
-    let mut harness = Harness::scanned().await;
+    // Wide enough for Miller's list column to show whole names.
+    let mut harness = Harness::scanned_sized(160, 30).await;
     let quick = gravityfile_scan::quick_list(harness.root(), None).unwrap();
     harness.app.install_tree(quick);
     harness.app.has_full_scan = false;

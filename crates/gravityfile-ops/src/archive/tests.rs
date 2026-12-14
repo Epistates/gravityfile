@@ -2244,11 +2244,10 @@ fn zip_round_trip_preserves_modification_times_of_files_and_directories() {
     std::fs::write(source.join("sub/file.txt"), "data").unwrap();
     let file_time = UNIX_EPOCH + Duration::from_secs(1_234_567_890);
     let directory_time = UNIX_EPOCH + Duration::from_secs(1_100_000_000);
+    // `set_times` opens the path with the access each platform needs to
+    // change a time, which a plain read-only `File::open` lacks on Windows.
     let set = |path: PathBuf, time: SystemTime| {
-        std::fs::File::open(&path)
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
+        std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(time)).unwrap();
     };
     set(source.join("sub/file.txt"), file_time);
     set(source.join("sub"), directory_time);

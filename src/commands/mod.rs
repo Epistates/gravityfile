@@ -121,7 +121,12 @@ mod tests {
     /// A time beyond the calendar must not panic: a snapshot is untrusted.
     #[test]
     fn a_time_beyond_the_calendar_reads_as_unknown() {
-        let far = UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+        // The furthest time this platform can hold: Windows stops near the
+        // year 30800, which is still past the calendar's 9999.
+        let far = [u64::MAX / 2, 1 << 39]
+            .into_iter()
+            .find_map(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+            .expect("a time past the year 9999");
         assert_eq!(local_time(far, "%Y-%m-%d"), "an unknown time");
     }
 }

@@ -525,7 +525,12 @@ impl App {
             settings_saved_tx,
             settings_saved_rx,
             saves_queued: std::collections::VecDeque::new(),
-            settings_writer: Arc::new(UserSettings::save),
+            // Tests change settings all the time; none may write the real file.
+            settings_writer: if cfg!(test) {
+                Arc::new(|_| Ok(()))
+            } else {
+                Arc::new(UserSettings::save)
+            },
             parked_scans: Vec::new(),
             pending_reach: None,
             reach_seq: 0,
