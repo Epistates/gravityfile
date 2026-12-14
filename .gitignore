@@ -12,3 +12,4 @@ __pycache__/
 *.snap.new
 *.pending-snap
 /.worktrees/
+/THIRD-PARTY-NOTICES.html

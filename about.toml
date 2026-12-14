@@ -16,6 +16,15 @@ license = "Apache-2.0"
 path = "LICENSE-APACHE"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 
+# Triple-licensed (CC0-1.0 OR MIT-0 OR Apache-2.0) with only the CC0 text in the
+# package: attribute it under CC0-1.0, which is accepted above.
+[dunce.clarify]
+license = "CC0-1.0"
+
+[[dunce.clarify.files]]
+path = "LICENSE"
+checksum = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+
 [ryu.clarify]
 license = "Apache-2.0"
 
