@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [snapshot, units, history, glob, tree_json, plugin_manifest]
+        target: [snapshot, units, history, glob, tree_json, plugin_manifest, keymap]
     env:
       SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && 60 || 1200 }}
     steps:

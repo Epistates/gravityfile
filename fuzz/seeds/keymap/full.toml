@@ -1,0 +1,11 @@
+[[keymap]]
+on = "<C-n>"
+run = "move_down"
+
+[[keymap]]
+on = ["<S-Tab>", "<F5>", "<A-x>", "<lt>"]
+run = "next_tab"
+
+[[keymap]]
+on = "y"
+run = "none"

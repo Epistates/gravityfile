@@ -19,6 +19,10 @@ mod ui;
 use app::App;
 pub use app::AppResult;
 
+/// Entry points for the fuzz targets; not part of the public API.
+#[doc(hidden)]
+pub use keymap::fuzzing;
+
 /// Configuration for the TUI application.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]

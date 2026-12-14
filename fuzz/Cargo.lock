@@ -1289,6 +1289,7 @@ dependencies = [
  "gravityfile-core",
  "gravityfile-plugin",
  "gravityfile-scan",
+ "gravityfile-tui",
  "libfuzzer-sys",
  "serde_json",
  "toml",
