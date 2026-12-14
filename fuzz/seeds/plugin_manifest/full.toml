@@ -1,0 +1,16 @@
+name = "size-warn"
+version = "1.2.3"
+description = "Warn about big scans"
+author = "someone"
+url = "https://example.invalid/size-warn"
+runtime = "lua"
+entry = "main.lua"
+min_version = "0.4.0"
+
+[hooks]
+on_scan_complete = true
+
+[permissions]
+filesystem = "read"
+network = false
+commands = ["git"]

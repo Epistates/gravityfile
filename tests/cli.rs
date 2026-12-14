@@ -383,6 +383,63 @@ fn closed_stdout_does_not_panic() {
     }
 }
 
+/// Standard output whose reader is gone: every write fails with a broken pipe,
+/// however early the child writes. The reader is returned to keep the peer
+/// alive for the duration of the test.
+#[cfg(unix)]
+fn closed_stdout() -> (std::process::Stdio, std::os::unix::net::UnixStream) {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (writer, reader) = UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    (std::process::Stdio::from(OwnedFd::from(writer)), reader)
+}
+
+#[cfg(unix)]
+#[test]
+fn printing_commands_treat_a_closed_stdout_as_success() {
+    use std::process::Stdio;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    for arguments in [
+        vec!["init", "bash"],
+        vec!["init", "fish"],
+        vec!["completions", "fish"],
+        vec!["completions", "bash"],
+        vec!["man"],
+        vec!["scan", path],
+        vec!["export", path],
+    ] {
+        let (stdout, _reader) = closed_stdout();
+        let output = grav()
+            .args(&arguments)
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+        assert!(stderr.is_empty(), "{arguments:?}: {stderr}");
+    }
+}
+
+#[test]
+fn the_explorer_refuses_to_run_without_a_terminal() {
+    use std::process::Stdio;
+    let directory = tempfile::tempdir().unwrap();
+    let output = grav()
+        .arg(directory.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    // Nothing for a terminal: no mode switches, no escape sequences.
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: the explorer needs a terminal; try `grav scan` for a report\n"
+    );
+}
+
 #[test]
 fn strict_mode_does_not_report_success_when_stdout_is_closed() {
     use std::process::Stdio;
@@ -505,7 +562,7 @@ fn init_and_completions_print_scripts() {
         let output = run(&["init", shell]);
         assert!(output.status.success());
         let script = String::from_utf8(output.stdout).unwrap();
-        assert!(script.contains("command grav --cwd-file="), "{shell}");
+        assert!(script.contains("command grav "), "{shell}");
     }
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
         let output = run(&["completions", shell]);
@@ -515,6 +572,261 @@ fn init_and_completions_print_scripts() {
     let output = run(&["man"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains(".TH grav"));
+}
+
+/// The wrapper `grav init` prints, loaded into a real shell, running the real
+/// binary: subcommands and their options must reach it untouched.
+#[cfg(unix)]
+#[test]
+fn shell_wrappers_pass_every_command_through() {
+    use std::process::Stdio;
+    let binary_directory = std::path::Path::new(GRAV).parent().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(binary_directory.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut qualified = 0;
+    for (shell, flags, status) in [
+        ("bash", &["--norc"][..], "$?"),
+        ("zsh", &["-f"][..], "$?"),
+        ("fish", &["--no-config"][..], "$status"),
+    ] {
+        let Some(shell_path) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|directory| directory.join(shell))
+            .find(|candidate| candidate.is_file())
+        else {
+            eprintln!("skipping {shell}: not installed");
+            continue;
+        };
+        qualified += 1;
+        let work = tempfile::tempdir().unwrap();
+        let temporary = work.path().join("tmp");
+        let tree = work.path().join("tree");
+        std::fs::create_dir_all(&temporary).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("big-file"), vec![b'x'; 8192]).unwrap();
+        let wrapper = work.path().join(format!("grav.{shell}"));
+        std::fs::write(&wrapper, run(&["init", shell]).stdout).unwrap();
+        let script = format!(
+            "source \"$WRAPPER\"\n\
+             grav scan --top 2 \"$TREE\"\n\
+             echo \"scan-status={status}\"\n\
+             grav scan \"$TREE\" -f json --limit 1\n\
+             echo \"json-status={status}\"\n\
+             grav completions bash | head -c 20 >/dev/null\n\
+             grav export \"$TREE\" -f ncdu\n\
+             echo \"export-status={status}\"\n\
+             grav scan \"$TREE/missing\"\n\
+             echo \"missing-status={status}\"\n\
+             grav --version\n\
+             pwd\n"
+        );
+        let output = Command::new(&shell_path)
+            .args(flags)
+            .arg("-c")
+            .arg(script)
+            .current_dir(work.path())
+            .env("PATH", &path)
+            .env("TMPDIR", &temporary)
+            .env("WRAPPER", &wrapper)
+            .env("TREE", &tree)
+            .env_remove("GRAVITYFILE_CWD_FILE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in [
+            "big-file",
+            "scan-status=0",
+            "\"schema_version\"",
+            "json-status=0",
+            "\"progname\"",
+            "export-status=0",
+            "missing-status=1",
+            "grav ",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "{shell}: {expected:?} missing\n{stdout}\n{stderr}"
+            );
+        }
+        assert!(stderr.contains("cannot open"), "{shell}: {stderr}");
+        assert!(!stderr.contains("unexpected argument"), "{shell}: {stderr}");
+        assert!(
+            stdout.trim_end().ends_with(&*work.path().to_string_lossy())
+                || stdout
+                    .trim_end()
+                    .ends_with(&*work.path().canonicalize().unwrap().to_string_lossy()),
+            "{shell}: the working directory moved\n{stdout}"
+        );
+        // The wrapper's handoff file is removed again.
+        assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0, "{shell}");
+    }
+    assert!(qualified > 0, "no shell to test with");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_replaces_a_file_without_changing_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("file"), b"data").unwrap();
+    let destination = fixture.path().join("shared.json");
+    std::fs::write(&destination, b"old").unwrap();
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let export = |destination: &std::path::Path| {
+        let output = run(&[
+            "export",
+            tree.to_str().unwrap(),
+            "-o",
+            destination.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    export(&destination);
+    assert_eq!(mode(&destination), 0o644);
+    assert!(
+        std::fs::read_to_string(&destination)
+            .unwrap()
+            .contains("schema_version")
+    );
+    let fresh = fixture.path().join("private.json");
+    export(&fresh);
+    assert_eq!(mode(&fresh), 0o600);
+}
+
+#[test]
+fn duplicates_of_a_snapshot_say_they_read_live_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), b"original").unwrap();
+    std::fs::write(tree.join("b"), b"original").unwrap();
+    let snapshot = fixture.path().join("snapshot.json");
+    let output = run(&[
+        "export",
+        tree.to_str().unwrap(),
+        "-o",
+        snapshot.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    // The files change after the snapshot was taken.
+    std::fs::write(tree.join("a"), b"replaced and longer").unwrap();
+    std::fs::write(tree.join("b"), b"replaced and longer").unwrap();
+    let snapshot = snapshot.to_str().unwrap();
+
+    let output = run(&["duplicates", snapshot, "--min-size", "0", "-f", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: a snapshot holds no file contents"),
+        "{stderr}"
+    );
+    let report = json(&output);
+    assert_eq!(report["parameters"]["input"], "snapshot");
+    assert_eq!(report["parameters"]["contents"], "live_files");
+    assert_eq!(report["parameters"]["min_size"], 0);
+
+    let output = run(&[
+        "duplicates",
+        tree.to_str().unwrap(),
+        "--min-size",
+        "0",
+        "-f",
+        "json",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let report = json(&output);
+    assert_eq!(report["parameters"]["input"], "directory");
+    assert!(report["parameters"].get("contents").is_none());
+}
+
+/// Every `--flag` the documentation mentions exists in the command-line
+/// interface, apart from those of other programs.
+#[test]
+fn documented_flags_exist() {
+    const OTHER_PROGRAMS: &[&str] = &["--proto", "--tlsv1.2", "--locked", "--repo", "--wait"];
+    let mut help = String::new();
+    for command in [
+        "",
+        "scan",
+        "duplicates",
+        "age",
+        "diff",
+        "history",
+        "export",
+        "init",
+        "completions",
+    ] {
+        let mut args = vec!["--help"];
+        if !command.is_empty() {
+            args.insert(0, command);
+        }
+        help.push_str(&String::from_utf8(run(&args).stdout).unwrap());
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for document in [
+        "README.md",
+        "docs/REPORTS.md",
+        "docs/ARCHITECTURE.md",
+        "docs/PLUGINS.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(document)).unwrap();
+        for word in text.split(|c: char| !(c == '-' || c == '.' || c.is_ascii_alphanumeric())) {
+            let flag = word.trim_end_matches(['.', '-']);
+            if !flag.starts_with("--")
+                || !flag[2..].starts_with(|c: char| c.is_ascii_alphabetic())
+                || OTHER_PROGRAMS.contains(&flag)
+            {
+                continue;
+            }
+            assert!(
+                help.contains(flag),
+                "{document} mentions {flag}, which no `grav` command has"
+            );
+        }
+    }
+    // The report kinds the code emits are all documented.
+    let reports = std::fs::read_to_string(root.join("docs/REPORTS.md")).unwrap();
+    for kind in [
+        "scan",
+        "top",
+        "types",
+        "duplicates",
+        "age",
+        "diff",
+        "history",
+    ] {
+        assert!(reports.contains(&format!("`{kind}`")), "{kind}");
+    }
+}
+
+/// Every published crate carries the licence texts, which `cargo package` only
+/// includes when they sit in the crate's own directory.
+#[test]
+fn every_crate_carries_the_workspace_licences() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut crates = 0;
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let directory = entry.unwrap().path();
+        crates += 1;
+        for name in ["LICENSE-MIT", "LICENSE-APACHE"] {
+            assert_eq!(
+                std::fs::read(directory.join(name)).unwrap_or_default(),
+                std::fs::read(root.join(name)).unwrap(),
+                "{} differs from the workspace {name}",
+                directory.display()
+            );
+        }
+    }
+    assert!(crates >= 6);
 }
 
 #[test]

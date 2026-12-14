@@ -1,0 +1,13 @@
+---
+source: tests/snapshots.rs
+description: "grav history [ROOT]"
+expression: shown
+---
+exit: 0
+--- stdout
+[ROOT]  3 scans, [TIME] to [TIME]
+
+[TIME]    1.00 MB
+[TIME]    1.50 MB     +500 kB  media +500 kB
+[TIME]    1.40 MB     -100 kB  media -100 kB
+--- stderr

@@ -1,0 +1,9 @@
+---
+source: tests/snapshots.rs
+description: grav history --all
+expression: shown
+---
+exit: 0
+--- stdout
+  1.40 MB  [ROOT]  3 scans, latest [TIME]
+--- stderr

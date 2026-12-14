@@ -10,7 +10,11 @@ const AFTER_HELP: &str = "\
 Run `grav` with no command to open the explorer.
 
 Exit status: 0 success, 1 error, 2 usage error, 3 incomplete results with
---strict, 130 interrupted.";
+--strict, 128 plus the signal number when interrupted (130 for Ctrl-C).";
+
+/// The shell wrappers pass the directory handoff file through this variable. A
+/// flag would make clap read a subcommand as the explorer's directory.
+pub const CWD_FILE_ENV: &str = "GRAVITYFILE_CWD_FILE";
 
 /// Disk usage analyzer and file explorer.
 #[derive(Debug, Parser)]
@@ -35,7 +39,12 @@ pub struct Cli {
     pub apparent_size: bool,
 
     /// Write the explorer's directory at exit to FILE (see `grav init`)
-    #[arg(long, value_name = "FILE")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = CWD_FILE_ENV,
+        hide_env_values = true
+    )]
     pub cwd_file: Option<PathBuf>,
 
     /// Print the explorer's directory at exit

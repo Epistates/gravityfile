@@ -36,7 +36,7 @@ pub fn run(command: &HistoryCommand, context: &Context) -> Result<Completeness> 
         state: gravityfile_analyze::AnalysisState::Complete,
         ..AnalysisStatus::default()
     };
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     if command.all {
         let records = history::read(&file, None)
             .wrap_err_with(|| format!("cannot read {}", file.display()))?;

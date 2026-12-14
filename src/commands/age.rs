@@ -30,7 +30,7 @@ pub fn run(command: &AgeCommand, context: &Context) -> Result<Completeness> {
     let report = AgeAnalyzer::with_config(config)
         .map_err(|error| eyre!(error))?
         .analyze(&tree, context.cancel.clone());
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     match command.output.format {
         Format::Json => {
             let mut envelope = ReportEnvelope::new("age", &tree, &report.status, &report);

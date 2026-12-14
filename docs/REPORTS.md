@@ -1,15 +1,16 @@
 # Reports and automation
 
-`grav scan`, `duplicates` and `age` print text by default and JSON with
-`-f json`. `grav export` always writes JSON. Every JSON document has the same
-envelope, so a consumer can tell what it is looking at before reading the data.
+`grav scan` (including `--top` and `--by-type`), `duplicates`, `age`, `diff`
+and `history` print text by default and JSON with `-f json`. `grav export`
+always writes JSON. Every JSON document has the same envelope, so a consumer can
+tell what it is looking at before reading the data.
 
 ## Envelope
 
 ```json
 {
   "schema_version": 2,
-  "tool_version": "0.4.0",
+  "tool_version": "x.y.z",
   "kind": "scan",
   "root": "/data",
   "scope": { "root": "/data", "apparent_size": false, "max_entries": null, "...": "..." },
@@ -28,10 +29,11 @@ envelope, so a consumer can tell what it is looking at before reading the data.
 | Field | Meaning |
 |---|---|
 | `schema_version` | Incremented on any incompatible change to the envelope or a `data` shape. Require the version you understand. |
-| `kind` | `scan` (from `scan` and `export`), `duplicates` or `age`. |
-| `root` | The canonical directory that was scanned. |
-| `scope` | The effective scan configuration: size measure, hard links, symlinks, filesystems, hidden files, excludes, entry limit. |
-| `parameters` | The command's own options: `depth`/`limit` for `scan`, the analysis configuration for `duplicates` and `age`, `null` for `export`. |
+| `tool_version` | The version of `grav` that wrote the report. |
+| `kind` | `scan` (from `scan` and `export`), `top` (`scan --top`), `types` (`scan --by-type`), `duplicates`, `age`, `diff` or `history`. |
+| `root` | The canonical directory that was scanned. For `diff`, the older side's root. |
+| `scope` | The effective scan configuration: size measure, hard links, symlinks, filesystems, hidden files, excludes, entry limit. Absent from `history`, which spans several scans. |
+| `parameters` | The command's own options: `depth`/`limit` for `scan` and `diff`, `count` for `top`, `limit` for `types` and `history`, the analysis configuration (plus `input`, see below) for `duplicates` and `age`, `null` for `export` and `history --all`. |
 | `status` | Whether the results cover everything in scope. See [Completeness](#completeness). |
 | `data` | The command's results, below. |
 
@@ -75,6 +77,24 @@ truncation and `groups_omitted`.
 
 **`age`** contains the age distribution (`buckets`), `stale_directories`, and
 `stale_directory_status`.
+
+**`top`** (`scan --top N`) has the `total` and the `files` anywhere below the
+root, largest first, each with a root-relative `path` and `size`. **`types`**
+(`scan --by-type`) has the `total` and `types`, one row per `extension` (`null`
+for files without one) with `files` and `size`, largest first, at most `--limit`
+rows.
+
+**`diff`** has `old` and `new`, each with `root`, `scanned_at`, `snapshot`
+(read from a saved snapshot rather than scanned now), `size` and `files`, then
+`old_size`, `new_size`, `delta` and `entries`. Each entry has a root-relative
+`path`, `depth`, `change` (`added`, `removed` or `changed`), `is_dir`, the
+sizes on each side that exist, and `delta`, largest change first.
+
+**`history`** has `scans`, the recorded scans of one directory (`at`, `apparent`,
+`size`, `files`, `directories`, `top`), each with the `change` in bytes since
+the previous scan measured the same way and the top-level `largest_change`.
+`history --all` has a list of directories with their `scans` count, `first` and
+`last` times and latest `size`.
 
 ## Sizes
 
@@ -132,7 +152,7 @@ the exit status, before treating an empty result as evidence.
 | 1 | The command failed. No report is promised. |
 | 2 | Invalid arguments. |
 | 3 | `--strict` and the results are incomplete. The report is still written. |
-| 130, 143 | Interrupted by SIGINT or SIGTERM (Ctrl-C or Ctrl-Break on Windows). A second signal exits immediately. |
+| 128 + signal | Interrupted: 130 for SIGINT (Ctrl-C, or Ctrl-Break on Windows), 143 for SIGTERM. A second signal exits immediately. |
 
 With `--strict`, a reader closing the pipe early is a failure (status 1),
 because the report was not fully delivered.
@@ -146,6 +166,11 @@ temporary file beside `FILE`, syncs it, and renames it into place; the previous
 file survives any failure up to that rename. A symlink at `FILE` is replaced,
 not followed. On Unix the containing directory is synced afterwards; if that
 fails the error says the export was published but durability is uncertain.
+
+A new export file is readable by its owner alone (mode 0600), because file
+names can be private. Replacing an existing regular file keeps that file's
+permission bits (setuid, setgid and sticky bits excepted), so a shared export
+stays shared; `chmod` a new file to share it.
 
 `--max-entries N` fails the command before any output if the scan reaches more
 than `N` entries below the root, and leaves an existing export untouched. It
@@ -164,7 +189,11 @@ dumps made by `ncdu -o` and by grav 0.3. Because every entry keeps its own
 length and blocks, `-A` and `-l` re-measure a snapshot exactly as a fresh scan
 would. Options that only make sense while walking a filesystem (`-L`,
 `--cross-fs`, `--no-hidden`, `-e`, `-j`, `--git`) are rejected. `duplicates`
-re-reads the files the snapshot names, so it only works where they still exist.
+re-reads the files the snapshot names, because a snapshot holds no contents: it
+only works where those files still exist, and it describes them as they are
+now, not as they were when the snapshot was taken. It says so on stderr, and
+its JSON `parameters` carry `"input": "snapshot"` and `"contents": "live_files"`
+(a directory scan has `"input": "directory"` and no `contents`).
 
 Both readers stream: neither the nesting depth nor the size of a snapshot is
 limited by the stack, and a 300,000-entry snapshot loads in a fraction of the

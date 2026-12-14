@@ -1,0 +1,116 @@
+---
+source: tests/snapshots.rs
+description: grav diff -f json before.json after.json
+expression: run(args)
+---
+exit: 0
+--- stdout
+{
+  "schema_version": 2,
+  "tool_version": "[VERSION]",
+  "kind": "diff",
+  "root": "/srv/data",
+  "scope": {
+    "root": "/srv/data",
+    "follow_symlinks": false,
+    "cross_filesystems": false,
+    "apparent_size": false,
+    "count_hard_links": false,
+    "max_depth": null,
+    "max_entries": null,
+    "ignore_patterns": [],
+    "threads": 0,
+    "include_hidden": true,
+    "git_status": false
+  },
+  "parameters": {
+    "depth": 2,
+    "limit": 10
+  },
+  "status": {
+    "state": "complete",
+    "scan_warning_count": 0,
+    "issue_count": 0,
+    "issues": [],
+    "issues_omitted": 0
+  },
+  "data": {
+    "old": {
+      "root": "/srv/data",
+      "scanned_at": {
+        "secs_since_epoch": 1700000000,
+        "nanos_since_epoch": 0
+      },
+      "snapshot": true,
+      "size": 20254720,
+      "files": 7
+    },
+    "new": {
+      "root": "/srv/data",
+      "scanned_at": {
+        "secs_since_epoch": 1710000000,
+        "nanos_since_epoch": 0
+      },
+      "snapshot": true,
+      "size": 26865664,
+      "files": 8
+    },
+    "old_size": 20254720,
+    "new_size": 26865664,
+    "delta": 6610944,
+    "entries": [
+      {
+        "path": "cache",
+        "depth": 1,
+        "change": "added",
+        "is_dir": true,
+        "new_size": 5005312,
+        "delta": 5005312
+      },
+      {
+        "path": "photos",
+        "depth": 1,
+        "change": "changed",
+        "is_dir": true,
+        "old_size": 7311360,
+        "new_size": 9814016,
+        "delta": 2502656
+      },
+      {
+        "path": "photos/sunset.jpg",
+        "depth": 2,
+        "change": "added",
+        "is_dir": false,
+        "new_size": 2502656,
+        "delta": 2502656
+      },
+      {
+        "path": "code",
+        "depth": 1,
+        "change": "changed",
+        "is_dir": true,
+        "old_size": 933888,
+        "new_size": 36864,
+        "delta": -897024
+      },
+      {
+        "path": "code/build.log",
+        "depth": 2,
+        "change": "removed",
+        "is_dir": false,
+        "old_size": 901120,
+        "delta": -901120
+      },
+      {
+        "path": "code/main.rs",
+        "depth": 2,
+        "change": "changed",
+        "is_dir": false,
+        "old_size": 28672,
+        "new_size": 32768,
+        "delta": 4096
+      }
+    ]
+  }
+}
+--- stderr

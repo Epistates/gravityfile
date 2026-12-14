@@ -28,7 +28,7 @@ pub fn run(command: &DiffCommand, context: &Context) -> Result<Completeness> {
     let diff = gravityfile_analyze::diff(&old.tree.root, &new.tree.root, options, &context.cancel)
         .ok_or_else(|| eyre!("operation interrupted"))?;
     let status = status(&old.tree, &new.tree);
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = anstream::stdout().lock();
     match command.output.format {
         Format::Json => {
             let report = Report {

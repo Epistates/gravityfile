@@ -1,0 +1,19 @@
+---
+source: tests/snapshots.rs
+description: "grav duplicates -A --min-size 0 [ROOT]"
+expression: "run_with(&args, &[], &[(&root, \"[ROOT]\")])"
+---
+exit: 0
+--- stdout
+[ROOT]  10.0 kB wasted
+2 groups of identical files, 5 files with copies, 6 files compared
+
+10.0 kB wasted  3 copies of 5.00 kB
+  [ROOT]/copies/duplicate.bin
+  [ROOT]/copies/third.bin
+  [ROOT]/original.bin
+
+12 B wasted  2 copies of 12 B
+  [ROOT]/pair-a.txt
+  [ROOT]/pair-b.txt
+--- stderr

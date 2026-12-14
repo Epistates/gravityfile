@@ -20,8 +20,9 @@ with a scriptable CLI for reports.
   files go to the Trash rather than being destroyed.
 - **Previews** with syntax highlighting, hex view, archive listings and images.
 - **Git status** for every file.
-- **Reports for scripts:** `scan`, `duplicates`, `age` and `export` emit
-  versioned JSON with explicit completeness and meaningful exit codes.
+- **Reports for scripts:** `scan`, `duplicates`, `age`, `diff`, `history` and
+  `export` emit versioned JSON with explicit completeness and meaningful exit
+  codes.
 - **Lua plugins**, each in its own supervised process.
 
 ## Install
@@ -72,8 +73,8 @@ grav age ~/work --stale 6mo
 
 Sizes use decimal units (`1 kB = 1000 B`, like Finder); add `--binary` for
 `KiB`, `MiB`. The explorer shows disk usage; `-A` or the `b` key switches to
-file lengths without rescanning. Every report command accepts the same scan
-options:
+file lengths without rescanning. `scan`, `duplicates`, `age` and `export`
+accept the same scan options (`diff` takes only `-A` and `-l`, `history` none):
 
 | Option | Effect |
 |---|---|
@@ -85,6 +86,7 @@ options:
 | `-e`, `--exclude GLOB` | Skip matching names or paths (repeatable) |
 | `-j`, `--threads N` | Scanning threads |
 | `--git` | Annotate entries with Git status |
+| `--max-entries N` | Fail if the scan reaches more than N entries |
 
 ### Shell integration
 
@@ -96,6 +98,10 @@ eval "$(command grav init zsh)"     # ~/.zshrc
 eval "$(command grav init bash)"    # ~/.bashrc
 command grav init fish | source     # ~/.config/fish/config.fish
 ```
+
+The function passes the file it reads the directory from in the
+`GRAVITYFILE_CWD_FILE` environment variable, so every `grav` command keeps
+working through it.
 
 Completions: `grav completions <bash|zsh|fish|elvish|powershell>`.
 
@@ -173,8 +179,10 @@ Windows), or under `$GRAVITYFILE_HOME/config` when that variable is set.
 
 ### Snapshots
 
-Save a scan and look at it later, or somewhere else. Any command that takes a
-directory also takes a snapshot, and ncdu dumps work too:
+Save a scan and look at it later, or somewhere else. `scan`, `duplicates`,
+`age`, `export` and `diff` take a snapshot wherever they take a directory, and
+ncdu dumps work too (`duplicates` compares the files now at the snapshot's
+paths, because a snapshot holds no contents):
 
 ```sh
 grav export / -o root.json.zst          # complete scan, zstd-compressed

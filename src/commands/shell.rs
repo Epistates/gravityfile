@@ -17,17 +17,27 @@ pub fn init_script(shell: InitShell) -> &'static str {
 }
 
 pub fn init(shell: InitShell, output: &mut impl Write) -> Result<()> {
-    output.write_all(init_script(shell).as_bytes())?;
-    Ok(())
+    emit(init_script(shell).as_bytes(), output)
 }
 
 pub fn completions(shell: clap_complete::Shell, output: &mut impl Write) -> Result<()> {
-    clap_complete::generate(shell, &mut Cli::command(), "grav", output);
-    Ok(())
+    // `clap_complete::generate` panics when a write fails, so a reader that
+    // closes early (`grav completions fish | head`) must not reach it.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "grav", &mut script);
+    emit(&script, output)
 }
 
 pub fn man(output: &mut impl Write) -> Result<()> {
-    clap_mangen::Man::new(Cli::command()).render(output)?;
+    let mut page = Vec::new();
+    clap_mangen::Man::new(Cli::command()).render(&mut page)?;
+    emit(&page, output)
+}
+
+/// Write `text` and flush, so that a closed pipe is reported here.
+fn emit(text: &[u8], output: &mut impl Write) -> Result<()> {
+    output.write_all(text)?;
+    output.flush()?;
     Ok(())
 }
 
@@ -40,8 +50,13 @@ mod tests {
     fn wrappers_invoke_the_binary_not_themselves() {
         for shell in InitShell::value_variants() {
             let script = init_script(*shell);
-            assert!(script.contains("command grav --cwd-file="), "{shell:?}");
+            assert!(
+                script.contains("GRAVITYFILE_CWD_FILE=\"$tmp\" command grav "),
+                "{shell:?}"
+            );
             assert!(!script.contains("gravityfile --cwd-file"), "{shell:?}");
+            // A flag would make clap read the subcommand as a directory.
+            assert!(!script.contains("--cwd-file"), "{shell:?}");
         }
     }
 
