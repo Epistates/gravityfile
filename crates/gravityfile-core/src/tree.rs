@@ -487,7 +487,7 @@ fn node_at_mut<'a>(root: &'a mut FileNode, chain: &[usize]) -> &'a mut FileNode 
 fn holds_counted_link(node: &FileNode) -> bool {
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
-        if node.inode.is_some() && !node.is_dir() && node.size > 0 {
+        if node.inode.is_some() && node.size > 0 {
             return true;
         }
         pending.extend(&node.children);
@@ -499,7 +499,7 @@ fn holds_counted_link(node: &FileNode) -> bool {
 fn holds_link(node: &FileNode) -> bool {
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
-        if node.inode.is_some() && !node.is_dir() {
+        if node.inode.is_some() {
             return true;
         }
         pending.extend(&node.children);

@@ -1517,3 +1517,253 @@ fn invalid_and_mutated_scopes_are_honored_by_both_scan_modes() {
         Err(gravityfile_core::ScanError::InvalidConfig { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// cancellation, unreadable and unusual roots, symlink loops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancelling_a_running_scan_returns_interrupted() {
+    let tmp = TempDir::new().unwrap();
+    for dir in 0..40 {
+        let dir = tmp.path().join(format!("d{dir}"));
+        fs::create_dir(&dir).unwrap();
+        for file in 0..500 {
+            fs::write(dir.join(format!("f{file}")), "x").unwrap();
+        }
+    }
+    let scanner = scanner();
+    let mut progress = scanner.subscribe();
+    let token = CancellationToken::new();
+    let canceller = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            // The first progress report means the walk is under way.
+            let _ = progress.blocking_recv();
+            token.cancel();
+        })
+    };
+    let result = scanner.scan(&ScanConfig::new(tmp.path()), token);
+    canceller.join().unwrap();
+    assert!(
+        matches!(result, Err(gravityfile_core::ScanError::Interrupted)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn explicit_thread_counts_scan_the_same_tree() {
+    let tmp = TempDir::new().unwrap();
+    for dir in 0..20 {
+        let dir = tmp.path().join(format!("d{dir}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+    }
+    let mut config = ScanConfig::new(tmp.path());
+    let default = scanner().scan(&config, CancellationToken::new()).unwrap();
+    for threads in [1, 3, 3] {
+        config.threads = threads;
+        let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+        assert_eq!(tree.stats.total_files, default.stats.total_files);
+        assert_eq!(tree.root.size, default.root.size);
+    }
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_root_is_an_error_in_scan_and_quick_list_alike() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("locked");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("secret"), "x").unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let scanned = scanner().scan(&ScanConfig::new(&root), CancellationToken::new());
+    let listed = quick_list(&root, None);
+    // A refreshed subtree that became unreadable is a warning on an empty
+    // directory, as it would be inside a full scan.
+    let refreshed = gravityfile_scan::scan_entry(
+        &root,
+        &ScanConfig::new(tmp.path()),
+        CancellationToken::new(),
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(
+            scanned,
+            Err(gravityfile_core::ScanError::PermissionDenied { .. })
+        ),
+        "{scanned:?}"
+    );
+    assert!(
+        matches!(
+            listed,
+            Err(gravityfile_core::ScanError::PermissionDenied { .. })
+        ),
+        "{listed:?}"
+    );
+    let refreshed = refreshed.unwrap().expect("the directory still exists");
+    assert!(refreshed.node.children.is_empty());
+    assert!(
+        refreshed
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == WarningKind::PermissionDenied),
+        "{:?}",
+        refreshed.warnings
+    );
+}
+
+#[test]
+fn a_root_named_like_an_ignore_pattern_or_hidden_is_still_scanned() {
+    let tmp = TempDir::new().unwrap();
+    for (name, include_hidden) in [
+        ("target", true),
+        (".hidden-root", false),
+        ("node_modules", true),
+    ] {
+        let root = tmp.path().join(name);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("kept.txt"), "kept").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/also.txt"), "kept").unwrap();
+        let config = ScanConfig::builder()
+            .root(&root)
+            .include_hidden(include_hidden)
+            .ignore_patterns(vec![
+                "target".into(),
+                "node_modules".into(),
+                "*/target".into(),
+                "**".into(),
+            ])
+            .build()
+            .unwrap();
+        // "**" is what a root-relative match sees for the root itself.
+        let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+        assert_eq!(tree.root.name.as_str(), name);
+        assert_eq!(
+            tree.stats.total_files, 0,
+            "{name}: everything below the root matches `**`"
+        );
+        let mut config = config;
+        config.ignore_patterns = vec!["target".into(), "node_modules".into()];
+        config.compile_patterns().unwrap();
+        let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+        assert_eq!(tree.stats.total_files, 2, "{name}");
+        let entry = gravityfile_scan::scan_entry(&root, &config, CancellationToken::new())
+            .unwrap()
+            .expect("the directory exists");
+        assert_eq!(entry.node.file_count(), 2, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loops_are_listed_once_and_warned_about() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::create_dir(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/data"), vec![7u8; 4096]).unwrap();
+    // A link to its own directory, to a parent, and two links to each other's
+    // directories: every one of them leads back into the walk.
+    unix_fs::symlink(".", root.join("a/self")).unwrap();
+    unix_fs::symlink("..", root.join("a/b/up")).unwrap();
+    unix_fs::symlink("../../a", root.join("a/b/to-a")).unwrap();
+    fs::create_dir(root.join("x")).unwrap();
+    fs::create_dir(root.join("y")).unwrap();
+    unix_fs::symlink("../y", root.join("x/to-y")).unwrap();
+    unix_fs::symlink("../x", root.join("y/to-x")).unwrap();
+    let mut config = ScanConfig::builder()
+        .root(root)
+        .follow_symlinks(true)
+        .build()
+        .unwrap();
+    config.max_entries = Some(1_000);
+    let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+    let plain = scanner()
+        .scan(&ScanConfig::new(root), CancellationToken::new())
+        .unwrap();
+    // The data is counted once, however many links lead to it.
+    assert_eq!(tree.stats.total_files, 1);
+    assert_eq!(
+        tree.root.size - tree.root.children.iter().map(|c| c.size).sum::<u64>(),
+        plain.root.size - plain.root.children.iter().map(|c| c.size).sum::<u64>(),
+        "the root's own allocation is unchanged"
+    );
+    let a = tree.root.children.iter().find(|c| c.name == "a").unwrap();
+    let a_self = a.children.iter().find(|c| c.name == "self").unwrap();
+    assert!(a_self.children.is_empty(), "a link to `.` is not descended");
+    let loops = tree
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("leads back"))
+        .count();
+    assert!(loops >= 3, "{:?}", tree.warnings);
+    // x and y link to each other: one is entered through the other once,
+    // and the way back is the loop.
+    let total_dirs = tree.stats.total_dirs;
+    assert!(total_dirs < 20, "{total_dirs} directories");
+}
+
+#[cfg(unix)]
+#[test]
+fn followed_aliases_keep_their_identity_so_remeasuring_counts_them_once() {
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("data"), vec![1u8; 8192]).unwrap();
+    for name in ["alias-a", "alias-b"] {
+        unix_fs::symlink(&real, tmp.path().join(name)).unwrap();
+    }
+    for apparent in [false, true] {
+        let mut config = ScanConfig::builder()
+            .root(tmp.path())
+            .follow_symlinks(true)
+            .build()
+            .unwrap();
+        config.apparent_size = apparent;
+        let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+        let mut remeasured = tree.clone();
+        remeasured.remeasure(apparent, false);
+        assert_eq!(remeasured.root.size, tree.root.size, "apparent={apparent}");
+        assert_eq!(remeasured.stats.total_size, tree.stats.total_size);
+        // Moving to the other measure agrees with scanning in it.
+        config.apparent_size = !apparent;
+        let direct = scanner().scan(&config, CancellationToken::new()).unwrap();
+        let mut converted = tree.clone();
+        converted.remeasure(!apparent, false);
+        assert_eq!(converted.root.size, direct.root.size, "apparent={apparent}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hidden_names_that_are_not_utf8_are_hidden_in_full_and_quick_scans() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new().unwrap();
+    let hidden = std::ffi::OsStr::from_bytes(b".\xff-hidden");
+    fs::write(tmp.path().join(hidden), "x").unwrap();
+    fs::write(tmp.path().join("shown"), "x").unwrap();
+    for include_hidden in [false, true] {
+        let config = ScanConfig::builder()
+            .root(tmp.path())
+            .include_hidden(include_hidden)
+            .build()
+            .unwrap();
+        let full = scanner().scan(&config, CancellationToken::new()).unwrap();
+        let quick = quick_list(tmp.path(), Some(&config)).unwrap();
+        let expected = if include_hidden { 2 } else { 1 };
+        assert_eq!(full.root.children.len(), expected);
+        assert_eq!(quick.root.children.len(), expected);
+    }
+}

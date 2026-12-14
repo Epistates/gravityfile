@@ -240,7 +240,9 @@ pub struct FileNode {
     /// File metadata timestamps.
     pub timestamps: Timestamps,
 
-    /// Identity of multiply-linked files, for hard-link aware analysis.
+    /// Identity of multiply-linked files, for hard-link aware analysis. A
+    /// scan that follows symlinks records it for every entry other than a
+    /// symlink, since any of them may be reached through an alias too.
     pub inode: Option<InodeInfo>,
 
     /// Git status for this file/directory.
@@ -650,7 +652,8 @@ impl FileNode {
     /// Recompute every `size` below and including this node from the entries'
     /// own lengths and blocks, then re-sort children by size.
     ///
-    /// A multiply linked file (one with an `inode`) counts once, at its first
+    /// An entry with an `inode` (a multiply linked file, or anything a scan
+    /// that followed symlinks could reach twice) counts once, at its first
     /// occurrence in name order (not size order, which this changes), unless
     /// `count_hard_links`. A directory whose entries were not retained
     /// ([`FileNode::is_truncated`]) keeps its size, which already covers them;
@@ -660,9 +663,10 @@ impl FileNode {
     /// Iterative, so deep trees cannot exhaust the stack.
     pub fn remeasure(&mut self, apparent: bool, count_hard_links: bool) {
         let mut seen = std::collections::HashSet::new();
-        // Directories cannot be hard links; only other entries count once.
+        // Directories cannot be hard links, but a scan that followed symlinks
+        // keeps the identity of everything it may have reached twice.
         let mut counted = |node: &FileNode| match node.inode {
-            Some(identity) if !count_hard_links && !node.is_dir() && !seen.insert(identity) => 0,
+            Some(identity) if !count_hard_links && !seen.insert(identity) => 0,
             _ => node.own_size(apparent),
         };
         if !self.is_truncated() {

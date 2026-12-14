@@ -6,7 +6,7 @@
 //! directly with a stack of open directories.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 #[cfg(unix)]
@@ -113,7 +113,52 @@ enum Probe {
     Failed(std::io::Error),
 }
 
-type Client = ((), Probe);
+/// Identities of the directories above the one being read, innermost first.
+/// Only kept when following symlinks, where it is what tells a link back to
+/// an ancestor from a link to some other directory.
+#[derive(Clone, Debug, Default)]
+struct Ancestors(Option<Arc<AncestorLink>>);
+
+#[derive(Debug)]
+struct AncestorLink {
+    identity: InodeInfo,
+    parent: Ancestors,
+}
+
+impl Ancestors {
+    fn with(&self, identity: InodeInfo) -> Self {
+        Self(Some(Arc::new(AncestorLink {
+            identity,
+            parent: self.clone(),
+        })))
+    }
+
+    fn contains(&self, identity: InodeInfo) -> bool {
+        let mut link = &self.0;
+        while let Some(current) = link {
+            if current.identity == identity {
+                return true;
+            }
+            link = &current.parent.0;
+        }
+        false
+    }
+}
+
+impl Drop for AncestorLink {
+    /// Unlink iteratively: a chain can be as deep as the directory tree.
+    fn drop(&mut self) {
+        let mut next = self.parent.0.take();
+        while let Some(link) = next {
+            match Arc::try_unwrap(link) {
+                Ok(mut owned) => next = owned.parent.0.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+type Client = (Ancestors, Probe);
 
 #[derive(Debug)]
 struct Entry {
@@ -123,6 +168,9 @@ struct Entry {
     nlink: u64,
     identity: Option<InodeInfo>,
     modified: Option<SystemTime>,
+    /// A directory reached through a symlink that leads back to one of its
+    /// own ancestors: listed, but not descended into.
+    looped: bool,
 }
 
 #[derive(Debug)]
@@ -156,16 +204,22 @@ impl Entry {
             nlink: get_nlink(metadata),
             identity: inode_info(metadata),
             modified: metadata.modified().ok(),
+            looped: false,
         }
     }
 
-    /// Display timestamps; an unreadable mtime shows as the Unix epoch.
+    /// An unreadable mtime stays unknown rather than posing as the epoch.
     fn timestamps(&self) -> Timestamps {
-        Timestamps::with_modified(self.modified.unwrap_or(std::time::UNIX_EPOCH))
+        self.modified
+            .map_or_else(Timestamps::unknown, Timestamps::with_modified)
     }
 
     /// Node for this entry; directories start empty and are sealed later.
-    fn node(&self, name: &std::ffi::OsStr, size: u64) -> FileNode {
+    ///
+    /// A node keeps its identity when it is a multiply linked file, or when
+    /// `config` follows symlinks (any entry may then be reached twice), so a
+    /// later re-measure counts each object once as the scan did.
+    fn node(&self, name: &std::ffi::OsStr, size: u64, config: &ScanConfig) -> FileNode {
         let timestamps = self.timestamps();
         let mut node = match &self.kind {
             EntryKind::Dir => FileNode::new_directory("", timestamps),
@@ -185,7 +239,9 @@ impl Entry {
         node.size = size;
         node.len = self.len;
         node.blocks = self.blocks;
-        node.inode = self.identity.filter(|_| self.nlink > 1 && !self.is_dir());
+        let linked = self.nlink > 1 && !self.is_dir();
+        let aliased = config.follow_symlinks && !matches!(self.kind, EntryKind::Symlink { .. });
+        node.inode = self.identity.filter(|_| linked || aliased);
         node
     }
 
@@ -292,10 +348,25 @@ impl JwalkScanner {
     /// Sizes cover the whole subtree even when `max_depth` limits which nodes
     /// are retained. Hard links count once unless `count_hard_links` is set,
     /// and directories include their own allocation.
+    ///
+    /// A root directory that cannot be listed is an error, as for
+    /// [`quick_list`]; an unreadable directory below it is a warning.
     pub fn scan(
         &self,
         config: &ScanConfig,
         token: CancellationToken,
+    ) -> Result<FileTree, ScanError> {
+        self.scan_rooted(config, token, true)
+    }
+
+    /// `strict_root` makes a root that cannot be listed an error instead of
+    /// a warning on an empty directory (a refreshed subtree is just a
+    /// directory like any other).
+    fn scan_rooted(
+        &self,
+        config: &ScanConfig,
+        token: CancellationToken,
+        strict_root: bool,
     ) -> Result<FileTree, ScanError> {
         if token.is_cancelled() {
             return Err(ScanError::Interrupted);
@@ -327,11 +398,20 @@ impl JwalkScanner {
         let root_node = root_entry.node(
             root_path.file_name().unwrap_or(root_path.as_os_str()),
             root_size,
+            config,
         );
         stats.record_dir(0);
         let mut stack = vec![Frame::new(Some(root_node), root_size)];
 
-        let walker = self.walker(config, &root_path, get_dev(&root_metadata), token.clone())?;
+        let side_warnings = Arc::new(Mutex::new(WarningAccumulator::default()));
+        let walker = self.walker(
+            config,
+            &root_path,
+            get_dev(&root_metadata),
+            root_entry.identity,
+            side_warnings.clone(),
+            token.clone(),
+        )?;
         let mut seen: u64 = 0;
         for item in walker {
             if token.is_cancelled() {
@@ -346,6 +426,13 @@ impl JwalkScanner {
             };
             let depth = entry.depth;
             if depth == 0 {
+                // jwalk attaches a failed listing of the root to its entry.
+                if let Some(error) = entry.read_children.as_ref().and_then(|c| c.error()) {
+                    if strict_root {
+                        return Err(read_dir_error(&root_path, error));
+                    }
+                    warnings.push(walk_warning(error));
+                }
                 continue;
             }
             budget.consume()?;
@@ -365,15 +452,29 @@ impl JwalkScanner {
                 Probe::Unprobed => continue,
             };
             let size = fact.counted_size(config, &mut tracker);
-            let node = (depth <= retained_depth).then(|| fact.node(&entry.file_name, size));
+            let node = (depth <= retained_depth).then(|| fact.node(&entry.file_name, size, config));
             match &fact.kind {
                 EntryKind::Dir => {
-                    stats.record_dir(depth as u32);
                     // jwalk attaches a failed read_dir to the directory entry
                     // rather than yielding it as an error item.
                     if let Some(error) = entry.read_children.as_ref().and_then(|c| c.error()) {
+                        if error
+                            .io_error()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            // Removed while the scan was under way.
+                            continue;
+                        }
                         warnings.push(walk_warning(error));
                     }
+                    if fact.looped {
+                        warnings.push(ScanWarning::new(
+                            entry.path(),
+                            WarningKind::ReadError,
+                            "symlink leads back to one of its own parent directories; not followed",
+                        ));
+                    }
+                    stats.record_dir(depth as u32);
                     stack.push(Frame::new(node, size));
                 }
                 EntryKind::File { .. } => {
@@ -404,7 +505,7 @@ impl JwalkScanner {
                     dirs_scanned: stats.total_dirs,
                     bytes_scanned: stats.total_size,
                     current_path: entry.path(),
-                    errors_count: warnings.count,
+                    errors_count: warnings.count + lock(&side_warnings).count,
                     elapsed: start.elapsed(),
                 });
             }
@@ -416,6 +517,12 @@ impl JwalkScanner {
         }
         while stack.len() > 1 {
             close_frame(&mut stack);
+        }
+        // Entries the walk could not even name; the worker threads that met
+        // them knew the directory, so the warnings carry its path.
+        let side = std::mem::take(&mut *lock(&side_warnings));
+        for warning in side.into_vec() {
+            warnings.push(warning);
         }
         let root = stack
             .pop()
@@ -450,43 +557,68 @@ impl JwalkScanner {
         config: &ScanConfig,
         root_path: &Path,
         root_device: u64,
+        root_identity: Option<InodeInfo>,
+        side_warnings: Arc<Mutex<WarningAccumulator>>,
         token: CancellationToken,
     ) -> Result<WalkDirGeneric<Client>, ScanError> {
-        let parallelism = match config.threads {
-            0 => Parallelism::RayonExistingPool {
-                pool: scan_pool(),
-                // The consumer never runs on this pool, so it cannot deadlock.
-                busy_timeout: None,
-            },
-            n => Parallelism::RayonNewPool(n),
+        // A pool of the right size, built once: jwalk's own `RayonNewPool`
+        // builds a fresh pool for every directory it reads.
+        let parallelism = Parallelism::RayonExistingPool {
+            pool: scan_pool(config.threads)?,
+            // The consumer never runs on this pool, so it cannot deadlock.
+            busy_timeout: None,
         };
         let ignore: Option<Arc<globset::GlobSet>> = config
             .effective_ignore_globset()
             .map_err(|message| ScanError::InvalidConfig { message })?
             .map(Arc::new);
         let cross_filesystems = config.cross_filesystems;
+        let include_hidden = config.include_hidden;
+        let follow = config.follow_symlinks;
         let filter_root = root_path.to_path_buf();
 
         Ok(WalkDirGeneric::<Client>::new(root_path)
             .parallelism(parallelism)
-            .skip_hidden(!config.include_hidden)
-            .follow_links(config.follow_symlinks)
+            // Hidden entries are filtered below, by bytes: jwalk's own test
+            // never matches a name that is not valid UTF-8.
+            .skip_hidden(false)
+            .follow_links(follow)
             .min_depth(0)
-            .process_read_dir(move |_depth, _dir, _state, children| {
+            .process_read_dir(move |depth, dir, state, children| {
                 if token.is_cancelled() {
                     children.clear();
                     return;
                 }
+                if depth.is_none() {
+                    // `children` is the scan root itself, which is always
+                    // scanned whatever its name; only what is below it is
+                    // subject to the hidden and ignore filters.
+                    if follow && let Some(identity) = root_identity {
+                        *state = Ancestors::default().with(identity);
+                    }
+                    return;
+                }
+                let relative_dir = dir.strip_prefix(&filter_root).ok();
                 children.retain_mut(|child| {
-                    let Ok(entry) = child else {
-                        return true; // surfaces as a warning
+                    let entry = match child {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            if error.path().is_some() {
+                                return true; // surfaces as a warning
+                            }
+                            // The error does not say where it happened.
+                            lock(&side_warnings).push(walk_warning_in(dir, error));
+                            return false;
+                        }
                     };
+                    if !include_hidden && entry.file_name.as_encoded_bytes().starts_with(b".") {
+                        return false;
+                    }
                     if let Some(ignore) = &ignore
                         && (ignore.is_match(&entry.file_name)
-                            || entry
-                                .path()
-                                .strip_prefix(&filter_root)
-                                .is_ok_and(|relative| ignore.is_match(relative)))
+                            || relative_dir.is_some_and(|relative| {
+                                ignore.is_match(relative.join(&entry.file_name))
+                            }))
                     {
                         return false;
                     }
@@ -496,6 +628,10 @@ impl JwalkScanner {
                             let error = error
                                 .into_io_error()
                                 .unwrap_or_else(|| std::io::Error::other("metadata unavailable"));
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                // Removed since the directory was listed.
+                                return false;
+                            }
                             entry.client_state = Probe::Failed(error);
                             entry.read_children = None;
                             return true;
@@ -506,8 +642,19 @@ impl JwalkScanner {
                         entry.read_children = None;
                         return false;
                     }
-                    entry.client_state =
-                        Probe::Entry(Entry::from_metadata(&metadata, || entry.path()));
+                    let mut fact = Entry::from_metadata(&metadata, || entry.path());
+                    if follow
+                        && fact.is_dir()
+                        && let Some(identity) = fact.identity
+                    {
+                        if state.contains(identity) {
+                            fact.looped = true;
+                            entry.read_children = None;
+                        } else if let Some(children) = &mut entry.read_children {
+                            children.client_read_state = Some(state.with(identity));
+                        }
+                    }
+                    entry.client_state = Probe::Entry(fact);
                     true
                 });
             }))
@@ -522,11 +669,36 @@ impl Default for JwalkScanner {
 
 fn walk_warning(error: &jwalk::Error) -> ScanWarning {
     let path = error.path().map(Path::to_path_buf).unwrap_or_default();
+    walk_warning_at(path, error)
+}
+
+/// An error that names no path happened while reading `directory`.
+fn walk_warning_in(directory: &Path, error: &jwalk::Error) -> ScanWarning {
+    let path = error.path().unwrap_or(directory).to_path_buf();
+    walk_warning_at(path, error)
+}
+
+fn walk_warning_at(path: PathBuf, error: &jwalk::Error) -> ScanWarning {
     let kind = match error.io_error().map(std::io::Error::kind) {
         Some(std::io::ErrorKind::PermissionDenied) => WarningKind::PermissionDenied,
         _ => WarningKind::ReadError,
     };
     ScanWarning::new(path, kind, error.to_string())
+}
+
+/// A directory listing that failed, as the error `quick_list` would give.
+fn read_dir_error(path: &Path, error: &jwalk::Error) -> ScanError {
+    let source = match error.io_error() {
+        Some(io) => std::io::Error::new(io.kind(), io.to_string()),
+        None => std::io::Error::other(error.to_string()),
+    };
+    ScanError::io(path, source)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn metadata_warning(path: PathBuf, error: &std::io::Error) -> ScanWarning {
@@ -547,7 +719,9 @@ pub struct ScannedEntry {
 
 /// Scan the entry at `path` as `config` measures it: a directory with
 /// everything below it, or anything else on its own. `None` if `path` no
-/// longer exists. `config.root` is ignored.
+/// longer exists, or if it is on another filesystem than `config.root` while
+/// `cross_filesystems` is off (a full scan would have left it out). Apart
+/// from that filesystem check, `config.root` is ignored.
 ///
 /// Hard links are counted once within the entry; links shared with the rest
 /// of a tree it is grafted into are not known here.
@@ -566,13 +740,25 @@ pub fn scan_entry(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(ScanError::io(path, error)),
     };
+    if !config.cross_filesystems
+        && let Ok(root) = std::fs::metadata(&config.root)
+        && get_dev(&root) != get_dev(&metadata)
+    {
+        return Ok(None);
+    }
     let name = path.file_name().unwrap_or(path.as_os_str());
     if metadata.is_dir() {
         let mut subtree = config.clone();
         subtree.root = path.to_path_buf();
+        let scanned = JwalkScanner::new().scan_rooted(&subtree, token, false);
         let FileTree {
             mut root, warnings, ..
-        } = JwalkScanner::new().scan(&subtree, token)?;
+        } = match scanned {
+            Ok(tree) => tree,
+            // Removed after the check above.
+            Err(ScanError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         root.set_file_name(name);
         return Ok(Some(ScannedEntry {
             node: root,
@@ -582,7 +768,7 @@ pub fn scan_entry(
     let entry = Entry::from_metadata(&metadata, || path.to_path_buf());
     let size = entry.counted_size(config, &mut InodeTracker::new());
     Ok(Some(ScannedEntry {
-        node: entry.node(name, size),
+        node: entry.node(name, size, config),
         warnings: Vec::new(),
     }))
 }
@@ -632,6 +818,7 @@ pub fn quick_list(path: &Path, config: Option<&ScanConfig>) -> Result<FileTree, 
     let root_node = root_entry.node(
         root_path.file_name().unwrap_or(root_path.as_os_str()),
         root_size,
+        cfg,
     );
     let mut frame = Frame::new(Some(root_node), root_size);
     stats.record_dir(0);
@@ -676,7 +863,7 @@ pub fn quick_list(path: &Path, config: Option<&ScanConfig>) -> Result<FileTree, 
         }
         let fact = Entry::from_metadata(&metadata, || entry_path.clone());
         let size = fact.counted_size(cfg, &mut tracker);
-        let node = fact.node(&file_name, size);
+        let node = fact.node(&file_name, size, cfg);
         match &fact.kind {
             EntryKind::Dir => {
                 stats.record_dir(1);
@@ -751,20 +938,28 @@ fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Thread pool shared by every scan. Kept separate from rayon's global pool so
-/// CPU-bound work there (hashing, sorting) can never starve a walk, which
-/// jwalk would otherwise report as an empty result.
-fn scan_pool() -> Arc<jwalk::rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Arc<jwalk::rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        Arc::new(
-            jwalk::rayon::ThreadPoolBuilder::new()
-                .thread_name(|index| format!("gravityfile-scan-{index}"))
-                .build()
-                .expect("scan thread pool"),
-        )
-    })
-    .clone()
+/// Thread pools shared by every scan, one per thread count (`0` is the
+/// default size). Kept separate from rayon's global pool so CPU-bound work
+/// there (hashing, sorting) can never starve a walk, which jwalk would
+/// otherwise report as an empty result.
+fn scan_pool(threads: usize) -> Result<Arc<jwalk::rayon::ThreadPool>, ScanError> {
+    use std::collections::HashMap;
+    static POOLS: std::sync::OnceLock<Mutex<HashMap<usize, Arc<jwalk::rayon::ThreadPool>>>> =
+        std::sync::OnceLock::new();
+    let mut pools = lock(POOLS.get_or_init(Mutex::default));
+    if let Some(pool) = pools.get(&threads) {
+        return Ok(pool.clone());
+    }
+    let pool = jwalk::rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("gravityfile-scan-{index}"))
+        .build()
+        .map(Arc::new)
+        .map_err(|error| ScanError::Other {
+            message: format!("cannot start the scan thread pool: {error}"),
+        })?;
+    pools.insert(threads, pool.clone());
+    Ok(pool)
 }
 
 // Cross-platform metadata helpers
@@ -1153,6 +1348,54 @@ mod tests {
                 .children
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn depth_limited_scans_keep_their_totals_through_recount_remeasure_and_export() {
+        let temp = create_test_tree();
+        let mut config = ScanConfig::new(temp.path());
+        config.max_depth = Some(1);
+        let tree = scan(&config);
+        let dir1 = child(&tree.root, "dir1");
+        assert!(dir1.is_truncated());
+
+        let mut recounted = tree.clone();
+        recounted.recount();
+        assert_eq!(recounted.root.size, tree.root.size);
+        assert_eq!(recounted.stats.total_files, tree.stats.total_files);
+        assert_eq!(
+            child(&recounted.root, "dir1").file_count(),
+            dir1.file_count()
+        );
+
+        let mut remeasured = tree.clone();
+        remeasured.remeasure(false, false);
+        assert_eq!(remeasured.root.size, tree.root.size);
+        assert_eq!(child(&remeasured.root, "dir1").size, dir1.size);
+
+        let json = serde_json::to_string(&tree).unwrap();
+        let back: FileTree = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.root.size, tree.root.size);
+        assert!(child(&back.root, "dir1").is_truncated());
+    }
+
+    #[test]
+    fn an_unreadable_mtime_is_unknown_not_the_epoch() {
+        let entry = Entry {
+            kind: EntryKind::Other,
+            len: 0,
+            blocks: 0,
+            nlink: 1,
+            identity: None,
+            modified: None,
+            looped: false,
+        };
+        assert_eq!(entry.timestamps().known_modified(), None);
+        let dated = Entry {
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5)),
+            ..entry
+        };
+        assert!(dated.timestamps().known_modified().is_some());
     }
 
     #[test]
