@@ -6,9 +6,14 @@
 //! 3. Compute full BLAKE3 hash for partial-hash matches
 //!
 //! This minimizes disk I/O by eliminating non-duplicates early.
+//!
+//! Files are identical in content, not necessarily in storage: hard links are
+//! one file and reported once, but copy-on-write clones (APFS, btrfs, XFS
+//! reflinks) are distinct inodes and are reported as duplicates, so
+//! `wasted_bytes` is an upper bound on what deleting them would free.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -104,6 +109,11 @@ pub struct DuplicateGroup {
     pub paths: Vec<PathBuf>,
 
     /// Wasted space: size * (count - 1).
+    ///
+    /// An upper bound where the filesystem clones files (APFS `clonefile`,
+    /// btrfs and XFS reflinks): clones are separate inodes that share their
+    /// blocks, which cannot be told from copies portably, so deleting all but
+    /// one of them frees less than this.
     pub wasted_bytes: u64,
 }
 
@@ -330,13 +340,19 @@ impl DuplicateFinder {
     }
 
     /// Iterate without recursion and use fresh file identities for hardlinks.
+    ///
+    /// The tree decides which files are candidates (those inside the size
+    /// limits that are not excluded, directories included); the filesystem,
+    /// read in parallel, decides what they are now.
     fn collect_files(
         &self,
         tree: &FileTree,
         token: &CancellationToken,
         issues: &IssueCollector,
     ) -> Vec<FileInfo> {
-        let mut files: Vec<FileInfo> = Vec::new();
+        // Paths are materialized only for candidates, never for the files a
+        // size limit or an exclusion rules out.
+        let mut candidates: Vec<PathBuf> = Vec::new();
         // Retain one child iterator per directory depth rather than materializing
         // a path for every pending sibling (potentially millions in a flat tree).
         let mut pending = vec![(
@@ -344,46 +360,77 @@ impl DuplicateFinder {
             tree.root_path.clone(),
             true,
         )];
-        let mut seen_paths = HashSet::new();
-        #[cfg(unix)]
-        let mut seen_inodes = HashMap::new();
         while let Some((children, parent, is_root)) = pending.last_mut() {
             if token.is_cancelled() {
-                break;
+                return Vec::new();
             }
             let Some(node) = children.next() else {
                 pending.pop();
                 continue;
             };
-            let path = if *is_root {
-                parent.clone()
-            } else {
-                parent.join(node.file_name())
-            };
             if node.is_dir() {
+                let path = if *is_root {
+                    parent.clone()
+                } else {
+                    parent.join(node.file_name())
+                };
+                // An excluded directory takes everything below it with it,
+                // as an ignore pattern does in a scan. The root is the place
+                // asked about, so it is never excluded itself.
+                if !*is_root && self.is_excluded_in(&tree.root_path, &path) {
+                    continue;
+                }
                 pending.push((node.children.iter().rev(), path, false));
-            } else if node.is_file() && !self.is_excluded(&path) && seen_paths.insert(path.clone())
+            } else if node.is_file()
+                && (self.config.min_size..=self.config.max_size).contains(&node.len)
             {
-                match FileInfo::read(&path) {
+                let path = parent.join(node.file_name());
+                if !self.is_excluded_in(&tree.root_path, &path) {
+                    candidates.push(path);
+                }
+            }
+        }
+
+        let follow = tree.config.follow_symlinks;
+        let mut files: Vec<FileInfo> = Vec::new();
+        // Link counts above one, or any alias when following symlinks, make
+        // several paths one file; elsewhere an identity cannot repeat.
+        let mut seen_identities: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut candidates = candidates.into_iter().peekable();
+        while candidates.peek().is_some() {
+            if token.is_cancelled() {
+                break;
+            }
+            // Bounded batches keep the transient results small while
+            // `lstat` runs on all cores. Order is preserved, so the
+            // representative chosen below does not depend on timing.
+            let batch: Vec<PathBuf> = candidates.by_ref().take(16 * 1024).collect();
+            let stamped: Vec<_> = batch
+                .into_par_iter()
+                .map(|path| FileInfo::read_with(path, follow))
+                .collect();
+            for result in stamped {
+                match result {
                     Ok(info) => {
-                        #[cfg(unix)]
-                        match seen_inodes.entry((info.stamp.device, info.stamp.inode)) {
-                            std::collections::hash_map::Entry::Occupied(entry) => {
-                                // Choose a stable representative among eligible aliases,
-                                // rather than depending on tree/traversal arrival order.
-                                let previous: &mut FileInfo = &mut files[*entry.get()];
-                                if info.path < previous.path {
-                                    *previous = info;
+                        if let Some(identity) = info.identity() {
+                            match seen_identities.entry(identity) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    // Choose a stable representative among eligible aliases,
+                                    // rather than depending on tree/traversal arrival order.
+                                    let previous: &mut FileInfo = &mut files[*entry.get()];
+                                    if info.path < previous.path {
+                                        *previous = info;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert(files.len());
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    entry.insert(files.len());
+                                }
                             }
                         }
                         files.push(info);
                     }
-                    Err(error) => issues.record(&path, &error),
+                    Err((path, error)) => issues.record(&path, &error),
                 }
             }
         }
@@ -404,6 +451,16 @@ impl DuplicateFinder {
             }
         }
         false
+    }
+
+    /// [`Self::is_excluded`], also matching the path relative to the scanned
+    /// root, as a scan's ignore patterns do.
+    fn is_excluded_in(&self, root: &Path, path: &Path) -> bool {
+        self.is_excluded(path)
+            || self.exclude_globset.as_ref().is_some_and(|globset| {
+                path.strip_prefix(root)
+                    .is_ok_and(|relative| globset.is_match(relative))
+            })
     }
 
     /// Group files by size.
@@ -497,7 +554,8 @@ impl DuplicateFinder {
         token: &CancellationToken,
         buffer: &mut [u8],
     ) -> io::Result<[u8; 32]> {
-        let mut file = info.open()?;
+        let (mut file, info) = info.opened()?;
+        let info = &*info;
         let mut hasher = Hasher::new();
         let head = (self.config.partial_hash_head as u64).min(info.size);
         hash_bytes(&mut file, head, &mut hasher, token, buffer)?;
@@ -557,7 +615,8 @@ fn compute_full_hash_with_buffer(
     token: &CancellationToken,
     buffer: &mut [u8],
 ) -> io::Result<ContentHash> {
-    let mut file = info.open()?;
+    let (mut file, info) = info.opened()?;
+    let info = &*info;
     let mut hasher = Hasher::new();
     hash_bytes(&mut file, info.size, &mut hasher, token, buffer)?;
     info.verify(&file)?;
@@ -577,6 +636,11 @@ struct FileInfo {
     path: PathBuf,
     size: u64,
     stamp: FileStamp,
+    /// The tree was scanned following symlinks, so a path may be a link to the
+    /// file and is observed through it.
+    follow: bool,
+    /// Hard links to this file, from the same observation as the stamp.
+    nlink: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,16 +680,77 @@ impl FileStamp {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
+
+    /// The same observation but for when the inode's metadata was last
+    /// changed, which a permission change, an extended attribute (Finder tags,
+    /// quarantine marks, backup software) or a link added elsewhere updates
+    /// without touching the contents.
+    #[cfg(unix)]
+    fn same_but_for_metadata_change(&self, other: &Self) -> bool {
+        Self {
+            changed: other.changed,
+            ..self.clone()
+        } == *other
+    }
+
+    #[cfg(not(unix))]
+    fn same_but_for_metadata_change(&self, _other: &Self) -> bool {
+        false
+    }
 }
 
 impl FileInfo {
+    /// Observe the file at `path` itself, as the tree of a scan that did not
+    /// follow symlinks sees it.
+    #[cfg(test)]
     fn read(path: &Path) -> io::Result<Self> {
-        let stamp = FileStamp::read(&std::fs::symlink_metadata(path)?)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            size: stamp.length,
-            stamp,
-        })
+        Self::read_with(path.to_path_buf(), false).map_err(|(_, error)| error)
+    }
+
+    /// Observe the file at `path`; through a symlink there if `follow`. On
+    /// failure the path comes back with the error.
+    fn read_with(path: PathBuf, follow: bool) -> Result<Self, (PathBuf, io::Error)> {
+        match Self::observe(&path, follow) {
+            Ok((stamp, nlink)) => Ok(Self {
+                path,
+                size: stamp.length,
+                stamp,
+                follow,
+                nlink,
+            }),
+            Err(error) => Err((path, error)),
+        }
+    }
+
+    fn metadata_at(path: &Path, follow: bool) -> io::Result<Metadata> {
+        if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        }
+    }
+
+    fn observe(path: &Path, follow: bool) -> io::Result<(FileStamp, u64)> {
+        let metadata = Self::metadata_at(path, follow)?;
+        let stamp = FileStamp::read(&metadata)?;
+        #[cfg(unix)]
+        let nlink = std::os::unix::fs::MetadataExt::nlink(&metadata);
+        #[cfg(not(unix))]
+        let nlink = 1;
+        Ok((stamp, nlink))
+    }
+
+    /// What makes two paths the same file, when they can be: a link count
+    /// above one, or any file at all when symlinks are followed (a link to a
+    /// file with one link has that file's identity).
+    #[cfg(unix)]
+    fn identity(&self) -> Option<(u64, u64)> {
+        (self.nlink > 1 || self.follow).then_some((self.stamp.device, self.stamp.inode))
+    }
+
+    #[cfg(not(unix))]
+    fn identity(&self) -> Option<(u64, u64)> {
+        None
     }
 
     fn open(&self) -> io::Result<File> {
@@ -634,8 +759,14 @@ impl FileInfo {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Refuse substituted symlinks and avoid blocking on a substituted FIFO.
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            // Avoid blocking on a substituted FIFO. Refuse a substituted
+            // symlink, unless the scan followed them and so does this.
+            let flags = if self.follow {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_NOFOLLOW | libc::O_NONBLOCK
+            };
+            options.custom_flags(flags);
         }
         let file = options.open(&self.path)?;
         self.verify(&file)?;
@@ -644,11 +775,48 @@ impl FileInfo {
 
     fn verify(&self, file: &File) -> io::Result<()> {
         if FileStamp::read(&file.metadata()?)? != self.stamp
-            || FileStamp::read(&std::fs::symlink_metadata(&self.path)?)? != self.stamp
+            || FileStamp::read(&Self::metadata_at(&self.path, self.follow)?)? != self.stamp
         {
             return Err(changed_file());
         }
         Ok(())
+    }
+
+    /// Open the file, against this observation or, if only the inode's change
+    /// time has moved since, a fresh one (see [`Self::current`]).
+    fn opened(&self) -> io::Result<(File, std::borrow::Cow<'_, Self>)> {
+        match self.open() {
+            Ok(file) => Ok((file, std::borrow::Cow::Borrowed(self))),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let current = self.current()?;
+                let file = current.open()?;
+                Ok((file, current))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// This observation, re-taken if only the inode's change time has moved
+    /// since: same file, length, modification time and identity.
+    ///
+    /// The change time is what catches a rewrite that restores the old
+    /// modification time, so any other difference still rejects the file.
+    /// But changes that leave the contents alone also move it, and an
+    /// analysis can run long after the files were listed; the file is then
+    /// read afresh against the new stamp, which every read still verifies.
+    fn current(&self) -> io::Result<std::borrow::Cow<'_, Self>> {
+        let (stamp, nlink) = Self::observe(&self.path, self.follow)?;
+        if stamp == self.stamp {
+            Ok(std::borrow::Cow::Borrowed(self))
+        } else if self.stamp.same_but_for_metadata_change(&stamp) {
+            Ok(std::borrow::Cow::Owned(Self {
+                stamp,
+                nlink,
+                ..self.clone()
+            }))
+        } else {
+            Err(changed_file())
+        }
     }
 }
 
@@ -840,7 +1008,14 @@ mod tests {
         for i in 0..110 {
             fs::remove_file(temp.path().join(format!("{i:03}"))).unwrap();
         }
-        let report = DuplicateFinder::new().find_duplicates(&tree, CancellationToken::new());
+        // The nine-byte files must be in scope: files below the minimum size
+        // are never looked at, so their disappearance is no issue.
+        let report = DuplicateFinder::with_config(DuplicateConfig {
+            min_size: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .find_duplicates(&tree, CancellationToken::new());
         assert_eq!(report.status.state, crate::AnalysisState::Partial);
         assert_eq!(report.status.issue_count, 110);
         assert_eq!(report.status.issues.len(), 100);
@@ -896,6 +1071,212 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0] < pair[1])
         );
+    }
+
+    fn scan(root: &Path, configure: impl FnOnce(&mut gravityfile_core::ScanConfig)) -> FileTree {
+        let mut config = gravityfile_core::ScanConfig::new(root);
+        configure(&mut config);
+        gravityfile_scan::JwalkScanner::new()
+            .scan(&config, CancellationToken::new())
+            .unwrap()
+    }
+
+    fn small_files() -> DuplicateFinder {
+        DuplicateFinder::with_config(DuplicateConfig {
+            min_size: 0,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn relative_groups(report: &DuplicateReport, root: &Path) -> Vec<Vec<String>> {
+        report
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_files_in_a_following_scan_are_read_through_the_link() {
+        let temp = TempDir::new().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("a"), "same content").unwrap();
+        fs::write(root.join("b"), "same content").unwrap();
+        std::os::unix::fs::symlink("a", root.join("link-to-a")).unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/other"), "something else").unwrap();
+        std::os::unix::fs::symlink("dir/other", root.join("link-to-other")).unwrap();
+        let tree = scan(&root, |config| config.follow_symlinks = true);
+        // A symlinked file is a file node at the link's path.
+        assert!(
+            tree.root
+                .children
+                .iter()
+                .any(|node| node.name == "link-to-a" && node.is_file())
+        );
+        let report = small_files().find_duplicates(&tree, CancellationToken::new());
+        assert!(report.status.is_complete(), "{:?}", report.status);
+        assert_eq!(report.status.issue_count, 0);
+        // The link is the same file as its target, not a third copy.
+        assert_eq!(relative_groups(&report, &root), [["a", "b"]]);
+        assert_eq!(report.total_wasted_space, 12);
+        // Without following, links are not files and are left alone.
+        let tree = scan(&root, |_| {});
+        let report = small_files().find_duplicates(&tree, CancellationToken::new());
+        assert!(report.status.is_complete());
+        assert_eq!(relative_groups(&report, &root), [["a", "b"]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_are_one_file_and_unique_files_need_no_identity() {
+        let temp = TempDir::new().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("a"), "same content").unwrap();
+        fs::hard_link(root.join("a"), root.join("a-link")).unwrap();
+        fs::write(root.join("b"), "same content").unwrap();
+        fs::write(root.join("c"), "different!!!!").unwrap();
+        let tree = scan(&root, |_| {});
+        let report = small_files().find_duplicates(&tree, CancellationToken::new());
+        assert!(report.status.is_complete());
+        assert_eq!(relative_groups(&report, &root), [["a", "b"]], "a-link is a");
+        assert_eq!(report.files_analyzed, 3);
+    }
+
+    #[test]
+    fn files_outside_the_size_limits_are_not_read() {
+        let temp = TempDir::new().unwrap();
+        for name in ["tiny1", "tiny2"] {
+            fs::write(temp.path().join(name), "x").unwrap();
+        }
+        for name in ["big1", "big2"] {
+            fs::write(temp.path().join(name), vec![7u8; 4000]).unwrap();
+        }
+        let tree = scan(temp.path(), |_| {});
+        for name in ["tiny1", "tiny2", "big1", "big2"] {
+            fs::remove_file(temp.path().join(name)).unwrap();
+        }
+        let finder = DuplicateFinder::with_config(DuplicateConfig {
+            min_size: 100,
+            max_size: 1000,
+            ..Default::default()
+        })
+        .unwrap();
+        let report = finder.find_duplicates(&tree, CancellationToken::new());
+        assert!(
+            report.status.is_complete(),
+            "nothing in scope was read: {:?}",
+            report.status
+        );
+        assert_eq!(report.files_analyzed, 0);
+        // A file in range that is gone is an issue.
+        let finder = DuplicateFinder::with_config(DuplicateConfig {
+            min_size: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let report = finder.find_duplicates(&tree, CancellationToken::new());
+        assert_eq!(report.status.issue_count, 2);
+    }
+
+    #[test]
+    fn an_excluded_directory_excludes_everything_below_it() {
+        let temp = TempDir::new().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        for dir in ["src", "node_modules/pkg/deep", "build/out"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "src/a.txt",
+            "node_modules/pkg/deep/b.txt",
+            "node_modules/c.txt",
+            "build/out/d.txt",
+            "e.txt",
+        ] {
+            fs::write(root.join(file), "same content").unwrap();
+        }
+        let tree = scan(&root, |_| {});
+        let report = |patterns: &[&str]| {
+            let finder = DuplicateFinder::with_config(DuplicateConfig {
+                min_size: 0,
+                exclude_patterns: patterns.iter().map(|pattern| pattern.to_string()).collect(),
+                ..Default::default()
+            })
+            .unwrap();
+            relative_groups(
+                &finder.find_duplicates(&tree, CancellationToken::new()),
+                &root,
+            )
+        };
+        assert_eq!(report(&[]).concat().len(), 5);
+        assert_eq!(
+            report(&["node_modules"]),
+            [["build/out/d.txt", "e.txt", "src/a.txt"]]
+        );
+        // Relative to the scanned root, as in a scan's ignore patterns.
+        assert_eq!(
+            report(&["node_modules", "build/**"]),
+            [["e.txt", "src/a.txt"]]
+        );
+        assert_eq!(report(&["*.txt"]).len(), 0);
+        // Excluding the name of the scanned root itself does not empty the scan.
+        let root_name = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(report(&[root_name.as_str()]).concat().len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_leaves_the_contents_alone_does_not_reject_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = create_test_files();
+        let path = temp.path().join("file1.txt");
+        let observed = FileInfo::read(&path).unwrap();
+        // A permission change (as an xattr or a new link would) moves the
+        // inode's change time and nothing else.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let token = CancellationToken::new();
+        assert_eq!(
+            compute_full_hash(&observed, &token).unwrap(),
+            ContentHash::new(*blake3::hash(b"duplicate content here").as_bytes())
+        );
+        DuplicateFinder::new()
+            .compute_partial_hash(&observed, &token)
+            .unwrap();
+
+        // A rewrite of the same length that puts the old modification time
+        // back moves the change time too. It is read afresh, never reported
+        // under the hash of the old contents.
+        let observed = FileInfo::read(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "duplicate CONTENT here").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            compute_full_hash(&observed, &token).unwrap(),
+            ContentHash::new(*blake3::hash(b"duplicate CONTENT here").as_bytes())
+        );
+        // A different length or a substituted file is still rejected.
+        fs::write(&path, "now a different length altogether").unwrap();
+        assert!(compute_full_hash(&observed, &token).is_err());
     }
 
     fn create_test_files() -> TempDir {

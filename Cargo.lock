@@ -1254,6 +1254,7 @@ version = "0.4.2"
 dependencies = [
  "blake3",
  "derive_builder",
+ "dunce",
  "globset",
  "gravityfile-core",
  "gravityfile-scan",
