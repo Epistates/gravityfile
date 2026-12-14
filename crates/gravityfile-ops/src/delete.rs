@@ -1,6 +1,7 @@
 //! Deletion to the system Trash or permanently.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,11 @@ pub struct DeleteComplete {
     /// Items that were removed, in request order.
     pub deleted: Vec<PathBuf>,
     pub mode: DeleteMode,
+    /// When the first item began to be deleted. Pass it to
+    /// [`UndoLog::record_trash_at`](crate::UndoLog::record_trash_at): the
+    /// Trash stamps each item as it is trashed, so a long batch spans the
+    /// whole interval from here to completion.
+    pub started_at: SystemTime,
 }
 
 /// Delete `items`, each given as `(path, size)`; the size feeds progress.
@@ -43,6 +49,7 @@ pub fn start_delete(
 ) -> mpsc::Receiver<DeleteResult> {
     let (tx, rx) = mpsc::channel(OPERATION_CHANNEL_SIZE);
     tokio::spawn(async move {
+        let started_at = SystemTime::now();
         let total_bytes = items
             .iter()
             .map(|(_, size)| *size)
@@ -84,6 +91,7 @@ pub fn start_delete(
             },
             deleted,
             mode,
+            started_at,
         };
         let _ = tx.send(DeleteResult::Complete(complete)).await;
     });

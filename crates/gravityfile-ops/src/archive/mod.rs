@@ -184,11 +184,16 @@ impl ArchiveFormat {
 /// # Security
 ///
 /// - Absolute paths and `..` components are rejected.
-/// - Symlinks may not resolve outside the destination, checked by resolving
-///   every link the way the kernel would after decoding.
+/// - Symlinks may not resolve outside the destination (nor climb above it and
+///   return by name), checked by resolving every link the way the kernel
+///   would as soon as it is created. An entry never replaces an earlier file
+///   or link, and nothing is created through a link that leaves the
+///   destination.
 /// - Setuid/setgid bits and extended attributes are not restored.
-/// - Sizes, entry counts and ZIP compression ratios are bounded by
-///   [`ExtractLimits`], measured on bytes actually written.
+/// - Sizes, entry counts and compression ratios (per ZIP entry, over the
+///   whole stream for compressed TAR) are bounded by [`ExtractLimits`],
+///   measured on bytes actually decoded, and extraction stops before the
+///   destination's free space runs out.
 pub fn extract_archive(archive_path: &Path, destination: &Path) -> ArchiveResult<Vec<PathBuf>> {
     extract_archive_with(
         archive_path,
@@ -248,8 +253,8 @@ pub fn extract_archive_with(
     fs::create_dir(&payload)?;
     let payload = dunce::canonicalize(&payload)?;
 
-    let decoded = extract::decode(format, input, &payload, limits, cancel)
-        .and_then(|entries| reject_escaping_links(&payload, cancel).map(|()| entries));
+    // The decoders check every link once the last entry is written.
+    let decoded = extract::decode(format, input, &payload, limits, cancel);
     let entries = match decoded {
         Ok(entries) => entries,
         Err(_) if cancel.is_cancelled() => return Err(ArchiveError::Cancelled),

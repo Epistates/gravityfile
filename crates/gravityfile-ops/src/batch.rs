@@ -13,9 +13,12 @@ use crate::conflict::{
     Conflict, ConflictKind, ConflictRequest, ConflictResolution, auto_rename_path,
     request_resolution,
 };
-use crate::fs::{RenameError, is_within_directory, remove_path, rename_noreplace, same_object};
+use crate::fs::{
+    RenameError, canonicalize_lenient, is_within_directory, remove_path_forced, rename_noreplace,
+    same_object,
+};
 use crate::progress::{OperationComplete, OperationProgress, OperationType, publish_progress};
-use crate::transfer::{Preserve, ReplacePolicy, Transfer, dispose};
+use crate::transfer::{Preserve, ReplacePolicy, Transfer, move_replacing};
 use crate::{OPERATION_CHANNEL_SIZE, OperationError};
 
 /// How often live byte counts are published while an item is transferring.
@@ -133,10 +136,24 @@ fn start(
     options: TransferOptions,
     token: CancellationToken,
 ) -> mpsc::Receiver<TransferResult> {
+    start_with(kind, sources, destination, options, token, false)
+}
+
+/// `copy_only` makes a move take the cross-filesystem path (copy, then delete
+/// the source) even on one filesystem, so that path can be exercised.
+fn start_with(
+    kind: Kind,
+    sources: Vec<PathBuf>,
+    destination: PathBuf,
+    options: TransferOptions,
+    token: CancellationToken,
+    copy_only: bool,
+) -> mpsc::Receiver<TransferResult> {
     let (tx, rx) = mpsc::channel(OPERATION_CHANNEL_SIZE);
     tokio::spawn(async move {
         let receiver = tx.clone();
-        let work = Batch::new(kind, options, token.clone(), tx).run(sources, destination);
+        let work =
+            Batch::new(kind, options, token.clone(), tx, copy_only).run(sources, destination);
         tokio::pin!(work);
         tokio::select! {
             biased;
@@ -153,6 +170,7 @@ fn start(
 
 struct Batch {
     kind: Kind,
+    copy_only: bool,
     options: TransferOptions,
     token: CancellationToken,
     tx: mpsc::Sender<TransferResult>,
@@ -167,8 +185,13 @@ struct Batch {
 
 enum Plan {
     Skip,
+    /// Already counted and reported as a failure.
+    Failed,
     Abort,
-    Publish { destination: PathBuf, replace: bool },
+    Publish {
+        destination: PathBuf,
+        replace: bool,
+    },
 }
 
 impl Batch {
@@ -177,9 +200,11 @@ impl Batch {
         options: TransferOptions,
         token: CancellationToken,
         tx: mpsc::Sender<TransferResult>,
+        copy_only: bool,
     ) -> Self {
         Self {
             kind,
+            copy_only,
             global: options.conflict_resolution,
             options,
             token,
@@ -199,12 +224,14 @@ impl Batch {
             self.failed = sources.len();
             return self.finish(false).await;
         }
-        for source in sources {
+        for (index, source) in sources.iter().enumerate() {
             if self.token.is_cancelled() {
                 break;
             }
-            match self.plan(&source, &destination).await {
+            let source = source.clone();
+            match self.plan(&source, &destination, &sources[index..]).await {
                 Plan::Skip => self.skipped += 1,
+                Plan::Failed => {}
                 Plan::Abort => return self.finish(true).await,
                 Plan::Publish {
                     destination,
@@ -264,10 +291,12 @@ impl Batch {
         Ok(())
     }
 
-    async fn plan(&mut self, source: &Path, destination_dir: &Path) -> Plan {
+    /// Decide what to do with `source`; `pending` is `source` and every source
+    /// after it in the batch.
+    async fn plan(&mut self, source: &Path, destination_dir: &Path, pending: &[PathBuf]) -> Plan {
         let Some(name) = source.file_name() else {
             self.fail(source, "path has no file name");
-            return Plan::Skip;
+            return Plan::Failed;
         };
         let destination = destination_dir.join(name);
         if source == destination || same_object(source, &destination) {
@@ -308,10 +337,41 @@ impl Batch {
         };
         match answer.to_single() {
             ConflictResolution::Abort => Plan::Abort,
-            ConflictResolution::Overwrite => Plan::Publish {
-                destination,
-                replace: true,
-            },
+            ConflictResolution::Overwrite => {
+                if let Some(inside) = pending
+                    .iter()
+                    .find(|pending| is_inside_existing_directory(pending, &destination))
+                {
+                    let message = if inside == source {
+                        format!(
+                            "cannot replace '{}': the item being {} is inside it",
+                            destination.display(),
+                            if self.kind == Kind::Copy {
+                                "copied"
+                            } else {
+                                "moved"
+                            },
+                        )
+                    } else {
+                        format!(
+                            "cannot replace '{}': it contains '{}', which is still to be {}",
+                            destination.display(),
+                            inside.display(),
+                            if self.kind == Kind::Copy {
+                                "copied"
+                            } else {
+                                "moved"
+                            },
+                        )
+                    };
+                    self.fail(source, message);
+                    return Plan::Failed;
+                }
+                Plan::Publish {
+                    destination,
+                    replace: true,
+                }
+            }
             ConflictResolution::AutoRename => Plan::Publish {
                 destination: auto_rename_path(&destination),
                 replace: false,
@@ -327,22 +387,18 @@ impl Batch {
     async fn publish(&mut self, source: PathBuf, destination: PathBuf, replace: bool) {
         self.progress.set_current_file(Some(source.clone()));
         self.report();
-        let kind = self.kind;
-        let options = self.options;
+        let how = ItemMode {
+            kind: self.kind,
+            replace,
+            options: self.options,
+            copy_only: self.copy_only,
+        };
         let token = self.token.clone();
         let bytes = Arc::new(AtomicU64::new(0));
         let job = {
             let (source, destination, bytes) = (source.clone(), destination.clone(), bytes.clone());
             tokio::task::spawn_blocking(move || {
-                transfer_item(
-                    kind,
-                    &source,
-                    &destination,
-                    replace,
-                    options,
-                    &token,
-                    &bytes,
-                )
+                transfer_item(how, &source, &destination, &token, &bytes)
             })
         };
         let base = self.progress.bytes_processed;
@@ -350,7 +406,19 @@ impl Batch {
         self.progress.bytes_processed = base.saturating_add(bytes.load(Ordering::Relaxed));
         self.progress.files_completed += 1;
         match outcome {
-            Ok(ItemOutcome { errors }) => {
+            // A cross-filesystem move that could not copy everything kept its
+            // source. The partial copy is not a move: nothing was taken away,
+            // so there is nothing to undo.
+            Ok(ItemOutcome {
+                errors,
+                partial: true,
+            }) => {
+                self.failed += 1;
+                for error in errors {
+                    self.progress.add_error(error);
+                }
+            }
+            Ok(ItemOutcome { errors, .. }) => {
                 self.succeeded += 1;
                 for error in errors {
                     self.progress.add_error(error);
@@ -428,14 +496,39 @@ impl Batch {
 struct ItemOutcome {
     /// Non-fatal problems inside the item (skipped entries).
     errors: Vec<OperationError>,
+    /// A move whose copy was incomplete; the source was kept.
+    partial: bool,
+}
+
+impl ItemOutcome {
+    fn complete(errors: Vec<OperationError>) -> Self {
+        Self {
+            errors,
+            partial: false,
+        }
+    }
+}
+
+/// How one top-level item is transferred.
+#[derive(Clone, Copy)]
+struct ItemMode {
+    kind: Kind,
+    /// Replace an existing destination.
+    replace: bool,
+    options: TransferOptions,
+    /// Skip the rename of a move (see [`start_with`]).
+    copy_only: bool,
 }
 
 fn transfer_item(
-    kind: Kind,
+    ItemMode {
+        kind,
+        replace,
+        options,
+        copy_only,
+    }: ItemMode,
     source: &Path,
     destination: &Path,
-    replace: bool,
-    options: TransferOptions,
     token: &CancellationToken,
     bytes: &AtomicU64,
 ) -> Result<ItemOutcome, OperationError> {
@@ -446,15 +539,24 @@ fn transfer_item(
     };
     let replace = replace.then_some(options.replace_policy);
 
-    if kind == Kind::Move {
-        if let Some(policy) = replace
-            && fs::symlink_metadata(destination).is_ok()
-            && !moves_across_devices(source, destination)
-        {
-            dispose(destination, policy).map_err(|e| error(e.to_string()))?;
-        }
-        match rename_noreplace(source, destination) {
-            Ok(()) => return Ok(ItemOutcome { errors: Vec::new() }),
+    if kind == Kind::Move && !copy_only {
+        let result = match replace {
+            Some(policy)
+                if fs::symlink_metadata(destination).is_ok()
+                    && !moves_across_devices(source, destination) =>
+            {
+                move_replacing(source, destination, policy)
+            }
+            _ => rename_noreplace(source, destination).map(|()| None),
+        };
+        match result {
+            Ok(warning) => {
+                let errors = warning
+                    .map(|warning| OperationError::new(destination.to_path_buf(), warning))
+                    .into_iter()
+                    .collect();
+                return Ok(ItemOutcome::complete(errors));
+            }
             Err(RenameError::CrossDevice) => {}
             Err(RenameError::DestinationExists) => {
                 return Err(error(format!("'{}' already exists", destination.display())));
@@ -471,19 +573,44 @@ fn transfer_item(
     if kind == Kind::Move {
         if !errors.is_empty() {
             let mut errors = errors;
-            errors.push(error(
-                "some entries could not be copied; the source was kept".to_string(),
-            ));
-            return Ok(ItemOutcome { errors });
+            errors.push(error(format!(
+                "some entries could not be copied; the source was kept and an incomplete copy \
+                 remains at '{}'",
+                destination.display()
+            )));
+            return Ok(ItemOutcome {
+                errors,
+                partial: true,
+            });
         }
-        remove_path(source).map_err(|e| {
+        remove_path_forced(source).map_err(|e| {
             error(format!(
-                "copied to '{}', but removing the source failed: {e}",
+                "copied to '{}', but removing the source failed: {e}; \
+                 the copy is complete and the source may be partly removed",
                 destination.display()
             ))
         })?;
     }
-    Ok(ItemOutcome { errors })
+    Ok(ItemOutcome::complete(errors))
+}
+
+/// Whether `item` lies inside the existing real directory `directory`
+/// (symlinked ancestors resolved; `item` itself is judged as a link, not as
+/// what it points to). Replacing such a directory would destroy `item`.
+fn is_inside_existing_directory(item: &Path, directory: &Path) -> bool {
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return false;
+    }
+    let Some(name) = item.file_name() else {
+        return false;
+    };
+    match (
+        canonicalize_lenient(crate::fs::parent_or_current(item)),
+        canonicalize_lenient(directory),
+    ) {
+        (Some(parent), Some(directory)) => parent.join(name).starts_with(directory),
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -656,5 +783,104 @@ mod tests {
         .await;
         assert_eq!(complete.inner.failed, 1);
         assert!(!source.join("inner").exists());
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_incomplete_cross_filesystem_move_keeps_the_source_and_is_not_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tree");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), "data").unwrap();
+        make_fifo(&source.join("pipe"));
+        let destination = dir.path().join("out");
+        let complete = drain(
+            start_with(
+                Kind::Move,
+                vec![source.clone()],
+                destination.clone(),
+                options(),
+                CancellationToken::new(),
+                true,
+            ),
+            ConflictResolution::Skip,
+        )
+        .await;
+        assert_eq!((complete.inner.succeeded, complete.inner.failed), (0, 1));
+        assert!(
+            complete.completed.is_empty() && complete.replaced.is_empty(),
+            "a partial move must not be undoable"
+        );
+        assert_eq!(fs::read_to_string(source.join("file")).unwrap(), "data");
+        assert!(
+            complete
+                .inner
+                .errors
+                .iter()
+                .any(|error| error.message.contains("source was kept"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_complete_cross_filesystem_move_removes_even_a_read_only_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tree");
+        fs::create_dir_all(source.join("locked")).unwrap();
+        fs::write(source.join("locked/file"), "data").unwrap();
+        fs::set_permissions(source.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let destination = dir.path().join("out");
+        let complete = drain(
+            start_with(
+                Kind::Move,
+                vec![source.clone()],
+                destination.clone(),
+                options(),
+                CancellationToken::new(),
+                true,
+            ),
+            ConflictResolution::Skip,
+        )
+        .await;
+        assert!(complete.inner.is_success(), "{:?}", complete.inner);
+        assert!(!source.exists(), "no half-deleted source may remain");
+        assert_eq!(complete.completed, vec![(source, destination.join("tree"))]);
+        let copied = destination.join("tree/locked");
+        assert_eq!(fs::read_to_string(copied.join("file")).unwrap(), "data");
+        fs::set_permissions(&copied, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cross_filesystem_move_can_replace_an_existing_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("out");
+        fs::create_dir_all(destination.join("item")).unwrap();
+        fs::write(destination.join("item/old"), "old").unwrap();
+        let source = dir.path().join("item");
+        fs::write(&source, "new").unwrap();
+        let complete = drain(
+            start_with(
+                Kind::Move,
+                vec![source.clone()],
+                destination.clone(),
+                options(),
+                CancellationToken::new(),
+                true,
+            ),
+            ConflictResolution::Overwrite,
+        )
+        .await;
+        assert!(complete.inner.is_success(), "{:?}", complete.inner);
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(destination.join("item")).unwrap(), "new");
+        assert_eq!(complete.replaced.len(), 1);
     }
 }

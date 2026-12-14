@@ -1,5 +1,6 @@
 //! Conflict detection and resolution for file operations.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -196,17 +197,22 @@ fn path_is_free(path: &Path) -> bool {
 /// racy (TOCTOU).
 pub fn auto_rename_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or(std::path::Path::new(""));
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let extension = path.extension().and_then(|e| e.to_str());
+    // Work on the raw name: a file name that is not valid UTF-8 must keep its
+    // bytes, not lose its stem.
+    let stem = path.file_stem().unwrap_or_default();
+    let extension = path.extension();
+    let candidate = |suffix: &str| {
+        let mut name = OsString::from(stem);
+        name.push(suffix);
+        if let Some(extension) = extension {
+            name.push(".");
+            name.push(extension);
+        }
+        parent.join(name)
+    };
 
     for i in 1..1000 {
-        let new_name = if let Some(ext) = extension {
-            format!("{} ({}).{}", stem, i, ext)
-        } else {
-            format!("{} ({})", stem, i)
-        };
-
-        let new_path = parent.join(&new_name);
+        let new_path = candidate(&format!(" ({i})"));
         if path_is_free(&new_path) {
             return new_path;
         }
@@ -218,24 +224,19 @@ pub fn auto_rename_path(path: &Path) -> PathBuf {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    for suffix in 0.. {
-        let base = if suffix == 0 {
-            format!("{}_{}", stem, timestamp)
+    for counter in 0.. {
+        let new_path = if counter == 0 {
+            candidate(&format!("_{timestamp}"))
         } else {
-            format!("{}_{}_{}", stem, timestamp, suffix)
+            candidate(&format!("_{timestamp}_{counter}"))
         };
-        let new_name = match extension {
-            Some(ext) => format!("{}.{}", base, ext),
-            None => base,
-        };
-        let new_path = parent.join(&new_name);
         if path_is_free(&new_path) {
             return new_path;
         }
     }
 
     // Unreachable in practice (the loop above is effectively unbounded).
-    parent.join(format!("{}_{}", stem, timestamp))
+    candidate(&format!("_{timestamp}"))
 }
 
 #[cfg(test)]
@@ -299,5 +300,32 @@ mod tests {
         let path = PathBuf::from("/tmp/testfile");
         let renamed = auto_rename_path(&path);
         assert!(renamed.to_string_lossy().contains("testfile (1)"));
+    }
+
+    #[test]
+    fn rename_skips_names_that_are_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::write(&path, "x").unwrap();
+        std::fs::write(dir.path().join("report (1).txt"), "x").unwrap();
+        assert_eq!(auto_rename_path(&path), dir.path().join("report (2).txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_keeps_the_bytes_of_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let dir = tempfile::tempdir().unwrap();
+        let name = OsString::from_vec(b"caf\xe9 notes.txt".to_vec());
+        let renamed = auto_rename_path(&dir.path().join(&name));
+        assert_eq!(
+            renamed.file_name().unwrap().as_bytes(),
+            b"caf\xe9 notes (1).txt"
+        );
+        let bare = dir.path().join(OsString::from_vec(b"\xff\xfe".to_vec()));
+        assert_eq!(
+            auto_rename_path(&bare).file_name().unwrap().as_bytes(),
+            b"\xff\xfe (1)"
+        );
     }
 }
