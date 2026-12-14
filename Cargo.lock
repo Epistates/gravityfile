@@ -1260,6 +1260,7 @@ dependencies = [
  "libc",
  "rayon",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio-util",
 ]
