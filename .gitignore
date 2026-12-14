@@ -11,3 +11,4 @@ __pycache__/
 # Unreviewed insta snapshots
 *.snap.new
 *.pending-snap
+/.worktrees/
