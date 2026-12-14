@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # toolchain set below
         with:
           toolchain: stable
@@ -47,6 +49,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # toolchain set below
         with:
           toolchain: stable
@@ -105,6 +109,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Read MSRV
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
@@ -172,6 +178,69 @@ jobs:
       # its library only shares code with the tests.
       - run: cargo semver-checks --workspace --exclude gravityfile
 
+  publish-check:
+    name: Package every crate as crates.io will see it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # toolchain set below
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: publish-check
+      # Builds each crate from its packaged files, so a missing file or an
+      # unpublishable dependency shows here rather than at release time.
+      - run: cargo publish --workspace --dry-run --locked
+
+  notices:
+    name: Third-party notices (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # The targets release archives are built for: each ships its own notices.
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - aarch64-unknown-linux-gnu
+          - x86_64-apple-darwin
+          - x86_64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # toolchain set below
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about@0.9.2
+      - name: Generator tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: python3 -m unittest discover -s scripts -p test_generate_notices.py
+      # The same command the release build runs (build-setup.yml).
+      - run: python3 scripts/generate-notices.py --target ${{ matrix.target }} --output THIRD-PARTY-NOTICES.html
+
+  fuzz-build:
+    name: Fuzz targets build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # toolchain set below
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      # Running them needs nightly (fuzz.yml); building them must not rot.
+      - run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
+
   supply-chain:
     name: Advisories, licenses and unused dependencies
     runs-on: ubuntu-latest
@@ -186,4 +255,6 @@ jobs:
         with:
           tool: cargo-deny,cargo-machete
       - run: cargo deny check
+      # The fuzz crate has its own lockfile.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
       - run: cargo machete

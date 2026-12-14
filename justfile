@@ -37,14 +37,28 @@ msrv:
 snapshots:
     cargo insta test --test snapshots --review
 
-# Fuzz TARGET (snapshot or units) for SECONDS; needs nightly and cargo-fuzz
+# Fuzz TARGET (snapshot, units, history, glob, tree_json or plugin_manifest)
+# for SECONDS; needs nightly and cargo-fuzz
 fuzz TARGET="snapshot" SECONDS="60":
     mkdir -p fuzz/corpus/{{TARGET}} fuzz/seeds/{{TARGET}}
     cd fuzz && cargo +nightly fuzz run {{TARGET}} corpus/{{TARGET}} seeds/{{TARGET}} -- -max_total_time={{SECONDS}}
 
 supply-chain:
     cargo deny check
+    cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
     cargo machete
+
+# The fuzz targets must keep building (running them needs nightly)
+fuzz-build:
+    cargo check --manifest-path fuzz/Cargo.toml --locked --bins
+
+# The Python scripts' own tests; the shell tests need `just build` first
+scripts-test:
+    python3 -m unittest discover -s scripts -p 'test_*.py'
+
+# Third-party notices for TARGET, as the release archives carry them (needs cargo-about 0.9.2)
+notices TARGET="x86_64-unknown-linux-gnu":
+    python3 scripts/generate-notices.py --target {{TARGET}} --output THIRD-PARTY-NOTICES.html
 
 coverage:
     cargo llvm-cov nextest --workspace --all-features --html
@@ -64,8 +78,9 @@ publish-check:
 smoke: release
     python3 scripts/terminal-smoke.py target/release/grav
 
-# Everything CI runs, locally
-ci: lint test doc msrv supply-chain smoke
+# Everything CI runs, locally. Needs ncdu and jq (ncdu-interop), cargo-about
+# (notices), cargo-llvm-cov, cargo-semver-checks, cargo-deny and cargo-machete.
+ci: lint test doc msrv supply-chain publish-check semver coverage fuzz-build scripts-test notices ncdu-interop smoke
 
 # Check ncdu dump compatibility against ncdu itself (needs ncdu and jq)
 ncdu-interop: build
