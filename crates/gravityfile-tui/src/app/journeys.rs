@@ -1269,6 +1269,63 @@ async fn coming_back_to_a_tab_whose_scan_is_still_running_resumes_it() {
 }
 
 #[tokio::test]
+async fn bookmarks_are_written_off_the_ui_thread_one_after_another() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut harness = Harness::scanned().await;
+    let written: Arc<Mutex<Vec<(usize, std::thread::ThreadId)>>> = Arc::default();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let blocked = AtomicBool::new(false);
+    let log = Arc::clone(&written);
+    // The first write stalls, as on a slow disk, until the test lets it go.
+    harness.app.settings_writer = Arc::new(move |settings: &UserSettings| {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            gate.lock().unwrap().recv().unwrap();
+        }
+        log.lock()
+            .unwrap()
+            .push((settings.bookmarks.marks.len(), std::thread::current().id()));
+        Ok(())
+    });
+    let base = harness.app.user_settings.bookmarks.marks.len();
+    harness.app.set_bookmark('1');
+    harness.app.set_bookmark('2');
+    harness.app.set_bookmark('3');
+    // The interface carries on while the disk is stalled.
+    harness.press_unsettled("j").await;
+    assert!(written.lock().unwrap().is_empty());
+
+    release.send(()).unwrap();
+    harness.settle().await;
+    let written = written.lock().unwrap();
+    // Every change reached the disk, in the order it was made, so the last
+    // write is the newest and nothing was overwritten by an older one.
+    let sizes: Vec<usize> = written.iter().map(|(size, _)| *size).collect();
+    assert_eq!(sizes, [base + 1, base + 2, base + 3]);
+    assert!(
+        written
+            .iter()
+            .all(|(_, thread)| *thread != std::thread::current().id())
+    );
+    assert!(harness.app.error.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_bookmark_write_is_reported() {
+    let mut harness = Harness::scanned().await;
+    harness.app.settings_writer =
+        std::sync::Arc::new(|_| Err(std::io::Error::other("disk is full")));
+    harness.app.set_bookmark('x');
+    harness.settle().await;
+    let error = harness.app.error.as_ref().expect("the failure is shown");
+    assert!(
+        error.contains("Failed to save bookmarks: disk is full"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn the_saved_default_layout_is_used_at_startup() {
     let settings = UserSettings {
         default_layout: LayoutMode::Miller,

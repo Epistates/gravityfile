@@ -92,12 +92,17 @@ enum Background {
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
     Resolved(Option<state::Resolved>),
+    /// A settings write finished, with the error if it failed.
+    Saved(Option<Result<(), String>>),
     /// A scan for a tree that is not shown, by its root.
     Parked(PathBuf, Option<ScanResult>),
     History(Option<Option<gravityfile_core::history::Record>>),
     Hooks(Option<Vec<gravityfile_plugin::HookResult>>),
     PluginsLoaded(Option<plugins::PluginsLoad>),
 }
+
+/// Writes a settings snapshot to its file.
+type SettingsWriter = Arc<dyn Fn(&UserSettings) -> std::io::Result<()> + Send + Sync>;
 
 /// Main application state.
 pub struct App {
@@ -263,6 +268,15 @@ pub struct App {
     resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
     /// Resolutions started and not yet reported, answered or not.
     resolves_in_flight: usize,
+    /// Writes the settings file off the UI thread, one snapshot at a time in
+    /// the order they were queued. Started on first use.
+    settings_queue: Option<mpsc::UnboundedSender<UserSettings>>,
+    settings_saved_tx: mpsc::UnboundedSender<Result<(), String>>,
+    settings_saved_rx: mpsc::UnboundedReceiver<Result<(), String>>,
+    /// Snapshots queued and not yet reported as written.
+    saves_in_flight: usize,
+    /// How a snapshot reaches the disk; replaced in tests.
+    settings_writer: SettingsWriter,
     /// Scans carrying on for trees that are not shown.
     parked_scans: Vec<state::ParkedScan>,
     /// The navigation waiting on the filesystem, if any.
@@ -402,6 +416,7 @@ impl App {
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
         let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
+        let (settings_saved_tx, settings_saved_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
         let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
         // Unit tests must never write to the user's real history.
@@ -505,6 +520,11 @@ impl App {
             resolve_tx,
             resolve_rx,
             resolves_in_flight: 0,
+            settings_queue: None,
+            settings_saved_tx,
+            settings_saved_rx,
+            saves_in_flight: 0,
+            settings_writer: Arc::new(UserSettings::save),
             parked_scans: Vec::new(),
             pending_reach: None,
             reach_seq: 0,
@@ -687,6 +707,7 @@ impl App {
 
         self.dispatch_and_wait(gravityfile_plugin::Hook::OnShutdown)
             .await;
+        self.flush_settings_saves().await;
 
         self.scan_token.cancel();
         for parked in &self.parked_scans {

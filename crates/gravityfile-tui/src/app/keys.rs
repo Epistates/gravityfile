@@ -659,9 +659,7 @@ impl App {
         self.user_settings
             .bookmarks
             .set(key, self.nav.view_root.clone());
-        if let Err(error) = self.user_settings.save() {
-            self.error = Some(format!("Failed to save bookmarks: {error}"));
-        }
+        self.save_bookmarks();
     }
 
     /// Resolve and prepare a bookmark destination before changing navigation.
@@ -751,9 +749,7 @@ impl App {
                     if let Some((key, _)) = entries.get(state.selected) {
                         let key = *key;
                         self.user_settings.bookmarks.remove(key);
-                        if let Err(error) = self.user_settings.save() {
-                            self.error = Some(format!("Failed to save bookmarks: {error}"));
-                        }
+                        self.save_bookmarks();
                     }
                 }
                 // Update state after deletion

@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use gravityfile_scan::ScanProgress;
 
 use super::constants::MAX_PARKED_SCANS;
-use super::state::{AppMode, ParkedScan, ScanResult, View};
+use super::state::{AppMode, ParkedScan, ScanResult, UserSettings, View};
 use super::{App, Background, deletion, scanning, state};
 use crate::ui::TreeState;
 
@@ -28,6 +28,7 @@ impl App {
             || !self.listings.is_empty()
             || self.resolves_in_flight > 0
             || !self.parked_scans.is_empty()
+            || self.saves_in_flight > 0
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -57,6 +58,7 @@ impl App {
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
             resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
             (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
+            saved = self.settings_saved_rx.recv(), if self.saves_in_flight > 0 => Background::Saved(saved),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
@@ -106,6 +108,7 @@ impl App {
                 self.history_baseline = previous.flatten();
             }
             // The App holds a sender, so the channel never closes.
+            Background::Saved(saved) => self.finish_settings_save(saved),
             Background::Parked(root, result) => self.handle_parked_scan(&root, result),
             Background::Resolved(resolved) => {
                 self.resolves_in_flight = self.resolves_in_flight.saturating_sub(1);
@@ -126,6 +129,73 @@ impl App {
         self.finish_pending_quit();
         if !progress_only {
             self.needs_redraw = true;
+        }
+    }
+
+    /// Write the settings (the bookmarks, when they change) to disk without
+    /// holding up the interface. Snapshots are written one after another in
+    /// the order they were taken, so a quick second change cannot be
+    /// overwritten by the first. A failure shows as an error when it arrives.
+    pub(super) fn save_bookmarks(&mut self) {
+        let settings = self.user_settings.clone();
+        let writer = Arc::clone(&self.settings_writer);
+        // Without a runtime there is no loop to report to; write in place.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let result = writer(&settings).map_err(|error| error.to_string());
+            self.finish_settings_save(Some(result));
+            return;
+        };
+        let queue = self.settings_queue.get_or_insert_with(|| {
+            let (queue, mut queued) = mpsc::unbounded_channel::<UserSettings>();
+            let done = self.settings_saved_tx.clone();
+            runtime.spawn(async move {
+                while let Some(settings) = queued.recv().await {
+                    let writer = Arc::clone(&writer);
+                    let result = tokio::task::spawn_blocking(move || writer(&settings))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|written| written.map_err(|error| error.to_string()));
+                    if done.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+            queue
+        });
+        if queue.send(settings).is_ok() {
+            self.saves_in_flight += 1;
+        }
+    }
+
+    /// A queued settings write finished.
+    pub(super) fn finish_settings_save(&mut self, saved: Option<Result<(), String>>) {
+        // A write answered from a queue counts down; one made in place never
+        // counted up.
+        if self.saves_in_flight > 0 && self.settings_queue.is_some() {
+            self.saves_in_flight -= 1;
+        }
+        match saved {
+            Some(Err(error)) => {
+                self.error = Some(format!("Failed to save bookmarks: {error}"));
+            }
+            Some(Ok(())) => {}
+            None => {
+                self.saves_in_flight = 0;
+                self.error = Some("Failed to save bookmarks: the writer stopped".into());
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Wait (briefly) for settings writes still queued, so quitting right
+    /// after a change does not lose it.
+    pub(super) async fn flush_settings_saves(&mut self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.saves_in_flight > 0 {
+            match tokio::time::timeout_at(deadline, self.settings_saved_rx.recv()).await {
+                Ok(saved) => self.finish_settings_save(saved),
+                Err(_) => break,
+            }
         }
     }
 
