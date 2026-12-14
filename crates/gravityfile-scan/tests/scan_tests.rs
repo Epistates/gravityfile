@@ -1666,6 +1666,50 @@ fn a_root_named_like_an_ignore_pattern_or_hidden_is_still_scanned() {
     }
 }
 
+/// A pattern with a separator matches the path from the scan root, whatever
+/// the depth, and a failed match in one directory never leaks into the next.
+#[test]
+fn ignore_patterns_match_paths_from_the_root_at_every_depth() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    for dir in ["a/b", "c"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        "a/b/x.log",
+        "a/b/y.txt",
+        "a/x.log",
+        "c/x.log",
+        "c/y.txt",
+        "top.txt",
+    ] {
+        fs::write(root.join(file), "x").unwrap();
+    }
+    let config = ScanConfig::builder()
+        .root(root)
+        .ignore_patterns(vec!["a/b/*.log".into(), "c/y.txt".into()])
+        .build()
+        .unwrap();
+    let tree = scanner().scan(&config, CancellationToken::new()).unwrap();
+    let mut found = Vec::new();
+    fn collect(node: &gravityfile_core::FileNode, prefix: &str, out: &mut Vec<String>) {
+        for child in &node.children {
+            let path = format!("{prefix}{}", child.name);
+            if child.is_dir() {
+                collect(child, &format!("{path}/"), out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    collect(&tree.root, "", &mut found);
+    found.sort();
+    assert_eq!(
+        found,
+        ["a/b/y.txt", "a/x.log", "c/x.log", "top.txt"].map(String::from)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_loops_are_listed_once_and_warned_about() {
