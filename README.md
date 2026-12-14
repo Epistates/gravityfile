@@ -127,7 +127,16 @@ Completions: `grav completions <bash|zsh|fish|elvish|powershell>`.
 Search (`/`) is fuzzy by default, with fzf syntax (`^start`, `end$`, `!not`,
 `'exact`). Filters narrow it: `size>100mb`, `size<=1kb`, `age>30d`, `age<1w`,
 `type:f,d,l` and `ext:log,tmp`. A query of filters alone lists the largest
-matches, so `size>1gb type:f` finds the biggest files under the view.
+matches, so `size>1gb type:f` finds the biggest files under the view. Bounds of
+the same kind combine, and `ext:tar.gz` matches compound extensions.
+
+`Tab` cycles Fuzzy, Glob and Regex. In every mode a query with no capital
+letters ignores case and one with a capital is exact. In Glob, `?` is one
+character, `*` stays within a path segment and `**` crosses `/`. A glob
+without a `/` is matched against file names, so `*.rs` finds Rust files at any
+depth; `src/**/*.rs` is matched against the whole path. In Regex, `type:`,
+`ext:`, `size` and `age` are still filters, but `t:` and `e:` are left to the
+pattern. Results stop at 1000; the list says `1000+` when it was cut off.
 
 ### Key bindings
 

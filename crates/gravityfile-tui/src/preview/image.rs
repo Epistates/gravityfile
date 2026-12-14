@@ -93,7 +93,7 @@ pub fn load(
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     if pixels > MAX_IMAGE_PIXELS {
-        return Err(PreviewError::TooLarge(pixels));
+        return Err(PreviewError::TooManyPixels(pixels));
     }
     // Preserve ImageReader::decode's output-buffer accounting when using the
     // decoder directly. Decoder-specific temporary allocation limits are best effort.
@@ -102,8 +102,15 @@ pub fn load(
         .reserve(decoder.total_bytes())
         .and_then(|()| decoder.set_limits(limits))
         .map_err(|e| PreviewError::IoError(format!("Image allocation limit: {e}")))?;
-    let decoded = image::DynamicImage::from_decoder(decoder)
+    // Phone photos are stored sideways with an EXIF flag saying how to turn
+    // them; the decoder does not apply it, so do it before encoding.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| PreviewError::IoError(format!("Could not decode image: {e}")))?;
+    decoded.apply_orientation(orientation);
+    let (width, height) = (decoded.width(), decoded.height());
 
     // An empty area would ask the encoder for a zero-sized image.
     let area = Size::new(area.width.max(1), area.height.max(1));
@@ -167,7 +174,10 @@ mod tests {
         let path = temp.path().join("bomb.ppm");
         std::fs::write(&path, b"P6\n60000 60000\n255\n").unwrap();
         let result = load(&path, &Picker::halfblocks(), Size::new(10, 10));
-        assert!(matches!(result, Err(PreviewError::TooLarge(3_600_000_000))));
+        assert!(matches!(
+            result,
+            Err(PreviewError::TooManyPixels(3_600_000_000))
+        ));
     }
 
     #[test]
@@ -223,6 +233,38 @@ mod tests {
             .filter(|cell| cell.bg != ratatui::style::Color::Reset)
             .count();
         assert!(painted > 0, "rendering the image painted nothing");
+    }
+
+    /// A JPEG of `width` x `height` red pixels whose EXIF orientation is `orientation`.
+    fn jpeg_with_orientation(width: u32, height: u32, orientation: u16) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([200, 20, 20]));
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&pixels)
+            .unwrap();
+        // APP1 "Exif" segment with one IFD0 entry: Orientation (0x0112).
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08".to_vec();
+        exif.extend_from_slice(&[0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+        exif.extend_from_slice(&orientation.to_be_bytes());
+        exif.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let mut segment = vec![0xFF, 0xE1];
+        segment.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        segment.extend_from_slice(&exif);
+        jpeg.splice(2..2, segment);
+        jpeg
+    }
+
+    #[test]
+    fn exif_orientation_is_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let picker = Picker::halfblocks();
+        // 4 wide, 2 tall, flagged "rotate 90 degrees": shown 2 wide and 4 tall.
+        for (orientation, expected) in [(1, (4, 2)), (6, (2, 4)), (8, (2, 4)), (3, (4, 2))] {
+            let path = temp.path().join(format!("o{orientation}.jpg"));
+            std::fs::write(&path, jpeg_with_orientation(4, 2, orientation)).unwrap();
+            let (_, width, height, _) = load(&path, &picker, Size::new(10, 10)).unwrap();
+            assert_eq!((width, height), expected, "orientation {orientation}");
+        }
     }
 
     #[test]

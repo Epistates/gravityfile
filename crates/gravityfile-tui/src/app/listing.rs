@@ -32,26 +32,32 @@ impl App {
         }
     }
 
-    /// Update cached treemap rectangle count.
+    /// Update the number of treemap tiles navigation can reach: the ones the
+    /// last frame had room to draw, so the selection is always on screen. Until
+    /// a frame has been drawn the treemap's size is unknown and every child
+    /// counts.
     pub(super) fn update_cached_treemap_len(&mut self) {
-        if let Some((node, _)) = self.get_view_root_node() {
-            self.cached_treemap_len = node.children.len();
-        } else {
-            self.cached_treemap_len = 0;
-        }
+        let area = self.treemap_area.get();
+        self.treemap_len_area = area;
+        let len = self.get_view_root_node().map(|(node, _)| {
+            let drawn = crate::ui::treemap_drawn_count(node, area);
+            if drawn == 0 {
+                node.children.len()
+            } else {
+                drawn
+            }
+        });
+        self.cached_treemap_len = len.unwrap_or(0);
     }
 
     /// Get the selected treemap item (child node) if any.
     pub(super) fn get_selected_treemap_child(&self) -> Option<(&FileNode, PathBuf)> {
         let (node, root_path) = self.get_view_root_node()?;
 
-        // Sort children by size descending (same order as treemap layout)
-        let mut children: Vec<&FileNode> = node.children.iter().collect();
-        children.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.compare_name(b)));
-
-        let child = children.get(self.nav.treemap_state.selected)?;
+        // Same order as the treemap layout: largest first, then by name.
+        let child = crate::ui::treemap_nth_child(node, self.nav.treemap_state.selected)?;
         let path = root_path.join(child.file_name());
-        Some((*child, path))
+        Some((child, path))
     }
 
     /// Find a node by path in the tree.
@@ -269,5 +275,95 @@ impl App {
             child.children.sort_by(compare);
             stack.push(child.children.iter_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::harness::Harness;
+    use super::super::state::View;
+    use crate::test_support::{directory, file};
+    use crate::ui::TreemapView;
+
+    /// A treemap over `children` in an 80x24 terminal, drawn once.
+    async fn treemap_over(children: Vec<gravityfile_core::FileNode>) -> Harness {
+        let mut harness = Harness::scanned_sized(80, 24).await;
+        let root_path = harness.root().to_path_buf();
+        let tree = Arc::make_mut(harness.app.tree.as_mut().unwrap());
+        tree.root = directory("root", children);
+        harness.app.nav.view_root = root_path;
+        harness.app.view = View::Treemap;
+        harness.app.view_changed();
+        harness.draw();
+        harness
+    }
+
+    /// The rectangles the last frame drew.
+    fn drawn(harness: &Harness) -> Vec<crate::ui::TreemapRect> {
+        let app = &harness.app;
+        let (node, path) = app.get_view_root_node().unwrap();
+        TreemapView::new(node, &path, &app.theme, &app.marked, &app.clipboard)
+            .calculate_rects(app.treemap_area.get())
+    }
+
+    #[tokio::test]
+    async fn every_selectable_treemap_item_is_on_screen() {
+        // Children [a:100, c:50, empty.txt:0]: j j used to land on a child the
+        // layout dropped, and Space marked it without highlighting anything.
+        let mut harness =
+            treemap_over(vec![file("a", 100), file("c", 50), file("empty.txt", 0)]).await;
+        assert_eq!(harness.app.cached_treemap_len, 3);
+        harness.press("jj").await;
+        let selected = harness.selected().unwrap();
+        assert_eq!(selected, harness.path("empty.txt"));
+        let tiles = drawn(&harness);
+        assert_eq!(tiles[harness.app.nav.treemap_state.selected].path, selected);
+        let area = tiles[2].rect;
+        assert!(area.width >= 2 && area.height >= 1);
+    }
+
+    #[tokio::test]
+    async fn treemap_selection_stays_on_drawn_tiles_when_children_do_not_fit() {
+        let children: Vec<_> = (0..400u64)
+            .map(|i| file(&format!("f{i:03}"), 5_000_000 / (i + 1).pow(2)))
+            .chain((0..30).map(|i| file(&format!("z{i:02}"), 0)))
+            .collect();
+        let total = children.len();
+        let mut harness = treemap_over(children).await;
+        let tiles = drawn(&harness);
+        assert!(tiles.len() < total);
+        assert_eq!(harness.app.cached_treemap_len, tiles.len());
+
+        // Walking to the end, and jumping there, never leaves the drawn tiles,
+        // and the selected path is the tile that is highlighted.
+        harness.press("G").await;
+        let last = harness.app.nav.treemap_state.selected;
+        assert_eq!(last, tiles.len() - 1);
+        harness.press("jjjj<pagedown>").await;
+        assert_eq!(harness.app.nav.treemap_state.selected, last);
+        for (index, tile) in tiles.iter().enumerate() {
+            harness.app.nav.treemap_state.selected = index;
+            assert_eq!(harness.selected(), Some(tile.path.clone()));
+        }
+        let area = harness.app.treemap_area.get();
+        assert!(tiles.iter().all(|t| area.intersection(t.rect) == t.rect));
+    }
+
+    #[tokio::test]
+    async fn a_resize_keeps_the_treemap_selection_on_a_drawn_tile() {
+        let children: Vec<_> = (0..300u64)
+            .map(|i| file(&format!("f{i:03}"), 5_000_000 / (i + 1).pow(2)))
+            .collect();
+        let mut harness = treemap_over(children).await;
+        harness.press("G").await;
+        let wide = harness.app.nav.treemap_state.selected;
+        harness.terminal.backend_mut().resize(40, 12);
+        harness.draw();
+        let narrow = drawn(&harness).len();
+        assert!(narrow < wide + 1);
+        assert_eq!(harness.app.cached_treemap_len, narrow);
+        assert!(harness.app.nav.treemap_state.selected < narrow);
     }
 }

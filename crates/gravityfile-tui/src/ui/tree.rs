@@ -83,11 +83,19 @@ impl TreeState {
 
     /// Ensure selected item is visible, adjusting offset if needed.
     pub fn ensure_visible(&mut self, viewport_height: usize) {
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        } else if self.selected >= self.offset + viewport_height {
-            self.offset = self.selected - viewport_height + 1;
-        }
+        self.offset = scroll_to_show(self.selected, self.offset, viewport_height);
+    }
+}
+
+/// The scroll offset that keeps `selected` in a window of `viewport_height`
+/// rows, moving `offset` the least distance.
+pub(crate) fn scroll_to_show(selected: usize, offset: usize, viewport_height: usize) -> usize {
+    if selected < offset {
+        selected
+    } else if selected >= offset + viewport_height {
+        selected - viewport_height + 1
+    } else {
+        offset
     }
 }
 
@@ -289,6 +297,16 @@ impl StatefulWidget for TreeView<'_> {
     type State = TreeState;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        state.offset = self.render_with(area, buf, state);
+    }
+}
+
+impl TreeView<'_> {
+    /// Draw the tree for `state` without needing to change it, and return the
+    /// scroll offset that was used: the one that keeps the selection on screen
+    /// and the window full. The caller can keep it. This lets a frame be drawn
+    /// from borrowed state instead of a copy of everything in it.
+    pub fn render_with(self, area: Rect, buf: &mut Buffer, state: &TreeState) -> usize {
         // Handle block/border
         let inner_area = if let Some(block) = &self.block {
             let inner = block.inner(area);
@@ -299,17 +317,22 @@ impl StatefulWidget for TreeView<'_> {
         };
 
         if inner_area.height == 0 || inner_area.width == 0 {
-            return;
+            return state.offset;
         }
 
         let viewport_height = inner_area.height as usize;
 
         // Ensure selected item is visible
-        state.ensure_visible(viewport_height);
+        let mut start = scroll_to_show(state.selected, state.offset, viewport_height);
 
         // Build only the rows on screen.
-        let start = state.offset;
-        let items = self.rows(state, start..start + viewport_height);
+        let mut items = self.rows(state, start..start + viewport_height);
+        // A list that shrank leaves the window past its end: slide it back so
+        // it is full again.
+        if items.len() < viewport_height && start > 0 {
+            start = start.saturating_sub(viewport_height - items.len());
+            items = self.rows(state, start..start + viewport_height);
+        }
         let end = start + items.len();
 
         // Size bar width. A column narrower than the bar cannot show it, and in
@@ -495,6 +518,7 @@ impl StatefulWidget for TreeView<'_> {
                 Widget::render(bar, bar_area, buf);
             }
         }
+        start
     }
 }
 
@@ -754,5 +778,45 @@ mod tests {
             .filter(|&y| buf[(0, y)].bg == selected_bg)
             .collect();
         assert_eq!(highlighted, vec![2], "only the selected row is highlighted");
+    }
+
+    #[test]
+    fn a_window_left_past_the_end_of_a_shrunken_list_is_slid_back() {
+        let root = sample_node_tree();
+        let root_path = sample_root_path();
+        let theme = Theme::dark();
+        let marked = HashSet::new();
+        let clipboard = ClipboardState::default();
+        let rows = TreeView::new(&root, &root_path, &theme, &marked, &clipboard)
+            .flatten_count(&TreeState::new(root_path.clone()));
+        let mut state = TreeState::new(root_path.clone());
+        state.selected = rows - 1;
+        state.offset = rows - 1;
+        let buffer = render_at(Rect::new(0, 0, 80, 4), &mut state);
+        assert_eq!(state.offset, rows - 4);
+        let first_row: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            !first_row.trim().is_empty(),
+            "the window shows an empty row"
+        );
+    }
+
+    #[test]
+    fn drawing_from_borrowed_state_matches_the_stateful_render() {
+        let state = expanded_state();
+        let area = Rect::new(0, 0, 80, 6);
+        let mut copy = state.clone();
+        let expected = render_at(area, &mut copy);
+
+        let root = sample_node_tree();
+        let root_path = sample_root_path();
+        let theme = Theme::dark();
+        let marked = HashSet::new();
+        let clipboard = ClipboardState::default();
+        let mut buf = Buffer::empty(area);
+        let offset = TreeView::new(&root, &root_path, &theme, &marked, &clipboard)
+            .render_with(area, &mut buf, &state);
+        assert_eq!(buf, expected);
+        assert_eq!(offset, copy.offset);
     }
 }

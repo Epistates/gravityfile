@@ -12,7 +12,10 @@ pub(crate) fn query_picker() -> std::io::Result<Picker> {
     output.write_all(query.as_bytes())?;
     output.flush()?;
     drop(output);
-    let responses = read_responses(libc::STDIN_FILENO, std::time::Duration::from_millis(250))?;
+    let remote = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let responses = read_responses(libc::STDIN_FILENO, query_timeout(remote))?;
     let mut font = (10, 20);
     let mut protocol = None;
     for response in responses {
@@ -25,13 +28,17 @@ pub(crate) fn query_picker() -> std::io::Result<Picker> {
             _ => {}
         }
     }
-    // ratatui-image deprecates `from_fontsize` in favour of `from_query_stdio`
-    // or `halfblocks`, and neither fits here. `from_query_stdio` queries on a
-    // detached thread that keeps reading stdin after its timeout, swallowing
-    // keystrokes, and turns raw mode off whenever it finishes. `halfblocks`
-    // gives up Kitty, Sixel and iTerm2 images. We've already queried the
-    // terminal above, and `from_fontsize` is the only constructor that takes
-    // the font size we found while keeping its tmux and iTerm2 detection.
+    // ratatui-image has deprecated `from_fontsize` since 9.0.0 in favour of
+    // `from_query_stdio` or `halfblocks`, and neither fits here. In 12.0.0
+    // `from_query_stdio` does restore the terminal mode and no longer leaves a
+    // reader behind, but it reads stdin 64 bytes at a time, so keystrokes typed
+    // while it waits can be swallowed along with the reply, and it waits up to
+    // 2 s. `halfblocks` gives up Kitty, Sixel and iTerm2 images. We have
+    // already queried the terminal above, a byte at a time, and
+    // `from_fontsize` is the only constructor that takes the font size we found
+    // while keeping its tmux and iTerm2 detection. Re-check this against each
+    // ratatui-image release; the day `from_fontsize` goes, `halfblocks` plus
+    // `set_protocol_type` is the way out.
     #[allow(deprecated)]
     let mut picker = Picker::from_fontsize(font.into());
     if !matches!(picker.protocol_type(), ProtocolType::Iterm2)
@@ -49,6 +56,18 @@ pub(crate) fn query_picker() -> std::io::Result<Picker> {
     Ok(Picker::halfblocks())
 }
 
+/// How long a terminal gets to answer the graphics query: a local one answers
+/// at once, but over SSH the reply travels the whole round trip. A reply that
+/// arrives after the deadline reaches the key reader as if it were typed.
+#[cfg(unix)]
+fn query_timeout(remote: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if remote { 2000 } else { 250 })
+}
+
+/// Extra time, once, after the deadline, for a reply already on its way.
+#[cfg(unix)]
+const LATE_REPLY_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[cfg(unix)]
 fn read_responses(
     fd: std::os::fd::RawFd,
@@ -57,14 +76,27 @@ fn read_responses(
     use ratatui_image::picker::cap_parser::{Parser, Response};
     use std::io::{Error, ErrorKind};
     let started = std::time::Instant::now();
+    let mut timeout = timeout;
+    let mut graced = false;
     let mut parser = Parser::new();
     let mut responses = Vec::new();
     // Bound malformed/incomplete terminal replies as well as elapsed time.
     for _ in 0..8192 {
         loop {
-            let remaining = timeout.checked_sub(started.elapsed()).ok_or_else(|| {
-                Error::new(ErrorKind::TimedOut, "terminal graphics query timed out")
-            })?;
+            let remaining = match timeout.checked_sub(started.elapsed()) {
+                Some(remaining) => remaining,
+                None if !graced => {
+                    graced = true;
+                    timeout += LATE_REPLY_GRACE;
+                    continue;
+                }
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::TimedOut,
+                        "terminal graphics query timed out",
+                    ));
+                }
+            };
             let mut descriptor = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -142,6 +174,30 @@ mod tests {
         input.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b":q");
     }
+    #[test]
+    fn a_reply_just_after_the_deadline_is_still_read_not_left_for_the_keys() {
+        let (mut input, mut peer) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            peer.write_all(b"\x1b[6;20;10t\x1b[0n").unwrap();
+            peer
+        });
+        let responses = read_responses(input.as_raw_fd(), Duration::from_millis(10)).unwrap();
+        assert!(!responses.is_empty());
+        let mut peer = writer.join().unwrap();
+        // Nothing of the reply is left behind to be read as keys.
+        peer.write_all(b"k").unwrap();
+        let mut key = [0];
+        input.read_exact(&mut key).unwrap();
+        assert_eq!(&key, b"k");
+    }
+
+    #[test]
+    fn the_deadline_is_longer_over_ssh() {
+        assert!(query_timeout(true) >= Duration::from_secs(1));
+        assert!(query_timeout(false) < query_timeout(true));
+    }
+
     #[test]
     fn query_stops_at_status_and_preserves_trailing_keys() {
         let (mut input, mut peer) = UnixStream::pair().unwrap();

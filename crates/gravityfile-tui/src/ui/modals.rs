@@ -16,33 +16,102 @@ use crate::app::state::{BookmarkListState, Bookmarks, DeletionProgress, Settings
 use crate::theme::Theme;
 use crate::ui::{fit_left_to_width, fit_to_width, format_size};
 
+/// Height of a dialog listing `rows` entries plus `chrome` other rows, kept
+/// within `area`: at least `min` rows when there is room, at most the area
+/// less a margin. Counts beyond what a row count can hold saturate rather
+/// than wrap into a tiny dialog.
+fn modal_height(rows: usize, chrome: u16, min: u16, area: Rect) -> u16 {
+    u16::try_from(rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(chrome)
+        .min(area.height.saturating_sub(4))
+        .max(min)
+        .min(area.height)
+}
+
+/// What a marked path is, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkedKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+/// What the deletion dialog says, worked out once when it opens: summing
+/// sizes, ordering paths and looking up kinds is too much to repeat on every
+/// frame for a large selection.
+#[derive(Debug, Clone)]
+pub struct DeleteSummary {
+    /// How many paths are marked.
+    pub count: usize,
+    /// Their combined size, where it is known.
+    pub total_size: u64,
+    /// Whether they will be removed for good rather than moved to the trash.
+    pub permanent: bool,
+    /// The first paths in order, with their kind: as many as the dialog can
+    /// ever show.
+    pub listed: Vec<(String, MarkedKind)>,
+}
+
+impl DeleteSummary {
+    /// The most paths a dialog lists, however tall the terminal.
+    const MAX_LISTED: usize = 256;
+
+    /// Summarise `marked`. `lookup` gives a path's size and kind from the
+    /// scanned tree; the filesystem is not consulted.
+    pub fn new(
+        marked: &HashSet<PathBuf>,
+        permanent: bool,
+        lookup: impl Fn(&Path) -> Option<(u64, MarkedKind)>,
+    ) -> Self {
+        let total_size = marked
+            .iter()
+            .filter_map(|path| lookup(path))
+            .fold(0u64, |sum, (size, _)| sum.saturating_add(size));
+
+        // HashSet order is random; list the first paths in sorted order
+        // without sorting all of them.
+        let mut paths: Vec<&PathBuf> = marked.iter().collect();
+        if paths.len() > Self::MAX_LISTED {
+            paths.select_nth_unstable(Self::MAX_LISTED);
+            paths.truncate(Self::MAX_LISTED);
+        }
+        paths.sort();
+        let listed = paths
+            .into_iter()
+            .map(|path| {
+                let kind = lookup(path).map_or(MarkedKind::File, |(_, kind)| kind);
+                (path.display().to_string(), kind)
+            })
+            .collect();
+        Self {
+            count: marked.len(),
+            total_size,
+            permanent,
+            listed,
+        }
+    }
+}
+
 /// Confirmation dialog for deletion.
 pub struct DeleteConfirmModal<'a> {
     theme: &'a Theme,
-    marked_paths: &'a HashSet<PathBuf>,
-    #[allow(clippy::type_complexity)]
-    get_size: Box<dyn Fn(&Path) -> Option<u64> + 'a>,
+    summary: &'a DeleteSummary,
 }
 
 impl<'a> DeleteConfirmModal<'a> {
     /// Create a new delete confirmation modal.
-    pub fn new<F>(theme: &'a Theme, marked_paths: &'a HashSet<PathBuf>, get_size: F) -> Self
-    where
-        F: Fn(&Path) -> Option<u64> + 'a,
-    {
-        Self {
-            theme,
-            marked_paths,
-            get_size: Box::new(get_size),
-        }
+    pub fn new(theme: &'a Theme, summary: &'a DeleteSummary) -> Self {
+        Self { theme, summary }
     }
 }
 
 impl Widget for DeleteConfirmModal<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let summary = self.summary;
         // Calculate popup area
         let popup_width = 60.min(area.width.saturating_sub(4));
-        let popup_height = (self.marked_paths.len() as u16 + 8).min(area.height.saturating_sub(4));
+        let popup_height = modal_height(summary.count, 8, 0, area);
 
         let popup_x = (area.width.saturating_sub(popup_width)) / 2 + area.x;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2 + area.y;
@@ -66,46 +135,49 @@ impl Widget for DeleteConfirmModal<'_> {
         let inner = block.inner(popup_area);
         block.render(popup_area, buf);
 
-        // Calculate total size
-        let total_size: u64 = self
-            .marked_paths
-            .iter()
-            .filter_map(|p| (self.get_size)(p))
-            .fold(0u64, u64::saturating_add);
-
-        // Build content
+        let noun = if summary.count == 1 { "item" } else { "items" };
+        let question = if summary.permanent {
+            format!(
+                "Permanently delete {} {noun} ({})? This cannot be undone.",
+                summary.count,
+                format_size(summary.total_size)
+            )
+        } else {
+            format!(
+                "Move {} {noun} ({}) to trash?",
+                summary.count,
+                format_size(summary.total_size)
+            )
+        };
+        let question_style = if summary.permanent {
+            Style::default()
+                .fg(self.theme.error)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.theme.warning)
+                .add_modifier(Modifier::BOLD)
+        };
         let mut lines = vec![
             Line::styled(
-                format!(
-                    "Move {} items ({}) to trash?",
-                    self.marked_paths.len(),
-                    format_size(total_size)
-                ),
-                Style::default()
-                    .fg(self.theme.warning)
-                    .add_modifier(Modifier::BOLD),
+                fit_to_width(&question, usize::from(inner.width)),
+                question_style,
             ),
             Line::raw(""),
         ];
 
         // List items (limited) - show full paths for clarity.
-        // Sort paths for deterministic display order (HashSet iteration is random).
         let max_items = (inner.height as usize).saturating_sub(5);
         let max_path_len = (inner.width as usize).saturating_sub(6);
-        let mut sorted_paths: Vec<&PathBuf> = self.marked_paths.iter().collect();
-        sorted_paths.sort();
-        for path in sorted_paths.iter().take(max_items) {
+        for (full_path, kind) in summary.listed.iter().take(max_items) {
             // Show full path, truncated from the left if too long
-            let full_path = path.display().to_string();
-            let display_path = fit_left_to_width(&full_path, max_path_len);
+            let display_path = fit_left_to_width(full_path, max_path_len);
 
             // Add type indicator and style based on file type
-            let (icon, style) = if path.is_symlink() {
-                ("🔗", self.theme.symlink)
-            } else if path.is_dir() {
-                ("📁", self.theme.directory)
-            } else {
-                ("  ", Style::default())
+            let (icon, style) = match kind {
+                MarkedKind::Symlink => ("🔗", self.theme.symlink),
+                MarkedKind::Directory => ("📁", self.theme.directory),
+                MarkedKind::File => ("  ", Style::default()),
             };
             lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -114,9 +186,10 @@ impl Widget for DeleteConfirmModal<'_> {
             ]));
         }
 
-        if self.marked_paths.len() > max_items {
+        let shown = summary.listed.len().min(max_items);
+        if summary.count > shown {
             lines.push(Line::styled(
-                format!("  ... and {} more", self.marked_paths.len() - max_items),
+                format!("  ... and {} more", summary.count - shown),
                 Style::default().fg(self.theme.muted),
             ));
         }
@@ -854,9 +927,7 @@ impl Widget for BookmarkListModal<'_> {
 
         // Calculate popup dimensions
         let popup_width = 60.min(area.width.saturating_sub(4));
-        let popup_height = ((entries.len() + 6) as u16)
-            .min(area.height.saturating_sub(4))
-            .max(8);
+        let popup_height = modal_height(entries.len(), 6, 8, area);
 
         let popup_x = (area.width.saturating_sub(popup_width)) / 2 + area.x;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2 + area.y;
@@ -1002,9 +1073,7 @@ impl Widget for BulkRenameConfirmModal<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         // Calculate popup dimensions
         let popup_width = 70.min(area.width.saturating_sub(4));
-        let popup_height = ((self.state.entries.len() + 8) as u16)
-            .min(area.height.saturating_sub(4))
-            .max(10);
+        let popup_height = modal_height(self.state.entries.len(), 8, 10, area);
 
         let popup_x = (area.width.saturating_sub(popup_width)) / 2 + area.x;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2 + area.y;
@@ -1167,5 +1236,91 @@ mod tests {
         assert!(screen.contains("old-49"), "{screen}");
         assert!(!screen.contains("old-00"), "{screen}");
         assert!(screen.contains("of 50"), "{screen}");
+    }
+
+    fn marked(count: usize) -> HashSet<PathBuf> {
+        (0..count)
+            .map(|index| PathBuf::from(format!("/r/dir/file-{index:06}")))
+            .collect()
+    }
+
+    fn summary_of(marked: &HashSet<PathBuf>, permanent: bool) -> DeleteSummary {
+        DeleteSummary::new(marked, permanent, |path| {
+            let kind = if path.ends_with("file-000001") {
+                MarkedKind::Directory
+            } else {
+                MarkedKind::File
+            };
+            Some((10, kind))
+        })
+    }
+
+    fn delete_dialog(summary: &DeleteSummary, area: Rect) -> String {
+        let mut buf = Buffer::empty(area);
+        DeleteConfirmModal::new(&Theme::dark(), summary).render(area, &mut buf);
+        buf.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn the_delete_summary_lists_the_first_paths_in_order_with_the_total() {
+        let marked = marked(1000);
+        let summary = summary_of(&marked, false);
+        assert_eq!(summary.count, 1000);
+        assert_eq!(summary.total_size, 10_000);
+        assert_eq!(summary.listed.len(), DeleteSummary::MAX_LISTED);
+        assert_eq!(summary.listed[0].0, "/r/dir/file-000000");
+        assert_eq!(
+            summary.listed[1],
+            ("/r/dir/file-000001".into(), MarkedKind::Directory)
+        );
+        let paths: Vec<_> = summary.listed.iter().map(|(path, _)| path).collect();
+        assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn the_delete_dialog_says_whether_it_is_the_trash_or_for_good() {
+        let marked = marked(3);
+        let area = Rect::new(0, 0, 100, 30);
+        let trash = delete_dialog(&summary_of(&marked, false), area);
+        assert!(trash.contains("to trash?"), "{trash}");
+        let gone = delete_dialog(&summary_of(&marked, true), area);
+        assert!(gone.contains("Permanently delete 3 items"), "{gone}");
+        assert!(!gone.contains("to trash"), "{gone}");
+    }
+
+    #[test]
+    fn a_selection_beyond_a_u16_still_makes_a_dialog() {
+        // 65,536 used to wrap to a height of 8 and 65,528..=65,535 overflowed.
+        for count in [65_527usize, 65_528, 65_535, 65_536, 70_000] {
+            let marked = marked(count);
+            let summary = summary_of(&marked, false);
+            let area = Rect::new(0, 0, 100, 40);
+            let text = delete_dialog(&summary, area);
+            assert!(text.contains(&format!("{count} items")), "{count}");
+            assert!(
+                text.contains("more"),
+                "{count}: the overflow is not counted"
+            );
+        }
+        assert_eq!(modal_height(usize::MAX, 8, 0, Rect::new(0, 0, 80, 40)), 36);
+        assert_eq!(modal_height(65_536, 8, 8, Rect::new(0, 0, 80, 40)), 36);
+    }
+
+    #[test]
+    fn dialogs_survive_tiny_terminals() {
+        let marked = marked(50);
+        let summary = summary_of(&marked, true);
+        let bulk = BulkRenameState::new(
+            (0..50)
+                .map(|n| PathBuf::from(format!("/r/old-{n}")))
+                .collect(),
+            (0..50).map(|n| format!("new-{n}")).collect(),
+        );
+        for (width, height) in [(0u16, 0u16), (1, 1), (5, 3), (30, 6), (60, 9)] {
+            let area = Rect::new(0, 0, width, height);
+            delete_dialog(&summary, area);
+            let mut buf = Buffer::empty(area);
+            BulkRenameConfirmModal::new(&Theme::dark(), &bulk).render(area, &mut buf);
+        }
     }
 }

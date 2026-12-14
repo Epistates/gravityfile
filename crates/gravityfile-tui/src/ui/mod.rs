@@ -11,7 +11,10 @@ pub use help::HelpOverlay;
 pub use miller::{MillerColumns, MillerState};
 pub use size_bar::CompactSizeBar;
 pub use tree::{TreeState, TreeView, VisibleNodeKind};
+#[cfg(test)]
+pub(crate) use treemap::TreemapRect;
 pub use treemap::{TreemapState, TreemapView};
+pub(crate) use treemap::{drawn_count as treemap_drawn_count, nth_child as treemap_nth_child};
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use unicode_segmentation::UnicodeSegmentation;
