@@ -89,6 +89,8 @@ const TAB_SIZE: u8 = 4;
 pub enum PreviewError {
     /// File is too large to preview.
     TooLarge(u64),
+    /// Image declares more pixels than are safe to decode.
+    TooManyPixels(u64),
     /// File could not be read.
     IoError(String),
     /// No preview available.
@@ -99,6 +101,13 @@ impl std::fmt::Display for PreviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge(size) => write!(f, "File too large: {} bytes", size),
+            Self::TooManyPixels(pixels) => {
+                write!(
+                    f,
+                    "Image too large: {} megapixels",
+                    pixels.div_ceil(1_000_000)
+                )
+            }
             Self::IoError(e) => write!(f, "I/O error: {}", e),
             Self::NoPreview => write!(f, "No preview available"),
         }
