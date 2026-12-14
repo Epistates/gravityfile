@@ -28,7 +28,7 @@ impl App {
             || !self.listings.is_empty()
             || self.resolves_in_flight > 0
             || !self.parked_scans.is_empty()
-            || self.saves_in_flight > 0
+            || !self.saves_queued.is_empty()
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
     }
@@ -58,7 +58,7 @@ impl App {
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
             resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
             (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
-            saved = self.settings_saved_rx.recv(), if self.saves_in_flight > 0 => Background::Saved(saved),
+            saved = self.settings_saved_rx.recv(), if !self.saves_queued.is_empty() => Background::Saved(saved),
             previous = async {
                 self.history_rx.as_mut().expect("guarded history receiver").await.ok()
             }, if self.history_rx.is_some() => Background::History(previous),
@@ -133,16 +133,22 @@ impl App {
     }
 
     /// Write the settings (the bookmarks, when they change) to disk without
-    /// holding up the interface. Snapshots are written one after another in
-    /// the order they were taken, so a quick second change cannot be
-    /// overwritten by the first. A failure shows as an error when it arrives.
+    /// holding up the interface.
     pub(super) fn save_bookmarks(&mut self) {
+        self.queue_settings_save("bookmarks");
+    }
+
+    /// Queue a write of the current settings, which `what` names in the error
+    /// shown if it fails. Snapshots are taken now and written one after
+    /// another in the order they were taken, so a quick second change cannot
+    /// be overwritten by the first, and the last write holds the latest state.
+    pub(super) fn queue_settings_save(&mut self, what: &'static str) {
         let settings = self.user_settings.clone();
         let writer = Arc::clone(&self.settings_writer);
         // Without a runtime there is no loop to report to; write in place.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             let result = writer(&settings).map_err(|error| error.to_string());
-            self.finish_settings_save(Some(result));
+            self.report_settings_save(what, result);
             return;
         };
         let queue = self.settings_queue.get_or_insert_with(|| {
@@ -163,26 +169,27 @@ impl App {
             queue
         });
         if queue.send(settings).is_ok() {
-            self.saves_in_flight += 1;
+            self.saves_queued.push_back(what);
         }
     }
 
     /// A queued settings write finished.
     pub(super) fn finish_settings_save(&mut self, saved: Option<Result<(), String>>) {
-        // A write answered from a queue counts down; one made in place never
-        // counted up.
-        if self.saves_in_flight > 0 && self.settings_queue.is_some() {
-            self.saves_in_flight -= 1;
-        }
         match saved {
-            Some(Err(error)) => {
-                self.error = Some(format!("Failed to save bookmarks: {error}"));
+            Some(result) => {
+                let what = self.saves_queued.pop_front().unwrap_or("settings");
+                self.report_settings_save(what, result);
             }
-            Some(Ok(())) => {}
             None => {
-                self.saves_in_flight = 0;
-                self.error = Some("Failed to save bookmarks: the writer stopped".into());
+                self.saves_queued.clear();
+                self.report_settings_save("settings", Err("the writer stopped".into()));
             }
+        }
+    }
+
+    fn report_settings_save(&mut self, what: &str, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.error = Some(format!("Failed to save {what}: {error}"));
         }
         self.needs_redraw = true;
     }
@@ -191,7 +198,7 @@ impl App {
     /// after a change does not lose it.
     pub(super) async fn flush_settings_saves(&mut self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while self.saves_in_flight > 0 {
+        while !self.saves_queued.is_empty() {
             match tokio::time::timeout_at(deadline, self.settings_saved_rx.recv()).await {
                 Ok(saved) => self.finish_settings_save(saved),
                 Err(_) => break,

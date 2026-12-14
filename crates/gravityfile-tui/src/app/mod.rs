@@ -273,8 +273,9 @@ pub struct App {
     settings_queue: Option<mpsc::UnboundedSender<UserSettings>>,
     settings_saved_tx: mpsc::UnboundedSender<Result<(), String>>,
     settings_saved_rx: mpsc::UnboundedReceiver<Result<(), String>>,
-    /// Snapshots queued and not yet reported as written.
-    saves_in_flight: usize,
+    /// What each snapshot queued and not yet reported as written was for,
+    /// oldest first: the reply to a write answers the front of the queue.
+    saves_queued: std::collections::VecDeque<&'static str>,
     /// How a snapshot reaches the disk; replaced in tests.
     settings_writer: SettingsWriter,
     /// Scans carrying on for trees that are not shown.
@@ -523,7 +524,7 @@ impl App {
             settings_queue: None,
             settings_saved_tx,
             settings_saved_rx,
-            saves_in_flight: 0,
+            saves_queued: std::collections::VecDeque::new(),
             settings_writer: Arc::new(UserSettings::save),
             parked_scans: Vec::new(),
             pending_reach: None,
