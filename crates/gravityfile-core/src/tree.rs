@@ -26,10 +26,10 @@ pub struct TreeStats {
     #[serde(default, with = "crate::path_serde::optional_pair")]
     pub largest_file: Option<(PathBuf, u64)>,
     /// Oldest file (path, time).
-    #[serde(default, with = "crate::path_serde::optional_pair")]
+    #[serde(default, with = "crate::time_serde::optional_pair")]
     pub oldest_file: Option<(PathBuf, SystemTime)>,
     /// Newest file (path, time).
-    #[serde(default, with = "crate::path_serde::optional_pair")]
+    #[serde(default, with = "crate::time_serde::optional_pair")]
     pub newest_file: Option<(PathBuf, SystemTime)>,
 }
 
@@ -125,10 +125,26 @@ impl TreeStats {
     }
 
     /// Statistics of an existing tree whose root is at `root_path`, as a scan
-    /// of it would have recorded them.
+    /// of it would have recorded them, for sizes measured as disk usage.
+    /// See [`TreeStats::collect_measured`].
     pub fn collect(root: &FileNode, root_path: &Path) -> Self {
+        Self::collect_measured(root, root_path, false)
+    }
+
+    /// [`TreeStats::collect`] for sizes measured as `apparent` lengths or as
+    /// allocated blocks.
+    ///
+    /// Files without a known modification time are left out of the oldest and
+    /// newest. A directory whose entries were not retained
+    /// ([`FileNode::is_truncated`], from a scan with `max_depth`) contributes
+    /// the counts and size it was scanned with, so the totals do not shrink;
+    /// those counts include any symlinks and special files below it, which a
+    /// scan would not have counted as files, and the largest, oldest and
+    /// newest file are chosen among retained entries only.
+    pub fn collect_measured(root: &FileNode, root_path: &Path, apparent: bool) -> Self {
         let mut stats = Self::new();
         stats.record_dir(0);
+        stats.record_unretained(root, apparent);
         let mut path = root_path.to_path_buf();
         let mut stack = vec![root.children.iter()];
         while let Some(children) = stack.last_mut() {
@@ -143,6 +159,7 @@ impl TreeStats {
             match node.kind {
                 NodeKind::Directory { .. } => {
                     stats.record_dir(depth);
+                    stats.record_unretained(node, apparent);
                     if !node.children.is_empty() {
                         path.push(node.file_name());
                         stack.push(node.children.iter());
@@ -151,7 +168,7 @@ impl TreeStats {
                 NodeKind::File { .. } => {
                     stats.record_file_with(
                         node.size,
-                        Some(node.timestamps.modified),
+                        node.timestamps.known_modified(),
                         depth,
                         || path.join(node.file_name()),
                     );
@@ -161,6 +178,22 @@ impl TreeStats {
             }
         }
         stats
+    }
+
+    /// Add what a truncated directory holds below it.
+    fn record_unretained(&mut self, directory: &FileNode, apparent: bool) {
+        if let NodeKind::Directory {
+            file_count,
+            dir_count,
+        } = directory.kind
+            && directory.is_truncated()
+        {
+            self.total_files = self.total_files.saturating_add(file_count);
+            self.total_dirs = self.total_dirs.saturating_add(dir_count);
+            self.total_size = self
+                .total_size
+                .saturating_add(directory.size.saturating_sub(directory.own_size(apparent)));
+        }
     }
 }
 
@@ -177,6 +210,7 @@ pub struct FileTree {
     pub root_path: PathBuf,
 
     /// When this scan was performed.
+    #[serde(with = "crate::time_serde")]
     pub scanned_at: SystemTime,
 
     /// Duration of the scan.
@@ -262,54 +296,155 @@ impl FileTree {
 
     /// Take the entry at `path` out of the tree, keeping every ancestor's size
     /// and counts consistent. The root cannot be removed. Call
-    /// [`Self::recount`] after a batch of changes.
+    /// [`Self::recount`] after a batch of changes; for many entries use
+    /// [`Self::remove_all`], which touches each directory once.
     pub fn remove(&mut self, path: &Path) -> Option<FileNode> {
-        let mut names = relative_names(&self.root_path, path)?;
-        let name = names.pop()?;
-        let parent = descend_mut(&mut self.root, &names)?;
-        let index = parent
-            .children
-            .iter()
-            .position(|child| child.file_name() == name)?;
-        let removed = parent.children.remove(index);
-        adjust_chain(&mut self.root, &names, Contribution::of(&removed), false);
-        Some(removed)
+        self.remove_all([path]).pop()
+    }
+
+    /// Take every entry in `paths` out of the tree, as [`Self::remove`] does
+    /// for one, and return them in no particular order. Paths that are not in
+    /// the tree, or are the root, are skipped. Each directory involved is
+    /// rebuilt once, so removing many entries from one huge directory costs one
+    /// pass over it instead of one per entry.
+    pub fn remove_all<P: AsRef<Path>>(
+        &mut self,
+        paths: impl IntoIterator<Item = P>,
+    ) -> Vec<FileNode> {
+        let paths: Vec<P> = paths.into_iter().collect();
+        // Entries grouped by their directory, the deepest directories first so
+        // that an entry inside another removed one leaves it with the right
+        // size when that one is taken out.
+        let mut groups: std::collections::BTreeMap<
+            Vec<&std::ffi::OsStr>,
+            std::collections::HashSet<&std::ffi::OsStr>,
+        > = std::collections::BTreeMap::new();
+        for path in &paths {
+            let Some(mut names) = relative_names(&self.root_path, path.as_ref()) else {
+                continue;
+            };
+            if let Some(name) = names.pop() {
+                groups.entry(names).or_default().insert(name);
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+
+        let mut removed_all = Vec::new();
+        let mut links_changed = false;
+        for (parent_names, names) in groups {
+            let Some(chain) = locate(&self.root, &parent_names) else {
+                continue;
+            };
+            let parent = node_at_mut(&mut self.root, &chain);
+            let removed: Vec<FileNode> = if names.len() == 1 {
+                let name = names.iter().next().expect("one name");
+                match parent.children.iter().position(|c| c.file_name() == *name) {
+                    Some(index) => vec![parent.children.remove(index)],
+                    None => Vec::new(),
+                }
+            } else {
+                let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut parent.children)
+                    .into_iter()
+                    .partition(|child| names.contains(child.file_name()));
+                parent.children = kept;
+                removed
+            };
+            let mut change = Contribution::default();
+            for node in &removed {
+                change.add(Contribution::of(node));
+                links_changed |= holds_counted_link(node);
+            }
+            if !removed.is_empty() {
+                adjust_chain(&mut self.root, &chain, change, false);
+            }
+            removed_all.extend(removed);
+        }
+        if links_changed && !self.config.count_hard_links {
+            // The copy of a hard link that carried its size may be gone; another
+            // must now carry it.
+            self.root
+                .remeasure(self.config.apparent_size, self.config.count_hard_links);
+        }
+        removed_all
     }
 
     /// Put `node` into the directory at `parent`, replacing any entry with
     /// the same name, and keep every ancestor's size and counts consistent.
     /// Returns false, dropping `node`, if `parent` is not a directory in the
     /// tree. Call [`Self::recount`] after a batch of changes.
+    ///
+    /// When `node` holds hard-linked files and links are counted once, sizes
+    /// are settled across the whole tree, as the copy that counts may now be
+    /// another one.
     pub fn insert(&mut self, parent: &Path, node: FileNode) -> bool {
         let Some(names) = relative_names(&self.root_path, parent) else {
             return false;
         };
-        match descend_mut(&mut self.root, &names) {
-            Some(directory) if directory.is_dir() => {}
+        match locate(&self.root, &names) {
+            Some(chain) if node_at_mut(&mut self.root, &chain).is_dir() => {}
             _ => return false,
         }
         let mut path = parent.to_path_buf();
         path.push(node.file_name());
         self.remove(&path);
+        let chain = locate(&self.root, &names).expect("checked above");
         let added = Contribution::of(&node);
-        let directory = descend_mut(&mut self.root, &names).expect("checked above");
+        let links = holds_link(&node);
+        let directory = node_at_mut(&mut self.root, &chain);
         directory.children.push(node);
-        adjust_chain(&mut self.root, &names, added, true);
+        let last = directory.children.len() - 1;
+        adjust_chain(&mut self.root, &chain, added, true);
+        // `adjust_chain` leaves the parent's own order alone: place the new
+        // entry within it.
+        reposition(&mut node_at_mut(&mut self.root, &chain).children, last);
+        if links && !self.config.count_hard_links {
+            self.root
+                .remeasure(self.config.apparent_size, self.config.count_hard_links);
+        }
         true
     }
 
+    /// Whether some directory's entries were not retained, because the scan
+    /// stopped at `max_depth`. Those directories keep sizes and counts that
+    /// cover their contents, but cannot be measured another way.
+    pub fn is_truncated(&self) -> bool {
+        let mut pending = vec![&self.root];
+        while let Some(node) = pending.pop() {
+            if node.is_truncated() {
+                return true;
+            }
+            pending.extend(node.children.iter().filter(|child| child.is_dir()));
+        }
+        false
+    }
+
     /// Recompute the summary statistics from the tree, after changes.
+    ///
+    /// For a tree cut short by `max_depth` the totals still cover the parts not
+    /// retained, see [`TreeStats::collect_measured`].
     pub fn recount(&mut self) {
-        self.stats = TreeStats::collect(&self.root, &self.root_path);
+        let deepest = self.stats.max_depth;
+        self.stats =
+            TreeStats::collect_measured(&self.root, &self.root_path, self.config.apparent_size);
+        // Depth below the cut-off was seen by the scan, not kept in the tree.
+        if self.config.max_depth.is_some() {
+            self.stats.max_depth = self.stats.max_depth.max(deepest);
+        }
     }
 
     /// Re-express every size in another measure without rescanning: apparent
     /// lengths or allocated blocks, with hard links counted once or each time.
+    ///
+    /// Directories whose entries were not retained (a scan with `max_depth`,
+    /// see [`Self::is_truncated`]) keep the sizes they were scanned with, so
+    /// the sizes they contribute stay in the old measure: switching measure on
+    /// such a tree is only exact where the entries are retained.
     pub fn remeasure(&mut self, apparent: bool, count_hard_links: bool) {
         self.root.remeasure(apparent, count_hard_links);
         self.config.apparent_size = apparent;
         self.config.count_hard_links = count_hard_links;
-        self.stats = TreeStats::collect(&self.root, &self.root_path);
+        self.recount();
     }
 }
 
@@ -326,21 +461,54 @@ fn relative_names<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a std::ffi::O
         .collect()
 }
 
-fn descend_mut<'a>(
-    mut node: &'a mut FileNode,
-    names: &[&std::ffi::OsStr],
-) -> Option<&'a mut FileNode> {
+/// The child indices leading from `root` down the directories `names`.
+fn locate(root: &FileNode, names: &[&std::ffi::OsStr]) -> Option<Vec<usize>> {
+    let mut node = root;
+    let mut chain = Vec::with_capacity(names.len());
     for name in names {
-        node = node
+        let index = node
             .children
-            .iter_mut()
-            .find(|child| child.file_name() == *name)?;
+            .iter()
+            .position(|child| child.file_name() == *name)?;
+        chain.push(index);
+        node = &node.children[index];
     }
-    Some(node)
+    Some(chain)
+}
+
+/// The node at the end of a chain from [`locate`].
+fn node_at_mut<'a>(root: &'a mut FileNode, chain: &[usize]) -> &'a mut FileNode {
+    chain
+        .iter()
+        .fold(root, |node, &index| &mut node.children[index])
+}
+
+/// Whether `node`, or anything below it, has a hard link that carries size.
+fn holds_counted_link(node: &FileNode) -> bool {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.inode.is_some() && !node.is_dir() && node.size > 0 {
+            return true;
+        }
+        pending.extend(&node.children);
+    }
+    false
+}
+
+/// Whether `node`, or anything below it, may be a hard link.
+fn holds_link(node: &FileNode) -> bool {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.inode.is_some() && !node.is_dir() {
+            return true;
+        }
+        pending.extend(&node.children);
+    }
+    false
 }
 
 /// What an entry adds to each of its ancestors.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Contribution {
     size: u64,
     files: u64,
@@ -359,11 +527,40 @@ impl Contribution {
             },
         }
     }
+
+    fn add(&mut self, other: Self) {
+        self.size = self.size.saturating_add(other.size);
+        self.files = self.files.saturating_add(other.files);
+        self.dirs = self.dirs.saturating_add(other.dirs);
+    }
 }
 
-/// Add or subtract `change` along the root and the directories named by
-/// `names`, re-sorting each one's children by size, largest first.
-fn adjust_chain(root: &mut FileNode, names: &[&std::ffi::OsStr], change: Contribution, add: bool) {
+/// The order children are kept in: largest first, ties by name.
+fn child_order(a: &FileNode, b: &FileNode) -> std::cmp::Ordering {
+    b.size.cmp(&a.size).then_with(|| a.compare_name(b))
+}
+
+/// Move the child at `index`, whose size changed, to where it belongs in a
+/// list that was otherwise in order.
+fn reposition(children: &mut [FileNode], index: usize) {
+    use std::cmp::Ordering::Greater;
+    if index > 0 && child_order(&children[index - 1], &children[index]) == Greater {
+        let (before, rest) = children.split_at_mut(index);
+        let target = before.partition_point(|child| child_order(child, &rest[0]).is_lt());
+        children[target..=index].rotate_right(1);
+    } else if index + 1 < children.len()
+        && child_order(&children[index], &children[index + 1]) == Greater
+    {
+        let (head, after) = children.split_at_mut(index + 1);
+        let target = after.partition_point(|child| child_order(child, &head[index]).is_lt());
+        children[index..=index + target].rotate_left(1);
+    }
+}
+
+/// Add or subtract `change` along the root and the directories down `chain`,
+/// then put each of them back in order among its siblings. The entries of the
+/// last directory are left as they are, in order or not.
+fn adjust_chain(root: &mut FileNode, chain: &[usize], change: Contribution, add: bool) {
     let apply = |node: &mut FileNode| {
         let step = |value: u64, by: u64| {
             if add {
@@ -382,31 +579,24 @@ fn adjust_chain(root: &mut FileNode, names: &[&std::ffi::OsStr], change: Contrib
             *dir_count = step(*dir_count, change.dirs);
         }
     };
-    let sort = |node: &mut FileNode| {
-        node.children
-            .sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.compare_name(b)));
-    };
-    // Sizes first, top-down; then each level's order, which depends on the
-    // updated sizes of its children.
     let mut node = &mut *root;
     apply(node);
-    for name in names {
-        node = node
-            .children
-            .iter_mut()
-            .find(|child| child.file_name() == *name)
-            .expect("the chain exists");
+    for &index in chain {
+        node = &mut node.children[index];
         apply(node);
     }
-    for depth in (0..=names.len()).rev() {
-        sort(descend_mut(root, &names[..depth]).expect("the chain exists"));
+    // Deepest first: moving a directory among its siblings does not change
+    // where its own ancestors are.
+    for depth in (0..chain.len()).rev() {
+        let parent = node_at_mut(root, &chain[..depth]);
+        reposition(&mut parent.children, chain[depth]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::Timestamps;
+    use crate::node::{InodeInfo, Timestamps};
 
     fn sample() -> FileTree {
         let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
@@ -481,6 +671,262 @@ mod tests {
         assert_eq!(tree.find(Path::new("/root/sub")).unwrap().file_count(), 2);
         let file = FileNode::new_file("e", 1, 0, time, false);
         assert!(!tree.insert(Path::new("/root/c"), file), "c is a file");
+    }
+
+    /// A tree scanned with `max_depth = 1`: `deep` holds 40 files and 3
+    /// directories that were not retained.
+    fn depth_limited() -> FileTree {
+        let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        let mut deep = FileNode::new_directory("deep", time);
+        deep.kind = NodeKind::Directory {
+            file_count: 40,
+            dir_count: 3,
+        };
+        deep.blocks = 1;
+        deep.len = 100;
+        deep.size = 512 + 8_000;
+        let mut kept = FileNode::new_directory("kept", time);
+        kept.blocks = 1;
+        kept.children = vec![FileNode::new_file("f", 700, 2, time, false)];
+        kept.update_counts();
+        let mut root = FileNode::new_directory("root", time);
+        root.blocks = 1;
+        root.children = vec![deep, kept];
+        root.update_counts_with_retained_depth(Some(1));
+        let mut config = ScanConfig::new("/root");
+        config.max_depth = Some(1);
+        let mut tree = FileTree::new(
+            root,
+            PathBuf::from("/root"),
+            config,
+            TreeStats::new(),
+            Duration::ZERO,
+            Vec::new(),
+        );
+        tree.remeasure(false, false);
+        tree
+    }
+
+    #[test]
+    fn recounting_and_remeasuring_a_depth_limited_tree_keeps_the_unretained_part() {
+        let mut tree = depth_limited();
+        assert!(tree.is_truncated());
+        let size = tree.root.size;
+        assert_eq!(size, 512 * 3 + 8_000 + 1024);
+        tree.stats.max_depth = 6;
+        for _ in 0..2 {
+            tree.recount();
+            tree.remeasure(false, false);
+            assert_eq!(tree.root.size, size, "the bytes below the cut-off stay");
+            assert_eq!(tree.root.file_count(), 41);
+            assert_eq!(tree.root.dir_count(), 5);
+            // 1 retained + 40 hidden files; the root, `kept`, `deep` and 3 hidden.
+            assert_eq!(tree.stats.total_files, 41);
+            assert_eq!(tree.stats.total_dirs, 6);
+            assert_eq!(tree.stats.max_depth, 6, "depth the scan saw is kept");
+        }
+        // Removing a retained entry still adjusts the totals.
+        tree.remove(Path::new("/root/kept/f")).unwrap();
+        tree.recount();
+        assert_eq!(tree.stats.total_files, 40);
+        assert_eq!(tree.root.size, size - 1024);
+    }
+
+    #[test]
+    fn removing_many_entries_matches_removing_them_one_at_a_time() {
+        let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
+        let build = || {
+            let mut root = FileNode::new_directory("root", time);
+            let mut big = FileNode::new_directory("big", time);
+            big.children = (0..500u64)
+                .map(|n| FileNode::new_file(format!("f{n:03}"), 1000 + n % 7, 0, time, false))
+                .collect();
+            let mut inner = FileNode::new_directory("inner", time);
+            inner.children = vec![FileNode::new_file("x", 40_000, 0, time, false)];
+            big.children.push(inner);
+            root.children = vec![big, FileNode::new_file("top", 90_000, 0, time, false)];
+            root.update_counts();
+            root.sort_children_by_size();
+            let mut tree = FileTree::new(
+                root,
+                PathBuf::from("/root"),
+                ScanConfig::new("/root"),
+                TreeStats::new(),
+                Duration::ZERO,
+                Vec::new(),
+            );
+            tree.root.remeasure(true, false);
+            tree.recount();
+            tree
+        };
+        let doomed: Vec<PathBuf> = (0..500u64)
+            .step_by(3)
+            .map(|n| PathBuf::from(format!("/root/big/f{n:03}")))
+            .chain([
+                PathBuf::from("/root/big/inner/x"),
+                PathBuf::from("/root/big/inner"),
+                PathBuf::from("/root/missing"),
+                PathBuf::from("/root"),
+                PathBuf::from("/elsewhere"),
+            ])
+            .collect();
+        let mut one_by_one = build();
+        let mut taken = 0;
+        for path in &doomed {
+            taken += usize::from(one_by_one.remove(path).is_some());
+        }
+        let mut batch = build();
+        let removed = batch.remove_all(&doomed);
+        assert_eq!(removed.len(), taken);
+        assert_eq!(removed.len(), 167 + 2);
+        for tree in [&mut one_by_one, &mut batch] {
+            tree.recount();
+        }
+        let names = |tree: &FileTree| -> Vec<(String, u64)> {
+            tree.find(Path::new("/root/big"))
+                .unwrap()
+                .children
+                .iter()
+                .map(|child| (child.name.to_string(), child.size))
+                .collect()
+        };
+        assert_eq!(names(&batch), names(&one_by_one));
+        assert_eq!(batch.root.size, one_by_one.root.size);
+        assert_eq!(batch.root.file_count(), one_by_one.root.file_count());
+        assert_eq!(batch.root.dir_count(), one_by_one.root.dir_count());
+        // Same totals as measuring what is left.
+        let mut fresh = batch.clone();
+        fresh.remeasure(true, false);
+        assert_eq!(batch.root.size, fresh.root.size);
+        for pair in batch
+            .find(Path::new("/root/big"))
+            .unwrap()
+            .children
+            .windows(2)
+        {
+            assert!(pair[0].size >= pair[1].size);
+        }
+    }
+
+    #[test]
+    fn removing_many_entries_from_one_large_directory_is_not_quadratic() {
+        let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
+        let mut root = FileNode::new_directory("root", time);
+        root.children = (0..300_000u64)
+            .map(|n| FileNode::new_file(format!("{n:06}"), 1 + n % 1000, 0, time, false))
+            .collect();
+        root.update_counts();
+        root.sort_children_by_size();
+        let mut tree = FileTree::new(
+            root,
+            PathBuf::from("/root"),
+            ScanConfig::new("/root"),
+            TreeStats::new(),
+            Duration::ZERO,
+            Vec::new(),
+        );
+        tree.root.remeasure(true, false);
+        let before = tree.root.size;
+        let doomed: Vec<PathBuf> = (0..300_000u64)
+            .step_by(2)
+            .map(|n| PathBuf::from(format!("/root/{n:06}")))
+            .collect();
+        let started = std::time::Instant::now();
+        let removed = tree.remove_all(&doomed);
+        assert_eq!(removed.len(), 150_000);
+        // Removing them one by one scans the directory for each: tens of
+        // seconds in a debug build.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(tree.root.file_count(), 150_000);
+        assert_eq!(
+            tree.root.size,
+            before - removed.iter().map(|node| node.size).sum::<u64>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_counted_hard_link_hands_its_size_to_another() {
+        let time = Timestamps::with_modified(SystemTime::UNIX_EPOCH);
+        let mut link = FileNode::new_file("data", 5_000, 10, time, false);
+        link.inode = Some(InodeInfo::new(9, 1));
+        let dir = |name: &str, children: Vec<FileNode>| {
+            let mut node = FileNode::new_directory(name, time);
+            node.children = children;
+            node
+        };
+        let mut root = dir(
+            "root",
+            vec![dir("a", vec![link.clone()]), dir("b", vec![link])],
+        );
+        root.update_counts();
+        let mut tree = FileTree::new(
+            root,
+            PathBuf::from("/root"),
+            ScanConfig::new("/root"),
+            TreeStats::new(),
+            Duration::ZERO,
+            Vec::new(),
+        );
+        tree.remeasure(true, false);
+        assert_eq!(tree.root.size, 5_000, "counted once, in a");
+        assert_eq!(tree.find(Path::new("/root/b/data")).unwrap().size, 0);
+        tree.remove(Path::new("/root/a/data")).unwrap();
+        assert_eq!(tree.root.size, 5_000, "b's link now carries it");
+        assert_eq!(tree.find(Path::new("/root/b/data")).unwrap().size, 5_000);
+        assert_eq!(tree.find(Path::new("/root/b")).unwrap().size, 5_000);
+        // A new link to a file already counted is not counted again; the copy
+        // that counts is the first by name.
+        let mut again = tree.clone();
+        let mut extra = FileNode::new_file("data", 5_000, 10, time, false);
+        extra.inode = Some(InodeInfo::new(9, 1));
+        assert!(again.insert(Path::new("/root/a"), extra));
+        assert_eq!(again.root.size, 5_000, "the new link is not counted twice");
+        assert_eq!(again.find(Path::new("/root/a/data")).unwrap().size, 5_000);
+        assert_eq!(again.find(Path::new("/root/b/data")).unwrap().size, 0);
+    }
+
+    #[test]
+    fn collected_statistics_skip_unknown_times_and_survive_times_before_1970() {
+        let mut tree = sample();
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400 * 365);
+        let later = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut root = tree.root.clone();
+        root.children[0].children[0].timestamps = Timestamps::with_modified(before); // sub/a
+        root.children[0].children[1].timestamps = Timestamps::unknown(); // sub/b
+        root.children[1].timestamps = Timestamps::with_modified(later); // c
+        tree.root = root;
+        tree.recount();
+        assert_eq!(
+            tree.stats.oldest_file,
+            Some((PathBuf::from("/root/sub/a"), before))
+        );
+        assert_eq!(
+            tree.stats.newest_file,
+            Some((PathBuf::from("/root/c"), later))
+        );
+        assert_eq!(tree.stats.total_files, 3);
+        // Nothing here fails to serialize, and it reads back the same.
+        let json = serde_json::to_string(&tree).unwrap();
+        let read: FileTree = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.stats.oldest_file, tree.stats.oldest_file);
+        assert_eq!(
+            read.root.children[0].children[0].timestamps.modified,
+            before
+        );
+        // Only unknown times: no oldest file at all, not one from 1970.
+        let mut unknown = tree.clone();
+        for node in unknown.root.children[0].children.iter_mut() {
+            node.timestamps = Timestamps::unknown();
+        }
+        unknown.root.children[1].timestamps = Timestamps::unknown();
+        unknown.recount();
+        assert_eq!(unknown.stats.oldest_file, None);
+        assert_eq!(unknown.stats.newest_file, None);
     }
 
     #[test]

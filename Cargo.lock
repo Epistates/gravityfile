@@ -1274,6 +1274,7 @@ dependencies = [
  "globset",
  "serde",
  "serde_json",
+ "stacker",
  "tempfile",
  "thiserror 2.0.21",
 ]
