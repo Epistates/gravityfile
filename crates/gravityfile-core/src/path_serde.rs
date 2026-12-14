@@ -78,14 +78,14 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf
     }
 }
 
-struct PathRef<'a>(&'a Path);
+pub(crate) struct PathRef<'a>(pub(crate) &'a Path);
 impl Serialize for PathRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize(self.0, serializer)
     }
 }
 #[derive(Deserialize)]
-struct OwnedPath(#[serde(deserialize_with = "deserialize")] PathBuf);
+pub(crate) struct OwnedPath(#[serde(deserialize_with = "deserialize")] pub(crate) PathBuf);
 
 /// Adapter for lists of paths.
 pub mod list {

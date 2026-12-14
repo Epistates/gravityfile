@@ -7,6 +7,7 @@ mod node;
 pub mod path_serde;
 pub mod paths;
 mod terminal;
+pub mod time_serde;
 mod tree;
 pub mod units;
 

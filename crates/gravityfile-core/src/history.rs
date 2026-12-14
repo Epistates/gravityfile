@@ -23,6 +23,7 @@ pub const TOP_ENTRIES: usize = 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// When the scan finished.
+    #[serde(with = "crate::time_serde")]
     pub at: SystemTime,
     #[serde(with = "crate::path_serde")]
     pub root: PathBuf,
@@ -95,32 +96,58 @@ impl Record {
 }
 
 /// Append `record` to the history at `file`, creating it and its directory.
+///
+/// Appends and trims from different processes are serialized by a lock file
+/// beside the history, so a trim never loses a record appended meanwhile. A
+/// trim that fails (a full disk, say) does not fail the append: the record is
+/// already written, and the next append tries the trim again.
 pub fn append(file: &Path, record: &Record) -> std::io::Result<()> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)?;
     }
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    // One write per record keeps concurrent appends from interleaving.
+    let _lock = lock(file);
+    // One write per record keeps appends that are not locked (an older
+    // version) from interleaving.
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(file)?
         .write_all(&line)?;
-    if std::fs::metadata(file)?.len() > MAX_BYTES {
-        trim(file)?;
+    if std::fs::metadata(file).is_ok_and(|metadata| metadata.len() > MAX_BYTES) {
+        let _ = trim(file);
     }
     Ok(())
 }
 
-/// Keep the newer half of the history.
+/// Exclusive hold on the history until dropped. `None` where the filesystem
+/// cannot lock, which leaves the history as safe as it was without a lock.
+fn lock(file: &Path) -> Option<std::fs::File> {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(name)
+        .ok()?;
+    lock.lock().ok()?;
+    Some(lock)
+}
+
+/// Keep the newer half of the history. The caller holds the lock.
 fn trim(file: &Path) -> std::io::Result<()> {
     let text = std::fs::read_to_string(file)?;
     let lines: Vec<&str> = text.lines().collect();
     let kept = lines[lines.len() / 2..].join("\n") + "\n";
-    let staged = file.with_extension("jsonl.tmp");
-    std::fs::write(&staged, kept)?;
-    std::fs::rename(staged, file)
+    let mut staged = file.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = PathBuf::from(staged);
+    let result = std::fs::write(&staged, kept).and_then(|()| std::fs::rename(&staged, file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
 }
 
 /// Every record for `root`, oldest first, or for every root when `None`. A
@@ -239,6 +266,74 @@ mod tests {
         assert!(length() <= MAX_BYTES);
         assert!(kept.len() < day as usize / 2 + 2, "about half was dropped");
         assert_eq!(kept.last().unwrap().size, day, "the newest record survives");
+    }
+
+    #[test]
+    fn concurrent_appends_survive_trimming_and_a_failed_trim_is_not_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("history.jsonl");
+        let bulky: Vec<(String, u64)> = (0..TOP_ENTRIES)
+            .map(|n| (format!("{n:0>2000}"), 1))
+            .collect();
+        let top: Vec<(&str, u64)> = bulky
+            .iter()
+            .map(|(name, size)| (name.as_str(), *size))
+            .collect();
+        // Several writers push the file over the limit repeatedly, so trims
+        // race appends; every writer's newest record must still be there.
+        let writers = 8u64;
+        let per_writer = 200u64;
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                let (file, top) = (&file, &top);
+                scope.spawn(move || {
+                    for n in 0..per_writer {
+                        let mut record = record("/home", writer * 1_000 + n, writer, top);
+                        record.files = n;
+                        append(file, &record).unwrap();
+                    }
+                });
+            }
+        });
+        let records = read(&file, None).unwrap();
+        for writer in 0..writers {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.size == writer && record.files == per_writer - 1),
+                "writer {writer}'s newest record was lost to a trim"
+            );
+        }
+        assert!(std::fs::metadata(&file).unwrap().len() <= MAX_BYTES);
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A trim that cannot finish leaves the appended record in place and
+        // the append successful.
+        let blocked = directory.path().join("blocked.jsonl");
+        let mut filler = vec![b'x'; MAX_BYTES as usize];
+        filler.push(b'\n');
+        std::fs::write(&blocked, filler).unwrap();
+        let mut staged = blocked.as_os_str().to_owned();
+        staged.push(format!(".{}.tmp", std::process::id()));
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::create_dir(blocked.with_extension("jsonl.tmp")).unwrap();
+        append(&blocked, &record("/home", 1, 7, &[])).unwrap();
+        assert_eq!(read(&blocked, None).unwrap()[0].size, 7);
+    }
+
+    #[test]
+    fn times_before_1970_are_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("history.jsonl");
+        let mut early = record("/home", 0, 5, &[]);
+        early.at = SystemTime::UNIX_EPOCH - Duration::from_secs(86_400);
+        append(&file, &early).unwrap();
+        assert_eq!(read(&file, None).unwrap(), [early]);
     }
 
     #[test]
