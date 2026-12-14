@@ -168,6 +168,7 @@ impl App {
     }
 
     /// Absolute screen row of the first list item, as last drawn.
+    #[cfg(test)]
     pub(super) fn estimated_list_top_row(&self) -> u16 {
         self.list_rows.get().y
     }

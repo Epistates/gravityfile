@@ -516,6 +516,7 @@ impl App {
                 failed,
                 bytes_freed,
                 errors,
+                started_at,
             } => {
                 self.set_operation_errors(gravityfile_ops::OperationType::Delete, errors);
                 self.operation_message = None;
@@ -535,7 +536,7 @@ impl App {
                 });
                 let touched = deleted.clone();
                 if mode == gravityfile_ops::DeleteMode::Trash {
-                    self.undo_log.record_trash(deleted);
+                    self.undo_log.record_trash_at(deleted, started_at);
                 }
                 self.deletion_message = Some((success, msg));
                 self.mode = AppMode::Normal;

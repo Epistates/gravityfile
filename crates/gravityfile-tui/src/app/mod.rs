@@ -2776,6 +2776,7 @@ mod tests {
             failed: 0,
             bytes_freed: 9,
             errors: Vec::new(),
+            started_at: std::time::SystemTime::now(),
         });
         assert!(app.operation_warnings.is_empty());
         assert!(app.deletion_message.as_ref().unwrap().0);

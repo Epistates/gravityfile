@@ -46,6 +46,7 @@ pub fn start_deletion(
                     bytes_freed: complete.inner.bytes_processed,
                     errors: complete.inner.errors,
                     deleted: complete.deleted,
+                    started_at: complete.started_at,
                 },
             };
             if tx.send(message).await.is_err() {

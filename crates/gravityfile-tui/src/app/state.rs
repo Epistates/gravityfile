@@ -377,6 +377,8 @@ pub enum ScanResult {
         failed: usize,
         bytes_freed: u64,
         errors: Vec<gravityfile_ops::OperationError>,
+        /// When the deletion began; trash undo needs it to find a long batch.
+        started_at: std::time::SystemTime,
     },
     /// Progress update during file operations (copy/move/etc).
     OperationProgress(OperationProgress),
