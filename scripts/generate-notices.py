@@ -15,7 +15,7 @@ CANONICAL_EXCEPTIONS = {
     ('opensesame', '0.1.1', 'MIT'),
     # These published bindings and upstream LICENSE.md declare MIT via a link
     # rather than bundling its complete text. Keep canonical attribution visible.
-    ('objc2', '0.6.4', 'MIT'),
+    ('objc2', '0.6.5', 'MIT'),
     ('objc2-encode', '4.1.0', 'MIT'),
     ('objc2-foundation', '0.3.2', 'MIT'),
 }
