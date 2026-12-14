@@ -380,6 +380,22 @@ impl<'a> MillerColumns<'a> {
         }
     }
 
+    /// A header line, a blank line, then `body` below them, as far as the pane
+    /// goes. The lines are drawn where they are, not copied: a single minified
+    /// line can be megabytes.
+    fn render_header_and_lines<'l>(
+        header: Line<'_>,
+        body: impl Iterator<Item = &'l Line<'static>>,
+        inner: Rect,
+        buf: &mut Buffer,
+    ) {
+        Paragraph::new(header).render(inner, buf);
+        let first = inner.y.saturating_add(2);
+        for (row, line) in (first..inner.bottom()).zip(body) {
+            Widget::render(line, Rect::new(inner.x, row, inner.width, 1), buf);
+        }
+    }
+
     /// Render file preview (for non-directory items).
     fn render_file_preview(&self, area: Rect, buf: &mut Buffer, entry: &ColumnEntry) {
         let title = format!(" Preview [{}] (P) ", self.preview_mode.name());
@@ -401,6 +417,11 @@ impl<'a> MillerColumns<'a> {
                     total_lines,
                 } => {
                     // Add header with file name and highlighting indicator
+                    let count = if lines.len() < *total_lines {
+                        format!("first {} of {total_lines} lines", lines.len())
+                    } else {
+                        format!("{total_lines} lines")
+                    };
                     let header = Line::from(vec![
                         Span::styled(
                             gravityfile_core::escape_terminal_text(&entry.name),
@@ -409,20 +430,19 @@ impl<'a> MillerColumns<'a> {
                         Span::raw(" "),
                         Span::styled(
                             format!(
-                                "[{total_lines} lines, {}]",
+                                "[{count}, {}]",
                                 if *highlighted { "highlighted" } else { "plain" }
                             ),
                             Style::default().fg(self.theme.muted),
                         ),
                     ]);
 
-                    let mut display_lines = vec![header, Line::raw("")];
-                    let max_lines = inner.height.saturating_sub(2) as usize;
-                    for line in lines.iter().skip(self.preview_scroll).take(max_lines) {
-                        display_lines.push(line.clone());
-                    }
-
-                    Paragraph::new(display_lines).render(inner, buf);
+                    Self::render_header_and_lines(
+                        header,
+                        lines.iter().skip(self.preview_scroll),
+                        inner,
+                        buf,
+                    );
                 }
                 PreviewContent::Hex { lines, total_bytes } => {
                     let header = Line::from(vec![
@@ -437,13 +457,12 @@ impl<'a> MillerColumns<'a> {
                         ),
                     ]);
 
-                    let mut display_lines = vec![header, Line::raw("")];
-                    let max_lines = inner.height.saturating_sub(2) as usize;
-                    for line in lines.iter().skip(self.preview_scroll).take(max_lines) {
-                        display_lines.push(line.clone());
-                    }
-
-                    Paragraph::new(display_lines).render(inner, buf);
+                    Self::render_header_and_lines(
+                        header,
+                        lines.iter().skip(self.preview_scroll),
+                        inner,
+                        buf,
+                    );
                 }
                 PreviewContent::Directory {
                     entries,
@@ -494,7 +513,9 @@ impl<'a> MillerColumns<'a> {
                         Line::raw(""),
                         Line::from(vec![
                             Span::styled("Type: ", self.theme.help_desc),
-                            Span::raw(file_type.clone()),
+                            Span::raw(
+                                gravityfile_core::escape_terminal_text(file_type).into_owned(),
+                            ),
                         ]),
                         Line::from(vec![
                             Span::styled("Size: ", self.theme.help_desc),
@@ -1292,5 +1313,61 @@ mod tests {
         let buffer = render_at(Rect::new(0, 0, 160, 14), &mut state, Some(&preview.content));
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("more entries"), "the more line was clipped");
+    }
+
+    #[test]
+    fn a_cut_off_text_preview_says_how_much_of_the_file_it_shows() {
+        use ratatui::text::Line;
+        let root = sample_node_tree();
+        let mut state = MillerState {
+            selected: root
+                .children
+                .iter()
+                .position(|child| !child.is_dir())
+                .unwrap(),
+            ..MillerState::default()
+        };
+        let cut = PreviewContent::Text {
+            lines: vec![Line::raw("x"); 500],
+            highlighted: false,
+            total_lines: 1200,
+        };
+        let buffer = render_at(Rect::new(0, 0, 200, 20), &mut state, Some(&cut));
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("first 500 of 1200 lines"), "{text}");
+
+        let whole = PreviewContent::Text {
+            lines: vec![Line::raw("x"); 3],
+            highlighted: false,
+            total_lines: 3,
+        };
+        let buffer = render_at(Rect::new(0, 0, 200, 20), &mut state, Some(&whole));
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("[3 lines,"), "{text}");
+    }
+
+    #[test]
+    fn the_metadata_file_type_cannot_carry_terminal_controls() {
+        let root = sample_node_tree();
+        let mut state = MillerState {
+            selected: root
+                .children
+                .iter()
+                .position(|child| !child.is_dir())
+                .unwrap(),
+            ..MillerState::default()
+        };
+        let metadata = PreviewContent::Metadata {
+            size: 1,
+            modified: None,
+            created: None,
+            accessed: None,
+            file_type: "File (.a\u{202e}b)".into(),
+            permissions: None,
+        };
+        let buffer = render_at(Rect::new(0, 0, 200, 20), &mut state, Some(&metadata));
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.contains("a\\u{202e}b"), "{text}");
     }
 }

@@ -402,9 +402,10 @@ impl PreviewLoader {
         if bytes.len() as u64 > MAX_PREVIEW_SIZE {
             return Err(PreviewError::TooLarge(bytes.len() as u64));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|error| {
-            PreviewError::IoError(format!("Text preview is not valid UTF-8: {error}"))
-        })?;
+        // Latin-1 and CP1252 sources, and files with a stray bad byte, are
+        // still worth reading: show what they say, with U+FFFD where a byte
+        // is not UTF-8, rather than refusing the whole file.
+        let text = String::from_utf8_lossy(&bytes);
         let line_count = text.lines().count();
         let lines: Vec<String> = text
             .lines()
@@ -1328,9 +1329,36 @@ mod tests {
     }
 
     #[test]
-    fn text_reader_reports_decoding_and_io_errors_instead_of_partial_success() {
+    fn text_that_is_not_utf8_is_shown_with_replacement_characters() {
         use super::*;
-        assert!(PreviewLoader::read_text(&b"valid\ninvalid\xff"[..], Path::new("data")).is_err());
+        // "café\n" in Latin-1: no NUL, so it is text, but not UTF-8.
+        let latin1 = b"caf\xe9 au lait\nsecond line\n";
+        let PreviewContent::Text {
+            lines, total_lines, ..
+        } = PreviewLoader::read_text(&latin1[..], Path::new("menu.txt")).unwrap()
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(total_lines, 2);
+        assert_eq!(lines[0].to_string(), "caf\u{fffd} au lait");
+        assert_eq!(lines[1].to_string(), "second line");
+
+        // The same through a file, in the automatic and the forced text mode.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.c");
+        std::fs::write(&path, b"/* na\xefve */\nint x;\n").unwrap();
+        for mode in [PreviewMode::Auto, PreviewMode::Text] {
+            let content = PreviewLoader::load_with_mode(&path, mode, None).unwrap();
+            assert!(
+                matches!(&content, PreviewContent::Text { total_lines: 2, .. }),
+                "{mode:?}: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_reader_reports_io_errors_instead_of_partial_success() {
+        use super::*;
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
