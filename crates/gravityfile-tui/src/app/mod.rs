@@ -30,8 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::EnableMouseCapture;
-use crossterm::execute;
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -593,8 +591,7 @@ impl App {
                 let command_result = cmd.status();
 
                 // Reinitialize terminal
-                terminal = ratatui::try_init()?;
-                execute!(std::io::stdout(), EnableMouseCapture)?;
+                terminal = crate::terminal_session::init_terminal()?;
                 events = crate::event_source::EventSource::new()?;
 
                 let command_succeeded =
