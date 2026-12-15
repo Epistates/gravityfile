@@ -10,6 +10,7 @@ mod fs;
 mod metadata;
 mod progress;
 mod rename;
+mod space;
 mod transfer;
 mod undo;
 
@@ -25,6 +26,7 @@ pub use error::OperationError;
 pub use fs::STAGING_PREFIX;
 pub use progress::{OperationComplete, OperationProgress, OperationType};
 pub use rename::{RenameResult, rename_paths, start_rename, validate_filename};
+pub use space::{DiskSpace, disk_space};
 pub use tokio_util::sync::CancellationToken;
 pub use transfer::ReplacePolicy;
 pub use undo::{UndoComplete, UndoEntry, UndoLog, UndoResult, UndoableOperation, execute_undo};
