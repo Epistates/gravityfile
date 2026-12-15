@@ -1336,6 +1336,7 @@ dependencies = [
 name = "gravityfile-tui"
 version = "0.5.1"
 dependencies = [
+ "base64",
  "bzip2",
  "color-eyre",
  "crossterm",
