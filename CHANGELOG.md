@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `cargo install gravityfile` no longer sits for minutes on the final `grav`
+  step. The release profile now uses thin LTO with parallel codegen, so that
+  step takes seconds instead of minutes (about 10 s instead of 6 min on an
+  M4 Max). The prebuilt binaries
+  from the GitHub release and the shell and PowerShell installers still build
+  with fat LTO and one codegen unit, as before.
+
 ## [0.5.0] - 2026-12-14
 
 A hardening release: an end-to-end audit of correctness, safety and
