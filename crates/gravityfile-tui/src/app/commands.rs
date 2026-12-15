@@ -26,6 +26,11 @@ impl CommandInput {
         self.input.buffer()
     }
 
+    /// Replace the text, with the cursor at its end.
+    pub fn set_buffer(&mut self, value: &str) {
+        self.input.set_buffer(value);
+    }
+
     /// UTF-8 byte offset at a grapheme boundary.
     pub fn cursor(&self) -> usize {
         self.input.cursor()
@@ -190,6 +195,72 @@ pub enum SortCommand {
 }
 
 /// Parse and execute a command string.
+/// A command the palette suggests: its name, what it takes and what it does.
+#[derive(Debug)]
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+}
+
+const fn command(name: &'static str, args: &'static str, description: &'static str) -> CommandInfo {
+    CommandInfo {
+        name,
+        args,
+        description,
+    }
+}
+
+/// Every command by its main name, in the order the palette lists them.
+/// Each also has shorter aliases that [`parse_command`] accepts.
+pub const COMMANDS: &[CommandInfo] = &[
+    command("cd", "PATH", "Go to a directory; alone, the scan root"),
+    command("back", "", "Go back"),
+    command("root", "", "Go to the scan root"),
+    command("go", "KEY", "Jump to a bookmark"),
+    command(
+        "bookmark",
+        "KEY",
+        "Bookmark this directory; alone, list them",
+    ),
+    command("bookmarks", "", "List bookmarks"),
+    command("delmark", "KEY", "Remove a bookmark"),
+    command("explorer", "", "Show the explorer"),
+    command("duplicates", "", "Show duplicate files"),
+    command("age", "", "Show directories by age"),
+    command("errors", "", "Show what the scan could not read"),
+    command("treemap", "", "Show the treemap"),
+    command("layout", "tree|miller|toggle", "Switch the explorer layout"),
+    command(
+        "sort",
+        "size|name|date|count|reverse",
+        "Sort; add + or - for the order",
+    ),
+    command("details", "", "Show or hide the details panel"),
+    command(
+        "theme",
+        "NAME|next",
+        "Choose a theme; alone, open the picker",
+    ),
+    command("rescan", "", "Scan this directory again"),
+    command("analyze", "", "Look for duplicates and old files"),
+    command("yank", "", "Copy the marked items"),
+    command("cut", "", "Cut the marked items"),
+    command("paste", "", "Paste here"),
+    command("delete", "", "Delete the marked items"),
+    command("rename", "NAME", "Rename the selection"),
+    command("bulk-rename", "", "Rename the marked items in your editor"),
+    command("touch", "NAME", "Create a file"),
+    command("mkdir", "NAME", "Create a directory"),
+    command("take", "NAME", "Create a directory and go into it"),
+    command("extract", "[DEST]", "Extract the selected archive"),
+    command("compress", "NAME", "Archive the marked items"),
+    command("undo", "", "Undo the last change"),
+    command("clear", "", "Clear the marks"),
+    command("help", "", "Show every key"),
+    command("quit", "", "Quit"),
+];
+
 pub fn parse_command(cmd: &str) -> CommandAction {
     let argument = cmd
         .trim()
@@ -643,8 +714,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn every_suggested_command_is_one_the_palette_runs() {
+        use super::*;
+        for command in COMMANDS {
+            if let CommandAction::Invalid(message) = parse_command(command.name) {
+                assert!(
+                    !message.starts_with("Unknown command"),
+                    ":{} is suggested but unknown",
+                    command.name
+                );
+            }
+        }
+        let mut names: Vec<_> = COMMANDS.iter().map(|command| command.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), COMMANDS.len(), "a command is listed twice");
+    }
+    #[test]
     fn invalid_commands_report_errors_instead_of_fallback_actions() {
         use super::*;
+
         for command in [
             "unknown",
             "theme blue",

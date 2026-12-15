@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shows or hides dotfiles (saved like the other settings).
 - The title bar shows where you are as a clickable breadcrumb, with the free
   space on that disk.
+- The command palette suggests the commands matching what you type, with what
+  each does, and `Tab` completes them. `Tab` completes directory names in the
+  go-to prompt and after `:cd`.
 
 ### Changed
 

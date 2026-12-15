@@ -2292,3 +2292,65 @@ async fn dot_shows_and_hides_dotfiles_and_remembers_it() {
     assert!(!harness.app.user_settings.show_hidden);
     assert!(!harness.tree_shows(".hidden-file"), "{}", harness.screen());
 }
+
+// --- Completing what is typed -------------------------------------------
+
+#[tokio::test]
+async fn tab_completes_directories_in_the_go_to_prompt() {
+    let mut harness = Harness::scanned().await;
+    for name in ["alpha-one", "alpha-two"] {
+        std::fs::create_dir(harness.path(name)).unwrap();
+    }
+    harness.press("<c-g><c-u>").await;
+    harness.type_text("sr").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.input_state.as_ref().unwrap().buffer(), "src/");
+    harness.press("<tab>").await;
+    assert_eq!(
+        harness.app.input_state.as_ref().unwrap().buffer(),
+        "src/nested/"
+    );
+
+    // Several: what they share, and the choices beneath.
+    harness.press("<c-u>").await;
+    harness.type_text("al").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.input_state.as_ref().unwrap().buffer(), "alpha-");
+    let screen = harness.screen();
+    assert!(
+        screen.contains("alpha-one/") && screen.contains("alpha-two/"),
+        "{screen}"
+    );
+    // Typing on puts the choices away, and Enter goes there.
+    harness.type_text("t").await;
+    assert!(!harness.screen().contains("alpha-one/"));
+    harness.press("<tab><enter>").await;
+    assert_eq!(harness.app.nav.view_root, harness.path("alpha-two"));
+}
+
+#[tokio::test]
+async fn the_command_palette_suggests_commands_and_completes_them() {
+    let mut harness = Harness::scanned().await;
+    harness.press(":").await;
+    assert!(harness.screen().contains("Commands"), "{}", harness.screen());
+    harness.type_text("the").await;
+    let screen = harness.screen();
+    assert!(
+        screen.contains("theme") && screen.contains("Choose a theme"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Show duplicate files"), "{screen}");
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.command_input.buffer(), "theme ");
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::ThemePicker);
+    harness.press("<esc>").await;
+
+    // After cd, Tab completes a directory.
+    harness.press(":").await;
+    harness.type_text("cd sr").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.command_input.buffer(), "cd src/");
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, harness.path("src"));
+}

@@ -5,6 +5,7 @@ mod background;
 mod bulk_edit;
 mod chrome;
 mod commands;
+mod complete;
 mod constants;
 mod deletion;
 mod duplicate_filter;
@@ -112,6 +113,7 @@ enum Background {
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
     Resolved(Option<state::Resolved>),
+    Completed(Option<complete::Completed>),
     /// A settings write finished, with the error if it failed.
     Saved(Option<Result<(), String>>),
     /// A scan for a tree that is not shown, by its root.
@@ -316,6 +318,14 @@ pub struct App {
     /// Paths being resolved off the UI thread report here.
     resolve_tx: mpsc::UnboundedSender<state::Resolved>,
     resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
+    /// Tab completions worked out off the UI thread.
+    completion_tx: mpsc::UnboundedSender<complete::Completed>,
+    completion_rx: mpsc::UnboundedReceiver<complete::Completed>,
+    completions_in_flight: usize,
+    /// The latest completion asked for; older answers are dropped.
+    completion_seq: u64,
+    /// Directory choices under the go-to or `cd` prompt.
+    suggestions: Option<complete::Suggestions>,
     /// Resolutions started and not yet reported, answered or not.
     resolves_in_flight: usize,
     /// Writes the settings file off the UI thread, one snapshot at a time in
@@ -467,6 +477,7 @@ impl App {
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
         let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let (settings_saved_tx, settings_saved_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
         let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
@@ -596,6 +607,11 @@ impl App {
             listings: HashSet::new(),
             resolve_tx,
             resolve_rx,
+            completion_tx,
+            completion_rx,
+            completions_in_flight: 0,
+            completion_seq: 0,
+            suggestions: None,
             resolves_in_flight: 0,
             settings_queue: None,
             settings_saved_tx,

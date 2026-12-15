@@ -148,16 +148,14 @@ impl App {
             action: MenuAction::Action(action),
             group_start,
         };
-        let selected_dir = self
-            .get_selected_path()
-            .and_then(|path| self.tree.as_ref()?.find(&path).map(|node| node.is_dir()))
-            .unwrap_or(false);
         let mut items = Vec::new();
         if on_row {
             let marked = self
                 .get_selected_path()
                 .is_some_and(|path| self.marked.contains(&path));
-            if selected_dir {
+            // Open does what Enter does where Enter opens things: enter a
+            // directory, or open a file with the configured opener.
+            if matches!(self.view, View::Explorer | View::Treemap) {
                 items.push(item('o', "Open", KeyAction::DrillDown, false));
                 items.push(item(
                     'O',
@@ -166,7 +164,12 @@ impl App {
                     false,
                 ));
             } else {
-                items.push(item('o', "Open", KeyAction::OpenDefault, false));
+                items.push(item(
+                    'o',
+                    "Open in default app",
+                    KeyAction::OpenDefault,
+                    false,
+                ));
             }
             items.push(MenuItem {
                 mnemonic: 'f',

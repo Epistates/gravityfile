@@ -582,6 +582,12 @@ impl App {
     pub(super) fn handle_input_event(&mut self, key: crossterm::event::KeyEvent) {
         let current_mode = self.mode;
 
+        if current_mode == AppMode::GoingTo && key.code == crossterm::event::KeyCode::Tab {
+            if let Some(input) = &self.input_state {
+                self.request_path_completion(input.buffer().to_string());
+            }
+            return;
+        }
         if let Some(ref mut input) = self.input_state {
             match input.handle_key(key) {
                 InputResult::Continue => {}
@@ -638,6 +644,10 @@ impl App {
 
     /// Handle raw key input for command mode.
     pub(super) fn handle_command_input(&mut self, key: crossterm::event::KeyEvent) {
+        if key.code == crossterm::event::KeyCode::Tab {
+            self.complete_command();
+            return;
+        }
         match self.command_input.handle_key(key) {
             CommandKeyResult::Continue => {}
             CommandKeyResult::Cancel => {

@@ -550,8 +550,9 @@ impl<'a> InputModal<'a> {
     }
 }
 
-impl Widget for InputModal<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl InputModal<'_> {
+    /// Where the modal is drawn within `area`.
+    pub fn popup_area(&self, area: Rect) -> Rect {
         let popup_width = 50.min(area.width.saturating_sub(4));
         let popup_height = if self.input.error().is_some() { 8 } else { 7 };
         let popup_height = popup_height.min(area.height.saturating_sub(4));
@@ -559,7 +560,13 @@ impl Widget for InputModal<'_> {
         let popup_x = (area.width.saturating_sub(popup_width)) / 2 + area.x;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2 + area.y;
 
-        let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
+        Rect::new(popup_x, popup_y, popup_width, popup_height)
+    }
+}
+
+impl Widget for InputModal<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let popup_area = self.popup_area(area);
 
         Clear.render(popup_area, buf);
 

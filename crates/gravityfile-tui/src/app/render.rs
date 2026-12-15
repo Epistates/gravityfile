@@ -345,12 +345,38 @@ impl App {
                     .render(area, buf);
             }
             AppMode::Command => {
-                CommandPalette::new(
-                    &self.theme,
-                    self.command_input.buffer(),
-                    self.command_input.cursor(),
-                )
-                .render(footer, buf);
+                let buffer = self.command_input.buffer();
+                CommandPalette::new(&self.theme, buffer, self.command_input.cursor())
+                    .render(footer, buf);
+                let (title, rows) = if buffer.starts_with("cd ") {
+                    let rows = self
+                        .path_choices(buffer)
+                        .iter()
+                        .map(|choice| (choice.clone(), String::new(), String::new()))
+                        .collect();
+                    ("Directories", rows)
+                } else {
+                    let rows = super::complete::matching_commands(buffer)
+                        .into_iter()
+                        .map(|command| {
+                            (
+                                command.name.to_string(),
+                                command.args.to_string(),
+                                command.description.to_string(),
+                            )
+                        })
+                        .collect();
+                    ("Commands · Tab completes", rows)
+                };
+                crate::ui::suggest::SuggestionList {
+                    theme: &self.theme,
+                    rows,
+                    title,
+                    anchor: (footer.x, footer.y),
+                    placement: crate::ui::suggest::Placement::Above,
+                    max_rows: 12,
+                }
+                .render(area, buf);
             }
             AppMode::Renaming => {
                 if let Some(input) = &self.input_state {
@@ -388,8 +414,28 @@ impl App {
             }
             AppMode::GoingTo => {
                 if let Some(input) = &self.input_state {
-                    InputModal::new(&self.theme, input, "Go To Directory", "Enter path:")
-                        .render(area, buf);
+                    let modal = InputModal::new(
+                        &self.theme,
+                        input,
+                        "Go To Directory",
+                        "Enter path (Tab completes):",
+                    );
+                    let popup = modal.popup_area(area);
+                    modal.render(area, buf);
+                    let rows = self
+                        .path_choices(input.buffer())
+                        .iter()
+                        .map(|choice| (choice.clone(), String::new(), String::new()))
+                        .collect();
+                    crate::ui::suggest::SuggestionList {
+                        theme: &self.theme,
+                        rows,
+                        title: "Directories",
+                        anchor: (popup.x, popup.bottom().saturating_sub(1)),
+                        placement: crate::ui::suggest::Placement::Below,
+                        max_rows: 10,
+                    }
+                    .render(area, buf);
                 }
             }
             AppMode::Copying | AppMode::Moving | AppMode::Undoing | AppMode::UpdatingEntry => {

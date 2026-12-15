@@ -37,6 +37,13 @@ impl InputState {
         &self.buffer
     }
 
+    /// Replace the text, with the cursor at its end.
+    pub fn set_buffer(&mut self, value: &str) {
+        self.buffer = value.to_string();
+        self.cursor = value.len();
+        self.error = None;
+    }
+
     /// Get the cursor position.
     pub fn cursor(&self) -> usize {
         self.cursor

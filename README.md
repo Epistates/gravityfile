@@ -124,11 +124,17 @@ Completions: `grav completions <bash|zsh|fish|elvish|powershell>`.
 | `.` | Show or hide dotfiles |
 | `Ctrl-z` | Undo |
 | `/` / `:` | Search / command palette |
+| `Ctrl-g` | Go to a typed path |
 | `P` | Cycle preview mode |
 | `t` | Choose a theme |
 | `?` / `q` | Help / quit |
 
 `?` lists every binding in effect, including your own.
+
+The command palette (`:`) lists the commands that match what you type, with
+what each one does; `Tab` completes the name. In the go-to prompt (`Ctrl-g`)
+and after `:cd`, `Tab` completes directory names and lists the choices when
+there is more than one.
 
 The mouse works everywhere: click a row to select it, double-click to open
 it, and Ctrl-click or Alt-click to mark it. Right-click a row for what can be

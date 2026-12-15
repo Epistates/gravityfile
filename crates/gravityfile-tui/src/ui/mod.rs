@@ -7,6 +7,7 @@ pub mod menu;
 mod miller;
 pub mod modals;
 mod size_bar;
+pub mod suggest;
 mod theme_picker;
 mod tree;
 mod treemap;
