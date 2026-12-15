@@ -5,6 +5,7 @@ mod background;
 mod bulk_edit;
 mod chrome;
 mod commands;
+pub(crate) use commands::COMMANDS;
 mod complete;
 mod constants;
 mod deletion;

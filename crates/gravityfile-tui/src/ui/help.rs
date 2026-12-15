@@ -72,17 +72,20 @@ impl<'a> HelpOverlay<'a> {
         sections.push((
             "Mouse".to_string(),
             owned(vec![
-                ("Click".into(), "Select"),
+                ("Click".into(), "Select; on a tab, path or key hint, use it"),
                 ("Double-click".into(), "Enter a directory, or open a file"),
-                ("Right-click".into(), "Mark or unmark"),
-                ("Wheel".into(), "Scroll"),
+                ("Ctrl/Alt-click".into(), "Mark or unmark"),
+                ("Right-click".into(), "What can be done to it, or here"),
+                ("Middle-click".into(), "Close a directory tab"),
+                ("Wheel".into(), "Scroll what is under the pointer"),
+                ("Drag".into(), "Move along a scrollbar"),
             ]),
         ));
         sections.push((
             "Commands".to_string(),
             get_command_help()
                 .into_iter()
-                .map(|(command, text)| (command.to_string(), text.to_string()))
+                .map(|(command, text)| (command, text.to_string()))
                 .collect(),
         ));
         sections
@@ -192,8 +195,8 @@ mod tests {
         assert!(max > 0, "a small window must scroll");
         let (bottom, _) = rendered(&keymap, 60, 20, max);
         // The last command is at the very end of the help.
-        let (last_command, _) = *get_command_help().last().unwrap();
-        assert!(bottom.contains(last_command), "{bottom}");
+        let (last_command, _) = get_command_help().pop().unwrap();
+        assert!(bottom.contains(&last_command), "{bottom}");
         // Scrolling further changes nothing.
         assert_eq!(rendered(&keymap, 60, 20, max + 50).0, bottom);
     }

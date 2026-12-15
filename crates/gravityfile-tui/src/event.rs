@@ -225,33 +225,18 @@ impl ClickTracker {
 }
 
 /// Get command palette commands for help display.
-pub fn get_command_help() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (":q :quit", "Quit application"),
-        (":cd <path>", "Change directory"),
-        (":touch <name>", "Create file"),
-        (":mkdir <name>", "Create directory"),
-        (":take <name>", "Create dir and cd into it"),
-        (":yank :y", "Copy to clipboard"),
-        (":cut :x", "Cut to clipboard"),
-        (":paste :p", "Paste from clipboard"),
-        (":delete :rm", "Delete marked items"),
-        (":rename <name>", "Rename current item"),
-        (":rename-bulk :brn", "Bulk rename marked items"),
-        (":clear", "Clear all marks"),
-        (
-            ":theme [name]",
-            "Next theme, or gestalt, latte, nord, dracula, ansi",
-        ),
-        (":layout tree|miller", "Set layout"),
-        (":sort <mode>", "Set sort (size/name/date/count)"),
-        (":treemap :map", "Show disk-usage treemap"),
-        (":analyze", "Run duplicate/age analysis"),
-        (":bookmark [key]", "Set bookmark (or list all)"),
-        (":bookmarks", "Show bookmark list"),
-        (":delmark <key>", "Delete a bookmark"),
-        (":help", "Show help"),
-    ]
+pub fn get_command_help() -> Vec<(String, &'static str)> {
+    crate::app::COMMANDS
+        .iter()
+        .map(|command| {
+            let usage = if command.args.is_empty() {
+                format!(":{}", command.name)
+            } else {
+                format!(":{} {}", command.name, command.args)
+            };
+            (usage, command.description)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -333,7 +318,7 @@ mod tests {
         let commands = get_command_help();
         assert!(!commands.is_empty());
 
-        let mut names: Vec<&str> = commands.iter().map(|(name, _)| *name).collect();
+        let mut names: Vec<&str> = commands.iter().map(|(name, _)| name.as_str()).collect();
         let count = names.len();
         names.sort_unstable();
         names.dedup();

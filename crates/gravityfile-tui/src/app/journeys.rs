@@ -750,11 +750,11 @@ async fn the_whole_help_can_be_scrolled_into_view() {
         "{}",
         harness.screen()
     );
-    let (last_command, _) = *crate::event::get_command_help().last().unwrap();
-    assert!(!harness.screen().contains(last_command));
+    let (last_command, _) = crate::event::get_command_help().pop().unwrap();
+    assert!(!harness.screen().contains(&last_command));
     harness.press("G").await;
     assert!(
-        harness.screen().contains(last_command),
+        harness.screen().contains(&last_command),
         "{}",
         harness.screen()
     );
@@ -2332,7 +2332,11 @@ async fn tab_completes_directories_in_the_go_to_prompt() {
 async fn the_command_palette_suggests_commands_and_completes_them() {
     let mut harness = Harness::scanned().await;
     harness.press(":").await;
-    assert!(harness.screen().contains("Commands"), "{}", harness.screen());
+    assert!(
+        harness.screen().contains("Commands"),
+        "{}",
+        harness.screen()
+    );
     harness.type_text("the").await;
     let screen = harness.screen();
     assert!(
