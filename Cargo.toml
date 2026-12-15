@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gravityfile-*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -58,12 +58,12 @@ insta ={ version = "1.49", features = ["filters"] }
 libc = "0.2"
 
 # Internal crates
-gravityfile-core = { version = "0.5.0", path = "crates/gravityfile-core" }
-gravityfile-scan = { version = "0.5.0", path = "crates/gravityfile-scan" }
-gravityfile-analyze = { version = "0.5.0", path = "crates/gravityfile-analyze" }
-gravityfile-ops = { version = "0.5.0", path = "crates/gravityfile-ops" }
-gravityfile-plugin = { version = "0.5.0", path = "crates/gravityfile-plugin" }
-gravityfile-tui = { version = "0.5.0", path = "crates/gravityfile-tui" }
+gravityfile-core = { version = "0.5.1", path = "crates/gravityfile-core" }
+gravityfile-scan = { version = "0.5.1", path = "crates/gravityfile-scan" }
+gravityfile-analyze = { version = "0.5.1", path = "crates/gravityfile-analyze" }
+gravityfile-ops = { version = "0.5.1", path = "crates/gravityfile-ops" }
+gravityfile-plugin = { version = "0.5.1", path = "crates/gravityfile-plugin" }
+gravityfile-tui = { version = "0.5.1", path = "crates/gravityfile-tui" }
 
 # Logging
 tracing = "0.1"
