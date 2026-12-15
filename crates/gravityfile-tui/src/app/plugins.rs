@@ -106,7 +106,7 @@ impl App {
         let mut context = HookContext::new()
             .with_cwd(self.path.clone())
             .with_view_root(self.nav.view_root.clone())
-            .with_theme(self.theme.name);
+            .with_theme(self.theme.name.clone());
         let selected = self.get_selected_path().and_then(|path| {
             let tree = self.tree.as_ref()?;
             Self::find_node_at_path(&tree.root, &path, &tree.root_path).map(|node| (path, node))

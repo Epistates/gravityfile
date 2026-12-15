@@ -24,6 +24,7 @@ mod scanning;
 mod searching;
 mod selection;
 pub mod state;
+mod theme_picker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -258,6 +259,10 @@ pub struct App {
     settings_state: Option<SettingsState>,
     /// Bookmark list modal state.
     bookmark_list_state: Option<BookmarkListState>,
+    /// The theme picker, while it is open.
+    theme_picker: Option<theme_picker::ThemePicker>,
+    /// The screen regions that respond to the mouse, as last drawn.
+    hits: crate::ui::hit::HitMap,
     /// Directory listings run off the UI thread report here.
     listing_tx: mpsc::UnboundedSender<state::Listed>,
     listing_rx: mpsc::UnboundedReceiver<state::Listed>,
@@ -425,16 +430,28 @@ impl App {
             .then(gravityfile_core::paths::Dirs::discover)
             .flatten()
             .map(|dirs| dirs.history_file());
-        let (theme, theme_error) = match Theme::named(&user_settings.theme) {
+        // Unit tests must never read the user's real themes.
+        let theme_problems = crate::theme::load_user_themes(
+            (!cfg!(test))
+                .then(gravityfile_core::paths::Dirs::discover)
+                .flatten()
+                .map(|dirs| dirs.config.join("themes"))
+                .as_deref(),
+        );
+        let (theme, unknown_theme) = match Theme::named(&user_settings.theme) {
             Some(theme) => (theme, None),
             None => (
-                Theme::named("gestalt").unwrap_or_default(),
+                Theme::named(crate::theme::AUTO).unwrap_or_default(),
                 Some(format!(
-                    "Unknown theme {:?}; use gestalt, latte, nord, dracula or ansi",
+                    "Unknown theme {:?}; press t to choose one",
                     user_settings.theme
                 )),
             ),
         };
+        let theme_error = unknown_theme.or_else(|| {
+            (!theme_problems.is_empty())
+                .then(|| format!("Ignored themes: {}", theme_problems.join("; ")))
+        });
         let (keymap, keymap_problems) = crate::keymap::Keymap::load();
         let keymap_error = (!keymap_problems.is_empty())
             .then(|| format!("Ignored keymap entries: {}", keymap_problems.join("; ")));
@@ -512,6 +529,8 @@ impl App {
             user_settings,
             settings_state: None,
             bookmark_list_state: None,
+            theme_picker: None,
+            hits: crate::ui::hit::HitMap::default(),
             history_file,
             history_rx: None,
             history_baseline: None,
@@ -570,6 +589,22 @@ impl App {
 
     pub(crate) fn image_previews_enabled(&self) -> bool {
         self.user_settings.image_previews
+    }
+
+    /// Whether the theme depends on the terminal's background colour.
+    pub(crate) fn wants_terminal_background(&self) -> bool {
+        self.theme.name == crate::theme::AUTO
+    }
+
+    /// Settle `auto` on a dark or light theme, now that the terminal has
+    /// said what its background is.
+    pub fn with_auto_theme_resolved(mut self) -> Self {
+        if self.wants_terminal_background()
+            && let Some(theme) = Theme::named(crate::theme::AUTO)
+        {
+            self.theme = theme;
+        }
+        self
     }
 
     /// Attach the terminal's detected graphics capabilities.

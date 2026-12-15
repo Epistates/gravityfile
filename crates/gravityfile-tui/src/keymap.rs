@@ -373,7 +373,7 @@ pub const ACTIONS: &[(&str, KeyAction, Section, &str)] = &[
         "toggle_theme",
         KeyAction::ToggleTheme,
         Section::View,
-        "Light or dark theme",
+        "Choose a theme",
     ),
     ("new_tab", KeyAction::NewDirTab, Section::Tabs, "New tab"),
     (

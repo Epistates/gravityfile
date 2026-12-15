@@ -165,6 +165,7 @@ fn marked_fingerprint(
 
 impl Widget for &App {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.hits.clear();
         // Views that are not drawn this frame keep their current offsets.
         self.rendered_offsets
             .set((self.nav.tree_state.offset, self.nav.miller_state.offset));
@@ -612,6 +613,17 @@ impl App {
             AppMode::JumpingToBookmark => {
                 let footer_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
                 BookmarkPrompt::new(&self.theme, "Jump to bookmark:").render(footer_area, buf);
+            }
+            AppMode::ThemePicker => {
+                if let Some(picker) = &self.theme_picker {
+                    crate::ui::ThemePickerView {
+                        theme: &self.theme,
+                        names: &picker.names,
+                        selected: picker.selected,
+                        hits: &self.hits,
+                    }
+                    .render(area, buf);
+                }
             }
             AppMode::ConfirmBulkRename => {
                 if let Some(state) = &self.bulk_rename_state {

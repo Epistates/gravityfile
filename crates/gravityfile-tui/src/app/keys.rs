@@ -47,6 +47,8 @@ impl App {
             AppMode::SettingBookmark | AppMode::JumpingToBookmark
         ) {
             self.handle_bookmark_key(key_event);
+        } else if self.mode == AppMode::ThemePicker {
+            self.handle_theme_picker_key(key_event);
         } else if self.mode == AppMode::BookmarkList {
             self.handle_bookmark_list_input(key_event);
         } else if self.mode == AppMode::ConfirmBulkRename {
@@ -78,7 +80,7 @@ impl App {
             Event::Key(key_event) if key_event.kind == crossterm::event::KeyEventKind::Press => {
                 self.dispatch_key_event(key_event);
             }
-            Event::Mouse(mouse_event) if self.mode == AppMode::Normal => {
+            Event::Mouse(mouse_event) => {
                 let action = self.clicks.classify(
                     MouseAction::from_mouse_event(mouse_event),
                     std::time::Instant::now(),
@@ -468,9 +470,7 @@ impl App {
                 self.help_scroll = 0;
                 self.mode = AppMode::Help;
             }
-            KeyAction::ToggleTheme => {
-                self.theme = self.theme.next();
-            }
+            KeyAction::ToggleTheme => self.open_theme_picker(),
             KeyAction::ToggleLayout => {
                 self.toggle_layout();
             }

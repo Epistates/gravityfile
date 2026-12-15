@@ -1,15 +1,19 @@
 //! UI components and widgets.
 
+pub mod chrome;
 mod help;
+pub mod hit;
 mod miller;
 pub mod modals;
 mod size_bar;
+mod theme_picker;
 mod tree;
 mod treemap;
 
 pub use help::HelpOverlay;
 pub use miller::{MillerColumns, MillerState};
 pub use size_bar::CompactSizeBar;
+pub use theme_picker::ThemePickerView;
 pub use tree::{TreeState, TreeView, VisibleNodeKind};
 #[cfg(test)]
 pub(crate) use treemap::TreemapRect;

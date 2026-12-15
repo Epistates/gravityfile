@@ -319,6 +319,18 @@ impl Harness {
             .join("\n")
     }
 
+    /// The screen column and row where `needle` first appears.
+    pub fn position_of(&self, needle: &str) -> (u16, u16) {
+        let screen = self.screen();
+        for (row, line) in screen.lines().enumerate() {
+            if let Some(index) = line.find(needle) {
+                let column = unicode_width::UnicodeWidthStr::width(&line[..index]);
+                return (column as u16, row as u16);
+            }
+        }
+        panic!("{needle:?} is not on screen:\n{screen}");
+    }
+
     /// The selected entry's path.
     pub fn selected(&self) -> Option<PathBuf> {
         self.app.get_selected_path()

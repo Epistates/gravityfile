@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use super::App;
 use super::state::{AppMode, BookmarkListState, LayoutMode, SortMode, View};
-use crate::theme::Theme;
 
 /// Command input state, sharing Unicode editing with filename input.
 #[derive(Debug, Clone, Default)]
@@ -157,12 +156,14 @@ impl CommandAction {
 }
 
 /// Theme command variants.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ThemeCommand {
-    /// The palette with this name.
-    Named(&'static str),
-    /// The next palette.
+    /// The theme with this name, kept in the settings.
+    Named(String),
+    /// The next theme, for this session.
     Next,
+    /// Open the theme picker.
+    Pick,
 }
 
 /// Layout command variants.
@@ -259,17 +260,23 @@ pub fn parse_command(cmd: &str) -> CommandAction {
         "details" | "info" | "i" => CommandAction::ToggleDetails,
 
         // Theme commands
-        "theme" | "t" => match parts.get(1) {
-            None | Some(&"next" | &"toggle") => CommandAction::SetTheme(ThemeCommand::Next),
+        "theme" | "t" | "themes" => match parts.get(1) {
+            None => CommandAction::SetTheme(ThemeCommand::Pick),
+            Some(&"next" | &"toggle") => CommandAction::SetTheme(ThemeCommand::Next),
+            Some(&name) if name == crate::theme::AUTO => {
+                CommandAction::SetTheme(ThemeCommand::Named(name.to_string()))
+            }
             Some(name) => match crate::theme::Palette::named(name) {
-                Some(palette) => CommandAction::SetTheme(ThemeCommand::Named(palette.name)),
-                None => CommandAction::Invalid(
-                    "Unknown theme; use gestalt, latte, nord, dracula or ansi (or dark, light)",
-                ),
+                Some(palette) => {
+                    CommandAction::SetTheme(ThemeCommand::Named(palette.name.into_owned()))
+                }
+                None => {
+                    CommandAction::Invalid("Unknown theme; :theme on its own lists every theme")
+                }
             },
         },
-        "dark" => CommandAction::SetTheme(ThemeCommand::Named("gestalt")),
-        "light" => CommandAction::SetTheme(ThemeCommand::Named("latte")),
+        "dark" => CommandAction::SetTheme(ThemeCommand::Named("gestalt".into())),
+        "light" => CommandAction::SetTheme(ThemeCommand::Named("latte".into())),
 
         // Layout commands
         "layout" | "view" => {
@@ -474,12 +481,9 @@ impl App {
                 self.show_details = !self.show_details;
             }
             CommandAction::SetTheme(theme_cmd) => match theme_cmd {
-                ThemeCommand::Named(name) => {
-                    if let Some(theme) = Theme::named(name) {
-                        self.theme = theme;
-                    }
-                }
+                ThemeCommand::Named(name) => self.choose_theme(&name),
                 ThemeCommand::Next => self.theme = self.theme.next(),
+                ThemeCommand::Pick => self.open_theme_picker(),
             },
             CommandAction::SetLayout(layout_cmd) => match layout_cmd {
                 LayoutCommand::Tree => {

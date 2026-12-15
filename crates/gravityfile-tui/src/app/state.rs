@@ -57,6 +57,8 @@ pub enum AppMode {
     JumpingToBookmark,
     /// Viewing the bookmarks list modal.
     BookmarkList,
+    /// Choosing a theme, each one shown as it is highlighted.
+    ThemePicker,
     /// Confirming bulk rename changes.
     ConfirmBulkRename,
     /// A bulk rename is running to completion or rollback.
@@ -969,7 +971,8 @@ pub struct UserSettings {
     /// the query timeout, so this can be turned off.
     #[serde(default = "default_true")]
     pub image_previews: bool,
-    /// Colour theme: gestalt, latte, nord, dracula or ansi.
+    /// Colour theme: `auto` (dark or light to suit the terminal), a built-in
+    /// theme such as `tokyonight`, or one from the `themes` directory.
     #[serde(default = "default_theme")]
     pub theme: String,
     /// Record each full scan's totals for `grav history` and the header's
@@ -983,7 +986,7 @@ fn default_true() -> bool {
 }
 
 fn default_theme() -> String {
-    crate::theme::Palette::GESTALT.name.to_string()
+    crate::theme::AUTO.to_string()
 }
 
 impl Default for UserSettings {
@@ -1185,12 +1188,12 @@ impl SettingsState {
                 self.dirty = true;
             }
             3 => {
-                let palettes = crate::theme::Palette::ALL;
-                let next = palettes
+                let names = crate::theme::names();
+                let next = names
                     .iter()
-                    .position(|palette| palette.name == self.settings.theme)
-                    .map_or(0, |index| (index + 1) % palettes.len());
-                self.settings.theme = palettes[next].name.to_string();
+                    .position(|name| *name == self.settings.theme)
+                    .map_or(0, |index| (index + 1) % names.len());
+                self.settings.theme = names[next].clone();
                 self.dirty = true;
             }
             _ => {}

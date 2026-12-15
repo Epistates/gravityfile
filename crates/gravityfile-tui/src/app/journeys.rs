@@ -1957,3 +1957,49 @@ async fn an_operation_during_a_scan_leaves_the_scan_running() {
     assert!(!harness.tree_shows("copy-b.bin"), "{}", harness.screen());
     assert!(harness.screen().contains("copy-a.bin"));
 }
+
+// --- Themes ------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_theme_picker_previews_each_theme_and_esc_puts_the_old_one_back() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    let before = harness.app.theme.name.clone();
+    harness.press("t").await;
+    assert_eq!(harness.app.mode, AppMode::ThemePicker);
+    assert!(harness.screen().contains("Theme"), "{}", harness.screen());
+    harness.press("j").await;
+    let previewed = harness.app.theme.name.clone();
+    assert_ne!(previewed, before);
+    assert!(harness.screen().contains(&previewed));
+    harness.press("<Esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, before);
+    assert_eq!(harness.app.user_settings.theme, before);
+}
+
+#[tokio::test]
+async fn choosing_a_theme_keeps_it_in_the_settings() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    harness.press("tG<Enter>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, "ansi");
+    assert_eq!(harness.app.user_settings.theme, "ansi");
+    harness.press(":").await;
+    harness.type_text("theme nord").await;
+    harness.press("<Enter>").await;
+    assert_eq!(harness.app.theme.name, "nord");
+    assert_eq!(harness.app.user_settings.theme, "nord");
+}
+
+#[tokio::test]
+async fn clicking_a_theme_previews_it_and_clicking_outside_undoes_it() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    let before = harness.app.theme.name.clone();
+    harness.press("t").await;
+    let (column, row) = harness.position_of("dracula");
+    harness.click(column, row).await;
+    assert_eq!(harness.app.theme.name, "dracula");
+    harness.click(2, 20).await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, before);
+}

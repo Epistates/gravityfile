@@ -1,12 +1,49 @@
 //! Mouse input: clicks, scrolling and double-clicks on rows.
 
 use super::App;
-use super::state::{LayoutMode, View};
+use super::state::{AppMode, LayoutMode, View};
 use crate::event::MouseAction;
+use crate::ui::hit::Target;
 
 impl App {
     /// Handle a mouse action.
     pub(super) fn handle_mouse_action(&mut self, action: MouseAction) {
+        match self.mode {
+            AppMode::Normal => self.handle_explorer_mouse(action),
+            AppMode::ThemePicker => self.handle_theme_picker_mouse(action),
+            _ => {}
+        }
+    }
+
+    /// The theme picker: a click previews a theme, a double click keeps it,
+    /// the wheel moves through them and a click outside undoes the preview.
+    fn handle_theme_picker_mouse(&mut self, action: MouseAction) {
+        let Some(picker) = &self.theme_picker else {
+            return;
+        };
+        let selected = picker.selected;
+        let last = picker.names.len().saturating_sub(1);
+        match action {
+            MouseAction::ScrollUp { .. } => self.preview_theme(selected.saturating_sub(1)),
+            MouseAction::ScrollDown { .. } => self.preview_theme((selected + 1).min(last)),
+            MouseAction::Click { x, y } | MouseAction::DoubleClick { x, y } => {
+                match self.hits.at(x, y) {
+                    Some(Target::Item(index)) => {
+                        self.preview_theme(index);
+                        if matches!(action, MouseAction::DoubleClick { .. }) {
+                            self.close_theme_picker(true);
+                        }
+                    }
+                    Some(Target::Backdrop) | None => self.close_theme_picker(false),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The explorer and the other views, with no dialog open.
+    fn handle_explorer_mouse(&mut self, action: MouseAction) {
         // Store the last content area dimensions for hit testing
         // In a real implementation, we would track the rendered areas from the last frame
         // For now, we implement basic scroll wheel and click functionality

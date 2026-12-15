@@ -1,13 +1,38 @@
-//! Startup-only graphics probing. No reader survives the query deadline.
+//! Startup-only terminal probing: graphics support and the background
+//! colour. No reader survives the query deadline.
+use ratatui::style::Color;
 use ratatui_image::picker::Picker;
 
+/// What the terminal said about itself.
+#[derive(Default)]
+pub(crate) struct TerminalReport {
+    /// How to draw images, when they were asked about.
+    pub picker: Option<Picker>,
+    /// The background colour, from its reply to OSC 11.
+    pub background: Option<Color>,
+}
+
+/// The OSC 11 query for the background colour. Terminals that do not know it
+/// stay silent, and the status request that ends every query still answers.
 #[cfg(unix)]
-pub(crate) fn query_picker() -> std::io::Result<Picker> {
-    use ratatui_image::picker::ProtocolType;
-    use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions, Response};
+const BACKGROUND_QUERY: &str = "\x1b]11;?\x1b\\";
+
+/// Ask the terminal about graphics (when `graphics`) and its background in
+/// one round trip.
+#[cfg(unix)]
+pub(crate) fn query_terminal(graphics: bool) -> std::io::Result<TerminalReport> {
     use std::io::Write;
-    let is_tmux = std::env::var_os("TMUX").is_some();
-    let query = Parser::query(is_tmux, QueryStdioOptions::default());
+    let mut query = String::from(BACKGROUND_QUERY);
+    if graphics {
+        let is_tmux = std::env::var_os("TMUX").is_some();
+        query.push_str(&ratatui_image::picker::cap_parser::Parser::query(
+            is_tmux,
+            ratatui_image::picker::cap_parser::QueryStdioOptions::default(),
+        ));
+    } else {
+        // Device status: every terminal answers, which ends the wait.
+        query.push_str("\x1b[5n");
+    }
     let mut output = std::io::stdout().lock();
     output.write_all(query.as_bytes())?;
     output.flush()?;
@@ -15,7 +40,17 @@ pub(crate) fn query_picker() -> std::io::Result<Picker> {
     let remote = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
-    let responses = read_responses(libc::STDIN_FILENO, query_timeout(remote))?;
+    let (responses, background) = read_responses(libc::STDIN_FILENO, query_timeout(remote))?;
+    Ok(TerminalReport {
+        picker: graphics.then(|| picker_from(responses)),
+        background,
+    })
+}
+
+#[cfg(unix)]
+fn picker_from(responses: Vec<ratatui_image::picker::cap_parser::Response>) -> Picker {
+    use ratatui_image::picker::ProtocolType;
+    use ratatui_image::picker::cap_parser::Response;
     let mut font = (10, 20);
     let mut protocol = None;
     for response in responses {
@@ -46,14 +81,82 @@ pub(crate) fn query_picker() -> std::io::Result<Picker> {
     {
         picker.set_protocol_type(protocol);
     }
-    Ok(picker)
+    picker
 }
 
 // Console probing needs a separately qualified cancellable reader on Windows.
 // Halfblocks retain image previews without starting a detached stdin reader.
 #[cfg(not(unix))]
-pub(crate) fn query_picker() -> std::io::Result<Picker> {
-    Ok(Picker::halfblocks())
+pub(crate) fn query_terminal(graphics: bool) -> std::io::Result<TerminalReport> {
+    Ok(TerminalReport {
+        picker: graphics.then(Picker::halfblocks),
+        background: None,
+    })
+}
+
+/// Takes OSC replies out of the terminal's answer, keeping the background
+/// colour, and passes everything else on to the capability parser, which
+/// does not know them.
+#[cfg(unix)]
+#[derive(Default)]
+struct OscFilter {
+    state: OscState,
+    body: String,
+    background: Option<Color>,
+}
+
+#[cfg(unix)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum OscState {
+    #[default]
+    Ground,
+    Escape,
+    Osc,
+    OscEscape,
+}
+
+#[cfg(unix)]
+impl OscFilter {
+    /// Feed one byte; what the capability parser should see goes to `out`.
+    fn push(&mut self, byte: u8, out: &mut Vec<char>) {
+        const ESC: u8 = 0x1b;
+        match (self.state, byte) {
+            (OscState::Ground, ESC) => self.state = OscState::Escape,
+            (OscState::Ground, byte) => out.push(char::from(byte)),
+            (OscState::Escape, b']') => {
+                self.body.clear();
+                self.state = OscState::Osc;
+            }
+            (OscState::Escape, ESC) => out.push(char::from(ESC)),
+            (OscState::Escape, byte) => {
+                out.extend([char::from(ESC), char::from(byte)]);
+                self.state = OscState::Ground;
+            }
+            (OscState::Osc, 0x07) => self.finish(),
+            (OscState::Osc, ESC) => self.state = OscState::OscEscape,
+            (OscState::Osc, byte) => {
+                // A colour reply is short; a longer one is not ours to keep.
+                if self.body.len() < 64 {
+                    self.body.push(char::from(byte));
+                }
+            }
+            (OscState::OscEscape, byte) => {
+                self.finish();
+                if byte == ESC {
+                    self.state = OscState::Escape;
+                } else if byte != b'\\' {
+                    out.push(char::from(byte));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(spec) = self.body.strip_prefix("11;") {
+            self.background = crate::theme::parse_osc_color(spec.trim());
+        }
+        self.state = OscState::Ground;
+    }
 }
 
 /// How long a terminal gets to answer the graphics query: a local one answers
@@ -69,10 +172,16 @@ fn query_timeout(remote: bool) -> std::time::Duration {
 const LATE_REPLY_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(unix)]
+type Replies = (
+    Vec<ratatui_image::picker::cap_parser::Response>,
+    Option<Color>,
+);
+
+#[cfg(unix)]
 fn read_responses(
     fd: std::os::fd::RawFd,
     timeout: std::time::Duration,
-) -> std::io::Result<Vec<ratatui_image::picker::cap_parser::Response>> {
+) -> std::io::Result<Replies> {
     read_responses_with_grace(fd, timeout, LATE_REPLY_GRACE)
 }
 
@@ -81,13 +190,15 @@ fn read_responses_with_grace(
     fd: std::os::fd::RawFd,
     timeout: std::time::Duration,
     grace: std::time::Duration,
-) -> std::io::Result<Vec<ratatui_image::picker::cap_parser::Response>> {
+) -> std::io::Result<Replies> {
     use ratatui_image::picker::cap_parser::{Parser, Response};
     use std::io::{Error, ErrorKind};
     let started = std::time::Instant::now();
     let mut timeout = timeout;
     let mut graced = false;
     let mut parser = Parser::new();
+    let mut osc = OscFilter::default();
+    let mut passed = Vec::new();
     let mut responses = Vec::new();
     // Bound malformed/incomplete terminal replies as well as elapsed time.
     for _ in 0..8192 {
@@ -148,11 +259,15 @@ fn read_responses_with_grace(
                 Error::new(ErrorKind::UnexpectedEof, "terminal query input closed")
             });
         }
-        for response in parser.push(char::from(byte)) {
-            if response == Response::Status {
-                return Ok(responses);
+        passed.clear();
+        osc.push(byte, &mut passed);
+        for &c in &passed {
+            for response in parser.push(c) {
+                if response == Response::Status {
+                    return Ok((responses, osc.background));
+                }
+                responses.push(response);
             }
-            responses.push(response);
         }
     }
     Err(Error::new(
@@ -193,7 +308,7 @@ mod tests {
         });
         // A grace far longer than the delay keeps this about the late reply
         // being read, not about how soon a busy machine runs the writer.
-        let responses = read_responses_with_grace(
+        let (responses, _) = read_responses_with_grace(
             input.as_raw_fd(),
             Duration::from_millis(10),
             Duration::from_secs(10),
@@ -206,6 +321,38 @@ mod tests {
         let mut key = [0];
         input.read_exact(&mut key).unwrap();
         assert_eq!(&key, b"k");
+    }
+
+    #[test]
+    fn the_background_reply_is_read_with_either_terminator_and_kept_from_the_parser() {
+        for reply in [
+            &b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[6;20;10t\x1b[0nj"[..],
+            &b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[6;20;10t\x1b[0nj"[..],
+        ] {
+            let (mut input, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(reply).unwrap();
+            let (responses, background) =
+                read_responses(input.as_raw_fd(), Duration::from_secs(1)).unwrap();
+            assert_eq!(background, Some(Color::Rgb(255, 255, 255)));
+            assert!(
+                responses.contains(&ratatui_image::picker::cap_parser::Response::CellSize(
+                    Some((10, 20))
+                ))
+            );
+            let mut key = [0];
+            input.read_exact(&mut key).unwrap();
+            assert_eq!(&key, b"j");
+        }
+    }
+
+    #[test]
+    fn a_terminal_that_ignores_the_background_query_still_answers() {
+        let (input, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"\x1b[0n").unwrap();
+        let (responses, background) =
+            read_responses(input.as_raw_fd(), Duration::from_secs(1)).unwrap();
+        assert!(responses.is_empty());
+        assert_eq!(background, None);
     }
 
     #[test]
@@ -224,7 +371,7 @@ mod tests {
     fn query_stops_at_status_and_preserves_trailing_keys() {
         let (mut input, mut peer) = UnixStream::pair().unwrap();
         peer.write_all(b"\x1b[6;20;10t\x1b[0nq").unwrap();
-        let responses = read_responses(input.as_raw_fd(), Duration::from_secs(1)).unwrap();
+        let (responses, _) = read_responses(input.as_raw_fd(), Duration::from_secs(1)).unwrap();
         assert!(
             responses.contains(&ratatui_image::picker::cap_parser::Response::CellSize(
                 Some((10, 20))
