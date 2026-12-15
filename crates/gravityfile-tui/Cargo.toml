@@ -25,6 +25,9 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 which = "8"
 
+# OSC 52 clipboard writes
+base64 = "0.22"
+
 # Splitting a configured editor or opener command line into words
 shlex = "2"
 

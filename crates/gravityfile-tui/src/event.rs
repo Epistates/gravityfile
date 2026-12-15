@@ -30,6 +30,10 @@ pub enum KeyAction {
     EnterVisual,
     /// Clear all marks.
     ClearMarks,
+    /// Mark every entry in the current directory.
+    SelectAll,
+    /// Mark the unmarked entries in the current directory and unmark the rest.
+    InvertSelection,
 
     // Clipboard operations (vim-style)
     /// Yank (copy) marked/current to clipboard.
@@ -52,9 +56,17 @@ pub enum KeyAction {
     Take,
     /// Undo last operation.
     Undo,
+    /// Choose a path (full, directory, name...) to copy to the clipboard.
+    CopyPath,
+    /// Run a shell command in the current directory.
+    Shell,
+    /// Open the selected entry in the system's default application.
+    OpenDefault,
 
     // UI toggles
     ToggleDetails,
+    /// Show or hide dotfiles.
+    ToggleHidden,
     ToggleHelp,
     ToggleTheme,
     /// Toggle between tree and miller layout.
@@ -128,6 +140,7 @@ impl KeyAction {
                 | Self::Take
                 | Self::Undo
                 | Self::Refresh
+                | Self::Shell
         )
     }
 }
@@ -141,6 +154,10 @@ pub enum MouseAction {
     DoubleClick { x: u16, y: u16 },
     /// Right click at a position.
     RightClick { x: u16, y: u16 },
+    /// Middle click at a position.
+    MiddleClick { x: u16, y: u16 },
+    /// The pointer moved, with no button held.
+    Hover { x: u16, y: u16 },
     /// Scroll up at a position.
     ScrollUp { x: u16, y: u16 },
     /// Scroll down at a position.
@@ -162,6 +179,8 @@ impl MouseAction {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => MouseAction::Click { x, y },
             MouseEventKind::Down(MouseButton::Right) => MouseAction::RightClick { x, y },
+            MouseEventKind::Down(MouseButton::Middle) => MouseAction::MiddleClick { x, y },
+            MouseEventKind::Moved => MouseAction::Hover { x, y },
             MouseEventKind::Up(_) => MouseAction::DragEnd,
             MouseEventKind::Drag(MouseButton::Left) => MouseAction::DragTo { x, y },
             MouseEventKind::ScrollUp => MouseAction::ScrollUp { x, y },
@@ -195,8 +214,8 @@ impl ClickTracker {
                 self.last = Some((now, y));
                 action
             }
-            // Releasing the button belongs to the click.
-            MouseAction::DragEnd | MouseAction::None => action,
+            // Releasing the button, and moving the pointer, belong to the click.
+            MouseAction::DragEnd | MouseAction::None | MouseAction::Hover { .. } => action,
             _ => {
                 self.last = None;
                 action
@@ -301,7 +320,11 @@ mod tests {
         );
         assert_eq!(
             MouseAction::from_mouse_event(at(MouseEventKind::Moved)),
-            MouseAction::None
+            MouseAction::Hover { x: 4, y: 7 }
+        );
+        assert_eq!(
+            MouseAction::from_mouse_event(at(MouseEventKind::Down(MouseButton::Middle))),
+            MouseAction::MiddleClick { x: 4, y: 7 }
         );
     }
 

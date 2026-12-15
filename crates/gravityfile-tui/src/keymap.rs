@@ -58,7 +58,6 @@ impl Key {
 
     /// The event crossterm reports for this key, with Shift set for an
     /// uppercase letter and for Shift-Tab.
-    #[cfg(test)]
     pub fn event(self) -> KeyEvent {
         let shifted = match self.code {
             KeyCode::Char(c) => c.is_uppercase(),
@@ -289,6 +288,18 @@ pub const ACTIONS: &[(&str, KeyAction, Section, &str)] = &[
         Section::Selection,
         "Clear marks",
     ),
+    (
+        "select_all",
+        KeyAction::SelectAll,
+        Section::Selection,
+        "Mark everything here",
+    ),
+    (
+        "invert_selection",
+        KeyAction::InvertSelection,
+        Section::Selection,
+        "Invert the marks here",
+    ),
     ("yank", KeyAction::Yank, Section::Files, "Copy"),
     ("cut", KeyAction::Cut, Section::Files, "Cut"),
     ("paste", KeyAction::Paste, Section::Files, "Paste"),
@@ -313,6 +324,18 @@ pub const ACTIONS: &[(&str, KeyAction, Section, &str)] = &[
         "New directory, and enter it",
     ),
     ("undo", KeyAction::Undo, Section::Files, "Undo"),
+    (
+        "copy_path",
+        KeyAction::CopyPath,
+        Section::Files,
+        "Copy a path or name to the clipboard",
+    ),
+    (
+        "open_default",
+        KeyAction::OpenDefault,
+        Section::Files,
+        "Open in the default app",
+    ),
     ("next_view", KeyAction::NextView, Section::View, "Next view"),
     (
         "prev_view",
@@ -337,6 +360,12 @@ pub const ACTIONS: &[(&str, KeyAction, Section, &str)] = &[
         KeyAction::ToggleDetails,
         Section::View,
         "Details panel",
+    ),
+    (
+        "toggle_hidden",
+        KeyAction::ToggleHidden,
+        Section::View,
+        "Show or hide hidden files",
     ),
     (
         "cycle_preview",
@@ -468,6 +497,12 @@ pub const ACTIONS: &[(&str, KeyAction, Section, &str)] = &[
         "Command palette",
     ),
     (
+        "shell",
+        KeyAction::Shell,
+        Section::General,
+        "Run a shell command here",
+    ),
+    (
         "settings",
         KeyAction::OpenSettings,
         Section::General,
@@ -516,6 +551,8 @@ pub const DEFAULT_KEYMAP: &[(&str, KeyAction)] = &[
     ("<Space>", KeyAction::ToggleMark),
     ("V", KeyAction::EnterVisual),
     ("u", KeyAction::ClearMarks),
+    ("<C-a>", KeyAction::SelectAll),
+    ("*", KeyAction::InvertSelection),
     ("y", KeyAction::Yank),
     ("x", KeyAction::Cut),
     ("p", KeyAction::Paste),
@@ -527,11 +564,14 @@ pub const DEFAULT_KEYMAP: &[(&str, KeyAction)] = &[
     ("A", KeyAction::CreateDirectory),
     ("T", KeyAction::Take),
     ("<C-z>", KeyAction::Undo),
+    ("c", KeyAction::CopyPath),
+    ("O", KeyAction::OpenDefault),
     ("<Tab>", KeyAction::NextView),
     ("<S-Tab>", KeyAction::PrevView),
     ("v", KeyAction::ToggleLayout),
     ("b", KeyAction::ToggleSizeMode),
     ("i", KeyAction::ToggleDetails),
+    (".", KeyAction::ToggleHidden),
     ("P", KeyAction::CyclePreviewMode),
     ("J", KeyAction::PreviewDown),
     ("K", KeyAction::PreviewUp),
@@ -557,6 +597,7 @@ pub const DEFAULT_KEYMAP: &[(&str, KeyAction)] = &[
     ("`", KeyAction::JumpToBookmark),
     ("B", KeyAction::ShowBookmarkList),
     (":", KeyAction::CommandMode),
+    ("!", KeyAction::Shell),
     (",", KeyAction::OpenSettings),
     ("?", KeyAction::ToggleHelp),
     ("<Esc>", KeyAction::Cancel),

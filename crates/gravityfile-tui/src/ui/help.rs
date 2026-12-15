@@ -130,6 +130,7 @@ impl Widget for HelpOverlay<'_> {
             .title(" Help: j/k to scroll, ? or Esc to close ")
             .title_style(self.theme.title)
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border);
         let inner = block.inner(popup_area);
         block.render(popup_area, buf);

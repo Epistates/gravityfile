@@ -536,7 +536,6 @@ pub struct Theme {
     pub help_key_bg: Color,
     pub help_key_fg: Color,
     pub help_desc_fg: Color,
-    pub footer_bg: Color,
 
     // Git status colors
     pub git_modified: Color,
@@ -598,9 +597,29 @@ impl Theme {
         self.cycled(false)
     }
 
-    /// Whether the theme is drawn for a light background.
-    pub fn is_light(&self) -> bool {
-        self.palette.is_light()
+    /// The background of the row under the pointer: halfway between the
+    /// terminal's and the highlighted row's, or `None` for a theme of the
+    /// terminal's own colours, which underlines instead.
+    pub fn hover_background(&self) -> Option<Color> {
+        match (self.palette.base, self.palette.surface) {
+            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+                let mix = |a: u8, b: u8| ((u16::from(a) + u16::from(b)) / 2) as u8;
+                Some(Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The border of the pane with focus.
+    pub fn focus_border(&self) -> Style {
+        Style::new().fg(self.palette.accent)
+    }
+
+    /// The title of the pane with focus.
+    pub fn focus_title(&self) -> Style {
+        Style::new()
+            .fg(self.palette.accent)
+            .add_modifier(Modifier::BOLD)
     }
 
     /// Every style, derived from `palette`.
@@ -649,7 +668,6 @@ impl Theme {
             help_key_bg: p.border,
             help_key_fg: p.accent,
             help_desc_fg: p.subtle,
-            footer_bg: p.surface,
 
             git_modified: p.warning,
             git_staged: p.success,
@@ -715,11 +733,6 @@ impl Theme {
     /// Style for keybinding descriptions in footer.
     pub fn help_desc_style(&self) -> Style {
         Style::new().fg(self.help_desc_fg)
-    }
-
-    /// Style for footer background.
-    pub fn footer_style(&self) -> Style {
-        Style::new().bg(self.footer_bg)
     }
 
     /// Get color for a git status.
@@ -820,7 +833,12 @@ mod tests {
         assert!(theme.truecolor);
 
         // A later file can extend an earlier one.
-        let child = parse_theme("child", "extends = \"midnight\"", &[theme.clone()]).unwrap();
+        let child = parse_theme(
+            "child",
+            "extends = \"midnight\"",
+            std::slice::from_ref(&theme),
+        )
+        .unwrap();
         assert_eq!(child.accent, theme.accent);
 
         // The terminal's own colours throughout make an ansi-style palette.

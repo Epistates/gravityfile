@@ -59,6 +59,10 @@ pub enum AppMode {
     BookmarkList,
     /// Choosing a theme, each one shown as it is highlighted.
     ThemePicker,
+    /// A menu is open: the context menu or the copy-path menu.
+    Menu,
+    /// Typing a shell command to run.
+    ShellPrompt,
     /// Confirming bulk rename changes.
     ConfirmBulkRename,
     /// A bulk rename is running to completion or rollback.
@@ -464,8 +468,12 @@ pub struct Resolved {
 /// What to do once a destination outside the loaded tree is ready.
 #[derive(Debug, Clone)]
 pub enum Arrival {
-    /// Go there from `origin`, a typed path, bookmark or search result.
-    GoTo { origin: Visit },
+    /// Go there from `origin`, a typed path, bookmark or search result,
+    /// selecting `select` when it is given.
+    GoTo {
+        origin: Visit,
+        select: Option<PathBuf>,
+    },
     /// Return to `visit`, the last place in the back history.
     Back { visit: Visit, current: Visit },
     /// Go up past the scan root, having left `left`.

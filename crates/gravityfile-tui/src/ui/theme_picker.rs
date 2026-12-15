@@ -30,6 +30,7 @@ impl ThemePickerView<'_> {
             width,
             height,
         )
+        .intersection(area)
     }
 }
 

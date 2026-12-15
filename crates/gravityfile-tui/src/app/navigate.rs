@@ -74,8 +74,13 @@ impl App {
     /// A directory outside the current tree is listed, and scanned when
     /// scanning on startup is enabled, replacing the tree.
     pub(super) fn go_to(&mut self, dir: PathBuf) {
+        self.go_to_selecting(dir, None);
+    }
+
+    /// Go to `dir` as [`App::go_to`] does, then select `select` there.
+    pub(super) fn go_to_selecting(&mut self, dir: PathBuf, select: Option<PathBuf>) {
         let origin = self.current_visit();
-        self.reach(dir, true, Arrival::GoTo { origin });
+        self.reach(dir, true, Arrival::GoTo { origin, select });
     }
 
     fn enter_from(&mut self, origin: Visit, dir: PathBuf, select: Option<PathBuf>) {
@@ -125,7 +130,7 @@ impl App {
     /// Finish a navigation whose destination `dir` is now in the tree.
     fn arrive(&mut self, dir: PathBuf, then: Arrival) {
         match then {
-            Arrival::GoTo { origin } => self.enter_from(origin, dir, None),
+            Arrival::GoTo { origin, select } => self.enter_from(origin, dir, select),
             Arrival::Back { visit, current } => {
                 if self
                     .nav

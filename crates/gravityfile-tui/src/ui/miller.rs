@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, StatefulWidget, Widget};
 
-use gravityfile_core::{FileNode, GitStatus, NodeKind};
+use gravityfile_core::{FileNode, GitStatus, NodeKind, escape_terminal_text};
 
 use crate::app::state::{ClipboardMode, ClipboardState};
 use ratatui_image::Image as RatatuiImage;
@@ -120,6 +120,8 @@ pub struct MillerColumns<'a> {
     preview_scroll: usize,
     /// The current directory is still being listed.
     loading: bool,
+    /// Where clickable rows are recorded, when they are.
+    hits: Option<&'a crate::ui::hit::HitMap>,
 }
 
 impl<'a> MillerColumns<'a> {
@@ -145,6 +147,7 @@ impl<'a> MillerColumns<'a> {
             preview_mode: crate::preview::PreviewMode::Auto,
             preview_scroll: 0,
             loading: false,
+            hits: None,
         }
     }
 
@@ -152,6 +155,12 @@ impl<'a> MillerColumns<'a> {
     pub fn file_preview(mut self, preview: &'a PreviewContent, scroll: usize) -> Self {
         self.file_preview = Some(preview);
         self.preview_scroll = scroll;
+        self
+    }
+
+    /// Record the columns' rows as clickable.
+    pub fn hits(mut self, hits: &'a crate::ui::hit::HitMap) -> Self {
+        self.hits = Some(hits);
         self
     }
 
@@ -180,19 +189,23 @@ impl<'a> MillerColumns<'a> {
         title: Option<&str>,
         base_path: Option<&Path>,
         total_size: u64,
+        pane: crate::ui::hit::Pane,
     ) {
-        // Draw border
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(self.theme.border);
-
-        let block = if let Some(title) = title {
-            block
-                .title(format!(" {} ", title))
-                .title_style(self.theme.title)
-        } else {
-            block
-        };
+        use crate::ui::hit::Target;
+        // The column with the cursor has focus.
+        let focused = selected.is_some();
+        let block = crate::ui::chrome::panel(
+            self.theme,
+            title
+                .map(|title| {
+                    format!(
+                        " {} ",
+                        fit_to_width(title, area.width.saturating_sub(4) as usize)
+                    )
+                })
+                .unwrap_or_default(),
+            focused,
+        );
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -200,11 +213,14 @@ impl<'a> MillerColumns<'a> {
         if inner.height == 0 || inner.width == 0 {
             return;
         }
+        if let Some(hits) = self.hits {
+            hits.add(area, Target::Pane(pane));
+        }
 
-        // Size bar configuration. A column narrower than the bar cannot show
-        // it, and in that case the row text gets the space back instead of
-        // being squeezed into nothing.
-        let size_bar_width: u16 = if inner.width >= 8 { 8 } else { 0 };
+        // A narrow column gives its names the room first: the size bar goes,
+        // then the size, rather than names shrinking to nothing.
+        let size_bar_width: u16 = if inner.width >= 34 { 8 } else { 0 };
+        let size_width: u16 = if inner.width >= 20 { 7 } else { 0 };
 
         let viewport_height = inner.height as usize;
         let end = (offset + viewport_height).min(children.len());
@@ -243,19 +259,21 @@ impl<'a> MillerColumns<'a> {
                 ("✂ ", Style::default().fg(self.theme.warning))
             } else if clipboard_mode == ClipboardMode::Copy {
                 ("⎘ ", Style::default().fg(self.theme.success))
+            } else if is_selected {
+                ("▌ ", Style::default().fg(self.theme.palette.accent))
             } else {
                 ("  ", Style::default().fg(self.theme.muted))
             };
             let checkbox_width: u16 = 2;
 
-            // Icon and style based on type (ASCII/box-drawing to match tree view)
+            // The marker and style by type, two cells each, as in the tree.
             let (icon, base_style) = if entry.is_dir {
-                (" ", self.theme.directory)
+                ("▶ ", self.theme.directory)
             } else if entry.is_symlink {
                 if entry.is_broken_symlink {
-                    (" ", self.theme.symlink.add_modifier(Modifier::DIM))
+                    ("  ", self.theme.symlink.add_modifier(Modifier::DIM))
                 } else {
-                    (" ", self.theme.symlink)
+                    ("  ", self.theme.symlink)
                 }
             } else if entry.is_executable {
                 ("* ", self.theme.executable)
@@ -274,11 +292,14 @@ impl<'a> MillerColumns<'a> {
 
             // Calculate available width for name (account for size bar)
             let icon_width = 2;
-            let size_width = 7; // Reduced to make room for size bar
-            let available_for_name = inner
-                .width
-                .saturating_sub(checkbox_width + icon_width + size_width + size_bar_width + 2)
-                as usize;
+            let available_for_name = inner.width.saturating_sub(
+                checkbox_width
+                    + icon_width
+                    + size_width
+                    + size_bar_width
+                    + u16::from(size_width > 0)
+                    + u16::from(size_bar_width > 0),
+            ) as usize;
 
             // Git status indicator
             let (git_indicator, git_style) = match entry.git_status {
@@ -309,10 +330,12 @@ impl<'a> MillerColumns<'a> {
             );
 
             // Size text (shorter format) - show "..." for directories with unknown size
-            let size_text = if entry.is_dir && entry.size == 0 {
-                format!("{:>7}", "...")
+            let size_text = if size_width == 0 {
+                String::new()
+            } else if entry.is_dir && entry.size == 0 {
+                format!(" {:>7}", "…")
             } else {
-                format!("{:>7}", format_size(entry.size))
+                format!(" {:>7}", format_size(entry.size))
             };
 
             // Build line with checkbox
@@ -349,6 +372,22 @@ impl<'a> MillerColumns<'a> {
                 1,
             );
             Widget::render(line, line_area, buf);
+            if is_selected {
+                // The highlight spans the whole row, size bar included.
+                buf.set_style(
+                    Rect::new(inner.x, y, inner.width, 1),
+                    Style::new().bg(self.theme.palette.surface),
+                );
+            }
+            if let Some(hits) = self.hits {
+                hits.add(
+                    Rect::new(inner.x, y, inner.width, 1),
+                    Target::Row {
+                        pane,
+                        index: entry_idx,
+                    },
+                );
+            }
 
             // Render the size bar hugging the right edge, when there is one.
             if size_bar_width > 0 {
@@ -398,12 +437,25 @@ impl<'a> MillerColumns<'a> {
 
     /// Render file preview (for non-directory items).
     fn render_file_preview(&self, area: Rect, buf: &mut Buffer, entry: &ColumnEntry) {
-        let title = format!(" Preview [{}] (P) ", self.preview_mode.name());
+        let title = format!(
+            " {} ",
+            fit_to_width(&entry.name, area.width.saturating_sub(4) as usize)
+        );
+        let mode = Line::from(vec![
+            Span::styled(
+                format!(" {} ", self.preview_mode.name()),
+                self.theme.help_desc,
+            ),
+            Span::styled("P ", self.theme.help_key),
+        ])
+        .right_aligned();
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border)
             .title(title)
-            .title_style(self.theme.title);
+            .title_style(self.theme.title)
+            .title_bottom(mode);
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -483,7 +535,7 @@ impl<'a> MillerColumns<'a> {
                     let mut display_lines = vec![header, Line::raw("")];
                     let max_lines = inner.height.saturating_sub(2) as usize;
                     for (name, is_dir) in entries.iter().skip(self.preview_scroll).take(max_lines) {
-                        let icon = if *is_dir { " " } else { "  " };
+                        let icon = if *is_dir { "▶ " } else { "  " };
                         let style = if *is_dir {
                             self.theme.directory
                         } else {
@@ -771,9 +823,9 @@ impl MillerColumns<'_> {
     /// Split the view into three columns: Parent (25%) | Current (35%) | Preview (40%).
     fn columns(area: Rect) -> [Rect; 3] {
         Layout::horizontal([
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(40),
+            Constraint::Percentage(22),
+            Constraint::Percentage(36),
+            Constraint::Percentage(42),
         ])
         .areas(area)
     }
@@ -822,6 +874,18 @@ impl StatefulWidget for MillerColumns<'_> {
         let parent_total_size = self.parent.map(|p| p.size).unwrap_or(0);
         let current_total_size = self.current.size;
 
+        let name_of = |path: &Path| {
+            path.file_name()
+                .map(|name| escape_terminal_text(&name.to_string_lossy()).into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        };
+        let current_title = name_of(self.view_root);
+        let parent_title = self
+            .view_root
+            .parent()
+            .map(name_of)
+            .unwrap_or_else(|| "/".to_string());
+
         // Render parent column, scrolled so the current directory is on screen
         let current_name = self
             .view_root
@@ -843,9 +907,10 @@ impl StatefulWidget for MillerColumns<'_> {
             None,
             Some(current_name),
             parent_offset,
-            Some("Parent"),
+            Some(&parent_title),
             parent_base_path.as_deref(),
             parent_total_size,
+            crate::ui::hit::Pane::MillerParent,
         );
 
         // Render current column with selection
@@ -856,9 +921,10 @@ impl StatefulWidget for MillerColumns<'_> {
             Some(state.selected),
             None,
             state.offset,
-            Some("Current"),
+            Some(&current_title),
             Some(self.view_root),
             current_total_size,
+            crate::ui::hit::Pane::MillerCurrent,
         );
 
         // Render preview column
@@ -872,9 +938,12 @@ impl StatefulWidget for MillerColumns<'_> {
                     None,
                     None,
                     0,
-                    Some("Preview"),
+                    Some(&escape_terminal_text(
+                        &child_node.file_name().to_string_lossy(),
+                    )),
                     Some(&preview_base_path),
                     child_node.size,
+                    crate::ui::hit::Pane::MillerPreview,
                 );
             } else {
                 self.render_file_preview(preview_area, buf, &ColumnEntry::from_node(child_node));
@@ -883,6 +952,7 @@ impl StatefulWidget for MillerColumns<'_> {
             // Empty preview
             let block = Block::default()
                 .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
                 .border_style(self.theme.border)
                 .title(" Preview ")
                 .title_style(self.theme.title);
@@ -1162,14 +1232,22 @@ mod tests {
 
     #[test]
     fn a_wide_layout_renders_all_three_column_titles() {
-        let mut state = MillerState::default();
+        let children = &sample_node_tree().children;
+        let mut state = MillerState {
+            selected: children.iter().position(|c| &*c.name == "src").unwrap(),
+            offset: 0,
+        };
         let buf = render_at(Rect::new(0, 0, 120, 20), &mut state, None);
-        let rendered: String = buf.content().iter().map(|cell| cell.symbol()).collect();
-        for title in ["Parent", "Current", "Preview"] {
-            assert!(
-                rendered.contains(title),
-                "missing {title} column: {rendered}"
-            );
+        // Each column is titled with what it lists: the parent of /sample,
+        // /sample itself, and the selected child.
+        let top: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
+        let titles = [" / ", " sample ", " src "];
+        let mut from = 0;
+        for title in titles {
+            let at = top[from..]
+                .find(title)
+                .unwrap_or_else(|| panic!("missing the {title:?} column title: {top}"));
+            from += at + title.len();
         }
     }
 

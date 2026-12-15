@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use ratatui::layout::{Position, Rect};
 
 use crate::app::state::View;
-use crate::event::KeyAction;
+use crate::keymap::Key;
 
 /// A list on screen whose rows can be clicked and scrolled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,6 @@ pub enum Pane {
     Age,
     Errors,
     Treemap,
-    SearchResults,
     Help,
 }
 
@@ -45,22 +44,16 @@ pub enum Target {
     Pane(Pane),
     /// A row of a pane, by its index in the whole list.
     Row { pane: Pane, index: usize },
+    /// A row of the duplicates list: a group's header (`item` 0) or one of
+    /// its files.
+    DuplicateRow { group: usize, item: usize },
     /// A pane's scrollbar; `track` is the bar's area, so a click or drag
     /// position maps to a place in the list.
     Scrollbar { pane: Pane, track: Rect },
-    /// A key hint, which does what its key does.
-    Hint(KeyAction),
+    /// A key hint: a click presses its key.
+    Key(Key),
     /// A row of the open menu, picker or dialog list.
     Item(usize),
-    /// A dialog's button.
-    Button(Button),
-}
-
-/// Dialog buttons.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Button {
-    Confirm,
-    Cancel,
 }
 
 /// The regions drawn this frame, in drawing order.
@@ -116,6 +109,7 @@ impl HitMap {
     }
 
     /// The area last recorded for a target.
+    #[cfg(test)]
     pub fn area_of(&self, target: &Target) -> Option<Rect> {
         self.regions
             .borrow()
@@ -123,6 +117,17 @@ impl HitMap {
             .rev()
             .find(|(_, recorded)| recorded == target)
             .map(|(area, _)| *area)
+    }
+
+    /// The topmost recorded region whose target matches.
+    #[cfg(test)]
+    pub fn hit_where(&self, matches: impl Fn(&Target) -> bool) -> Option<(Rect, Target)> {
+        self.regions
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(_, target)| matches(target))
+            .cloned()
     }
 }
 

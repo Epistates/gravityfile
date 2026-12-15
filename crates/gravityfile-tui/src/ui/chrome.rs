@@ -28,6 +28,39 @@ pub fn panel<'a>(theme: &Theme, title: impl Into<Line<'a>>, focused: bool) -> Bl
         .title(title.into().style(title_style))
 }
 
+/// A scrollbar on the right border of a pane drawn in `area`, when the list
+/// (`len` rows, `viewport` shown from `offset`) does not fit. It can be
+/// clicked and dragged.
+#[allow(clippy::too_many_arguments)]
+pub fn scrollbar(
+    buf: &mut Buffer,
+    area: Rect,
+    len: usize,
+    offset: usize,
+    viewport: usize,
+    theme: &Theme,
+    hits: &super::hit::HitMap,
+    pane: super::hit::Pane,
+) {
+    use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
+    if len <= viewport || area.height < 4 || area.width < 3 {
+        return;
+    }
+    let track = Rect::new(area.right() - 1, area.y + 1, 1, area.height - 2);
+    let mut state = ScrollbarState::new(len.saturating_sub(viewport))
+        .position(offset)
+        .viewport_content_length(viewport);
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(theme.border)
+        .thumb_symbol("┃")
+        .thumb_style(Style::new().fg(theme.palette.accent))
+        .render(track, buf, &mut state);
+    hits.add(track, super::hit::Target::Scrollbar { pane, track });
+}
+
 /// `width` × `height` centred in `area`, shrunk to fit with a margin.
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(2));

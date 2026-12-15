@@ -498,6 +498,13 @@ impl TreeView<'_> {
                 1,
             );
             Widget::render(line, line_area, buf);
+            if is_selected {
+                // The highlight spans the whole row, size bar included.
+                buf.set_style(
+                    Rect::new(inner_area.x, y, inner_area.width, 1),
+                    Style::new().bg(self.theme.palette.surface),
+                );
+            }
 
             // Render the size bar hugging the right edge, when there is one.
             if size_bar_width > 0 {

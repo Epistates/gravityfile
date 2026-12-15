@@ -47,6 +47,10 @@ impl App {
             AppMode::SettingBookmark | AppMode::JumpingToBookmark
         ) {
             self.handle_bookmark_key(key_event);
+        } else if self.mode == AppMode::Menu {
+            self.handle_menu_key(key_event);
+        } else if self.mode == AppMode::ShellPrompt {
+            self.handle_shell_key(key_event);
         } else if self.mode == AppMode::ThemePicker {
             self.handle_theme_picker_key(key_event);
         } else if self.mode == AppMode::BookmarkList {
@@ -85,7 +89,7 @@ impl App {
                     MouseAction::from_mouse_event(mouse_event),
                     std::time::Instant::now(),
                 );
-                self.handle_mouse_action(action);
+                self.handle_mouse_action(action, mouse_event.modifiers);
             }
             _ => {}
         }
@@ -461,6 +465,25 @@ impl App {
             KeyAction::CommandMode => {
                 self.command_input.clear();
                 self.mode = AppMode::Command;
+            }
+
+            KeyAction::CopyPath => self.open_copy_menu(),
+            KeyAction::Shell => self.open_shell_prompt(),
+            KeyAction::OpenDefault => self.open_selected_default(),
+            KeyAction::SelectAll => self.select_all(),
+            KeyAction::InvertSelection => self.invert_selection(),
+            KeyAction::ToggleHidden => {
+                self.user_settings.show_hidden = !self.user_settings.show_hidden;
+                self.queue_settings_save("hidden files");
+                self.operation_message = Some((
+                    true,
+                    if self.user_settings.show_hidden {
+                        "Showing hidden files".into()
+                    } else {
+                        "Hiding hidden files".into()
+                    },
+                ));
+                self.handle_action(KeyAction::Refresh);
             }
 
             KeyAction::ToggleDetails => {

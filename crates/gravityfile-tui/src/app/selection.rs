@@ -114,6 +114,42 @@ impl App {
     /// Looks each directory's children up once rather than searching the tree
     /// for every mark: with a whole directory marked, a search per mark is
     /// quadratic in its size, on every frame.
+    /// The entries of the directory being viewed, as paths.
+    pub(super) fn entries_here(&self) -> Vec<PathBuf> {
+        self.get_view_root_node()
+            .map(|(node, path)| {
+                node.children
+                    .iter()
+                    .map(|child| path.join(child.file_name()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Mark every entry in the directory being viewed.
+    pub(super) fn select_all(&mut self) {
+        if self.view != View::Explorer {
+            return;
+        }
+        let entries = self.entries_here();
+        let count = entries.len();
+        self.marked.extend(entries);
+        self.operation_message = Some((true, format!("Marked {count} entries")));
+    }
+
+    /// Mark the unmarked entries in the directory being viewed and unmark
+    /// the marked ones.
+    pub(super) fn invert_selection(&mut self) {
+        if self.view != View::Explorer {
+            return;
+        }
+        for entry in self.entries_here() {
+            if !self.marked.remove(&entry) {
+                self.marked.insert(entry);
+            }
+        }
+    }
+
     pub(super) fn marked_total_size(&self) -> u64 {
         let Some(tree) = &self.tree else {
             return 0;

@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod app;
+mod clipboard;
 mod config;
 mod event;
 mod event_source;
