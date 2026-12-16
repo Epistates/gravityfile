@@ -1,5 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Where cargo builds: a target-dir from cargo config or CARGO_TARGET_DIR moves it.
+target_dir := `cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'`
 msrv := `sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml | head -1`
 
 default:
@@ -76,7 +78,7 @@ publish-check:
 
 # Unix PTY smoke test of terminal setup and restoration
 smoke: release
-    python3 scripts/terminal-smoke.py target/release/grav
+    python3 scripts/terminal-smoke.py "{{target_dir}}/release/grav"
 
 # Everything CI runs, locally. Needs ncdu and jq (ncdu-interop), cargo-about
 # (notices), cargo-llvm-cov, cargo-semver-checks, cargo-deny and cargo-machete.
@@ -84,4 +86,4 @@ ci: lint test doc msrv supply-chain publish-check semver coverage fuzz-build scr
 
 # Check ncdu dump compatibility against ncdu itself (needs ncdu and jq)
 ncdu-interop: build
-    scripts/ncdu-interop.sh target/debug/grav
+    scripts/ncdu-interop.sh "{{target_dir}}/debug/grav"
