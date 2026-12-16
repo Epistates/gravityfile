@@ -2131,16 +2131,14 @@ async fn bang_runs_a_command_here_with_the_selection_filled_in() {
     assert_eq!(harness.app.mode, AppMode::Normal);
     let run = harness.app.last_shell.clone().expect("a command to run");
     let file = harness.path("copy-a.bin");
-    assert_eq!(
-        run.line.as_deref(),
-        Some(
-            format!(
-                "wc -c {}",
-                shlex::try_quote(file.to_str().unwrap()).unwrap()
-            )
-            .as_str()
-        )
-    );
+    let text = file.to_str().unwrap();
+    // `cmd` on Windows takes a double-quoted path, a POSIX shell a shell-quoted one.
+    let quoted = if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        shlex::try_quote(text).unwrap().into_owned()
+    };
+    assert_eq!(run.line, Some(format!("wc -c {quoted}")));
     assert_eq!(run.dir, harness.root());
     assert!(
         run.env
