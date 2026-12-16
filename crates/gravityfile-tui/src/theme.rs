@@ -428,7 +428,8 @@ fn colorfgbg_is_light(value: &str) -> Option<bool> {
 }
 
 /// Parse an OSC 11 reply's colour, `rgb:RRRR/GGGG/BBBB` with one to four
-/// hex digits per channel.
+/// hex digits per channel. Only Unix terminals are asked.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_osc_color(spec: &str) -> Option<Color> {
     let channels = spec.strip_prefix("rgb:")?;
     let mut parts = channels.split('/');
