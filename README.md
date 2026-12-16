@@ -115,14 +115,47 @@ Completions: `grav completions <bash|zsh|fish|elvish|powershell>`.
 | `v` | Switch between tree and Miller columns |
 | `Tab` | Switch explorer, duplicates, age, errors and treemap views |
 | `Space` / `V` | Mark item / range selection |
+| `Ctrl-a` / `*` | Mark everything here / invert the marks |
 | `y` / `x` / `p` | Copy / cut / paste |
+| `c` | Copy the path, directory, name or relative path to the clipboard |
 | `d` / `D` | Delete through Trash |
+| `O` | Open in the default app |
+| `!` | Run a shell command here |
+| `.` | Show or hide dotfiles |
 | `Ctrl-z` | Undo |
 | `/` / `:` | Search / command palette |
+| `Ctrl-g` | Go to a typed path |
 | `P` | Cycle preview mode |
+| `t` | Choose a theme |
 | `?` / `q` | Help / quit |
 
 `?` lists every binding in effect, including your own.
+
+The command palette (`:`) lists the commands that match what you type, with
+what each one does; `Tab` completes the name. In the go-to prompt (`Ctrl-g`)
+and after `:cd`, `Tab` completes directory names and lists the choices when
+there is more than one.
+
+The mouse works everywhere: click a row to select it, double-click to open
+it, and Ctrl-click or Alt-click to mark it. Right-click a row for what can be
+done to it (open, reveal in Finder or Explorer, copy its path, rename, delete)
+or the list's empty space for what can be done here. The wheel scrolls
+whatever is under the pointer, scrollbars drag, and the view tabs, directory
+tabs (middle-click closes one), path segments in the title bar and key hints
+in the status bar are all buttons.
+
+`c` copies to the system clipboard (`pbcopy`, `wl-copy`, `xclip`, `xsel` or
+`clip.exe`), or through the terminal with OSC 52 over SSH, so copying works
+from a remote machine too. With items marked it copies all of them, one per
+line.
+
+`!` runs a command in your `$SHELL` from the directory you are looking at,
+then waits for Enter so you can read its output. `%s` is replaced by the
+marked items (or the selection), `%f` by the selected file and `%d` by the
+directory, each quoted for the shell; `%%` is a literal `%`. The same values
+are in `GRAV_SELECTION`, `GRAV_FILE` and `GRAV_DIR`. An empty command opens an
+interactive shell; `exit` comes back. `Up` and `Down` recall earlier
+commands. The view rescans the directory when you return.
 
 Search (`/`) is fuzzy by default, with fzf syntax (`^start`, `end$`, `!not`,
 `'exact`). Filters narrow it: `size>100mb`, `size<=1kb`, `age>30d`, `age<1w`,
@@ -164,12 +197,13 @@ Actions:
 - Navigation: `move_down`, `move_up`, `move_left`, `move_right`, `top`,
   `bottom`, `page_up`, `page_down`, `enter`, `back`, `toggle_expand`, `go_to`,
   `search`
-- Selection: `toggle_mark`, `visual`, `clear_marks`
+- Selection: `toggle_mark`, `visual`, `clear_marks`, `select_all`,
+  `invert_selection`
 - Files: `yank`, `cut`, `paste`, `delete`, `rename`, `create_file`,
-  `create_directory`, `take`, `undo`
+  `create_directory`, `take`, `undo`, `copy_path`, `open_default`, `shell`
 - View: `next_view`, `prev_view`, `toggle_layout`, `toggle_size_mode`,
-  `toggle_details`, `cycle_preview`, `preview_down`, `preview_up`, `sort`,
-  `reverse_sort`, `refresh`, `toggle_theme`
+  `toggle_details`, `toggle_hidden`, `cycle_preview`, `preview_down`,
+  `preview_up`, `sort`, `reverse_sort`, `refresh`, `toggle_theme`
 - Tabs: `new_tab`, `close_tab`, `next_tab`, `prev_tab`, `tab_1` to `tab_9`
 - Bookmarks: `set_bookmark`, `jump_to_bookmark`, `bookmarks`
 - General: `command`, `settings`, `help`, `cancel`, `quit`, `force_quit`
@@ -177,14 +211,38 @@ Actions:
 Bulk rename and the text editor use `VISUAL` or `EDITOR`; GUI editors must wait
 for the file to close (for example `code --wait`).
 
-Themes: `gestalt` (the default), `latte` for light terminals, `nord`,
-`dracula`, and `ansi`, which uses the terminal's own 16 colours and is chosen
-automatically where 24-bit colour is unavailable. `t` cycles through them;
-set one with `theme = "nord"` in `settings.toml` or from the settings screen
-(`,`).
-
 Settings and plugins live in `~/.config/gravityfile` (`%AppData%\gravityfile` on
 Windows), or under `$GRAVITYFILE_HOME/config` when that variable is set.
+
+### Themes
+
+`t` opens the theme picker, which previews each theme as you move through
+it; `Enter` keeps one and `Esc` puts the old one back. The choice is saved to
+`settings.toml` (`theme = "nord"`), and `:theme NAME` sets one directly.
+
+The default, `auto`, asks the terminal for its background colour and picks
+`gestalt` (dark) or `latte` (light) to suit it. The built-in themes are
+`gestalt`, `macchiato`, `frappe`, `latte`, `tokyonight`, `tokyonight-day`,
+`gruvbox`, `gruvbox-light`, `rose-pine`, `rose-pine-dawn`, `kanagawa`,
+`everforest`, `solarized`, `solarized-light`, `onedark`, `nord`, `dracula`,
+and `ansi`, which uses the terminal's own 16 colours and is chosen
+automatically where 24-bit colour is unavailable. Every built-in theme keeps
+body text at 4.5:1 contrast or better against its background.
+
+Your own themes go in `themes/NAME.toml` in the config directory. A theme
+starts from another (`extends`, `gestalt` unless given) and replaces the
+colours you name, as `#rrggbb` or a colour name:
+
+```toml
+extends = "nord"
+background = "#1d2129"
+accent = "#ffb86c"
+```
+
+The colours are `background`, `text`, `subtle`, `muted`, `surface`, `border`,
+`accent`, `accent2`, `success`, `warning`, `error`, `info`, and `ink` and
+`ink_alt` for text on coloured fills (whichever reads better is used). A
+theme file with the name of a built-in theme replaces it.
 
 ### Snapshots
 

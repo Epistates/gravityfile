@@ -44,10 +44,12 @@ async fn rebound_keys_take_effect_and_the_delete_dialog_keeps_its_own() {
     harness.select("copy-a.bin").await;
     harness.press("<c-n>").await;
     assert_eq!(harness.selected(), Some(harness.path("copy-b.bin")));
-    // With y unbound, copying has no key, so the footer stops offering it.
+    // With y unbound, copying has no key, so the status bar stops offering
+    // it (copying the path keeps its own key).
     let screen = harness.screen();
+    let status = screen.lines().last().unwrap().replace("copy path", "");
     assert!(
-        !screen.contains("Copy") && screen.contains("Cut"),
+        !status.contains("copy") && status.contains(" cut"),
         "{screen}"
     );
     // y is unbound in the explorer but still confirms a delete.
@@ -124,7 +126,7 @@ async fn a_snapshot_is_browsed_read_only_without_touching_the_filesystem() {
     assert_eq!(harness.app.nav.view_root, harness.root(), "stays inside");
     assert!(harness.app.error.is_none(), "{:?}", harness.app.error);
     harness.press("b").await;
-    assert!(harness.screen().contains(" apparent in "));
+    assert!(harness.screen().contains(" apparent · "));
 
     // Nothing that would change files or rescan runs.
     let refused = |harness: &Harness| {
@@ -748,11 +750,11 @@ async fn the_whole_help_can_be_scrolled_into_view() {
         "{}",
         harness.screen()
     );
-    let (last_command, _) = *crate::event::get_command_help().last().unwrap();
-    assert!(!harness.screen().contains(last_command));
+    let (last_command, _) = crate::event::get_command_help().pop().unwrap();
+    assert!(!harness.screen().contains(&last_command));
     harness.press("G").await;
     assert!(
-        harness.screen().contains(last_command),
+        harness.screen().contains(&last_command),
         "{}",
         harness.screen()
     );
@@ -1523,14 +1525,24 @@ async fn clicks_after_scrolling_select_the_row_under_the_pointer() {
 }
 
 #[tokio::test]
-async fn right_clicking_marks_the_row_under_the_pointer_after_scrolling() {
-    let mut harness = Harness::scanned_sized(100, 10).await;
+async fn right_clicking_opens_a_menu_for_the_row_under_the_pointer_after_scrolling() {
+    let mut harness = Harness::scanned_sized(100, 12).await;
     let row = harness.row_of("copy-a.bin");
     // Scrolling moves the selection three rows and the view with it.
     harness.scroll_down(10, row).await;
     harness.scroll_down(10, row).await;
     let row = harness.row_of("copy-b.bin");
     harness.right_click(10, row).await;
+    assert_eq!(harness.selected(), Some(harness.path("copy-b.bin")));
+    assert_eq!(harness.app.mode, AppMode::Menu);
+    let screen = harness.screen();
+    assert!(
+        screen.contains("Copy path…") && screen.contains("Mark"),
+        "{screen}"
+    );
+    // Its items act on that row: space marks it, as it does in the list.
+    harness.press("<space>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
     assert!(harness.app.marked.contains(&harness.path("copy-b.bin")));
     assert_eq!(harness.app.marked.len(), 1);
 }
@@ -1550,27 +1562,49 @@ async fn clicks_outside_the_list_rows_do_nothing() {
         let selected = harness.selected();
         // Beside the list: the details panel, or Miller's preview column.
         harness.right_click(WIDTH - 2, row).await;
-        assert!(harness.app.marked.is_empty(), "{miller} right click aside");
+        assert_eq!(
+            harness.app.mode,
+            AppMode::Normal,
+            "{miller} right click aside"
+        );
         harness.click(WIDTH - 2, row + 1).await;
         assert_eq!(harness.selected(), selected, "{miller} click aside");
-        // The border under the list and the footer below it.
+        // The border under the list and the status bar below it. The
+        // list's own border may offer what can be done here, but never
+        // anything for a row.
         let rows = harness.app.list_rows.get();
         let inside = rows.x + 2;
-        for y in [rows.bottom(), 29] {
-            harness.click(inside, y).await;
-            harness.click(inside, y).await;
-            harness.right_click(inside, y).await;
+        // Key hints on the status bar are buttons, so aim between them.
+        let blank = (0..WIDTH)
+            .rev()
+            .find(|&x| harness.app.hits.at(x, 29).is_none())
+            .expect("a blank cell on the status bar");
+        for (x, y) in [(inside, rows.bottom()), (blank, 29)] {
+            harness.click(x, y).await;
+            harness.click(x, y).await;
+            harness.right_click(x, y).await;
+            let menu = harness.app.menu.as_ref().map(|menu| menu.title.clone());
+            assert!(
+                menu.as_deref().is_none_or(|title| title == "Here"),
+                "{miller} row {y}: {menu:?}"
+            );
+            harness.press("<esc>").await;
             assert_eq!(harness.selected(), selected, "{miller} row {y}");
             assert_eq!(harness.app.nav.view_root, harness.root(), "{miller} {y}");
             assert!(harness.app.marked.is_empty(), "{miller} {y}");
         }
         // A row inside the list still works.
         harness.right_click(inside, row).await;
+        assert_eq!(harness.app.mode, AppMode::Menu, "{miller}");
+        harness.press("<space>").await;
         assert_eq!(harness.app.marked.len(), 1, "{miller}");
-        // The parent column beside Miller's list is not the list either.
+        // The parent column beside Miller's list is not the list either: a
+        // right click there neither moves nor offers anything.
         if miller {
             harness.app.marked.clear();
             harness.right_click(rows.x - 2, row).await;
+            assert_eq!(harness.app.mode, AppMode::Normal);
+            assert_eq!(harness.app.nav.view_root, harness.root());
             assert!(harness.app.marked.is_empty());
         }
     }
@@ -1608,7 +1642,7 @@ async fn b_switches_between_disk_usage_and_apparent_sizes_without_rescanning() {
     harness.press("b").await;
     assert_eq!(size_on_screen(&harness, "small.txt"), "10 B");
     assert!(
-        harness.screen().contains(" apparent in "),
+        harness.screen().contains(" apparent · "),
         "{}",
         harness.screen()
     );
@@ -1956,4 +1990,369 @@ async fn an_operation_during_a_scan_leaves_the_scan_running() {
     assert!(!harness.path("copy-b.bin").exists());
     assert!(!harness.tree_shows("copy-b.bin"), "{}", harness.screen());
     assert!(harness.screen().contains("copy-a.bin"));
+}
+
+// --- Themes ------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_theme_picker_previews_each_theme_and_esc_puts_the_old_one_back() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    let before = harness.app.theme.name.clone();
+    harness.press("t").await;
+    assert_eq!(harness.app.mode, AppMode::ThemePicker);
+    assert!(harness.screen().contains("Theme"), "{}", harness.screen());
+    harness.press("j").await;
+    let previewed = harness.app.theme.name.clone();
+    assert_ne!(previewed, before);
+    assert!(harness.screen().contains(&previewed));
+    harness.press("<Esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, before);
+    assert_eq!(harness.app.user_settings.theme, before);
+}
+
+#[tokio::test]
+async fn choosing_a_theme_keeps_it_in_the_settings() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    harness.press("tG<Enter>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, "ansi");
+    assert_eq!(harness.app.user_settings.theme, "ansi");
+    harness.press(":").await;
+    harness.type_text("theme nord").await;
+    harness.press("<Enter>").await;
+    assert_eq!(harness.app.theme.name, "nord");
+    assert_eq!(harness.app.user_settings.theme, "nord");
+}
+
+#[tokio::test]
+async fn clicking_a_theme_previews_it_and_clicking_outside_undoes_it() {
+    let mut harness = Harness::scanned_sized(120, 30).await;
+    let before = harness.app.theme.name.clone();
+    harness.press("t").await;
+    let (column, row) = harness.position_of("dracula");
+    harness.click(column, row).await;
+    assert_eq!(harness.app.theme.name, "dracula");
+    harness.click(2, 20).await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.theme.name, before);
+}
+
+// --- Copying paths --------------------------------------------------------
+
+#[tokio::test]
+async fn c_copies_the_selected_path_and_its_parts() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("c").await;
+    assert_eq!(harness.app.mode, AppMode::Menu);
+    assert!(
+        harness.screen().contains("Relative path"),
+        "{}",
+        harness.screen()
+    );
+    harness.press("c").await;
+    let path = harness.path("copy-a.bin").display().to_string();
+    assert_eq!(harness.app.last_copied.as_deref(), Some(path.as_str()));
+    // Tests never reach the system clipboard, so it goes through the
+    // terminal, which is what happens over SSH.
+    assert_eq!(
+        harness.app.pending_osc52.as_deref(),
+        Some(crate::clipboard::osc52(&path).as_str())
+    );
+    assert!(
+        harness.screen().contains("Copied path"),
+        "{}",
+        harness.screen()
+    );
+
+    for (key, expected) in [
+        ("f", "copy-a.bin".to_string()),
+        ("n", "copy-a".to_string()),
+        ("d", harness.root().display().to_string()),
+        ("r", "copy-a.bin".to_string()),
+    ] {
+        harness.press(&format!("c{key}")).await;
+        assert_eq!(
+            harness.app.last_copied.as_deref(),
+            Some(expected.as_str()),
+            "{key}"
+        );
+    }
+    // Esc leaves without copying anything.
+    harness.app.last_copied = None;
+    harness.press("c<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert_eq!(harness.app.last_copied, None);
+}
+
+#[tokio::test]
+async fn copying_with_marks_copies_every_marked_path_one_per_line() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("<space>").await;
+    harness.select("copy-b.bin").await;
+    harness.press("<space>").await;
+    harness.press("cf").await;
+    let copied = harness.app.last_copied.clone().unwrap();
+    let mut names: Vec<&str> = copied.lines().collect();
+    names.sort_unstable();
+    assert_eq!(names, ["copy-a.bin", "copy-b.bin"]);
+}
+
+#[tokio::test]
+async fn the_context_menu_copies_a_path_from_a_row_in_a_subdirectory() {
+    let mut harness = Harness::scanned().await;
+    harness.select("src").await;
+    harness.press("<enter>").await;
+    let row = harness.row_of("modified.rs");
+    harness.right_click(10, row).await;
+    // Copy path… opens the copy menu, and r copies relative to the scan.
+    harness.press("cr").await;
+    let expected = std::path::Path::new("src").join("modified.rs");
+    assert_eq!(
+        harness.app.last_copied.as_deref(),
+        Some(expected.to_str().unwrap())
+    );
+    assert_eq!(harness.app.mode, AppMode::Normal);
+}
+
+// --- Running commands -----------------------------------------------------
+
+#[tokio::test]
+async fn bang_runs_a_command_here_with_the_selection_filled_in() {
+    let mut harness = Harness::scanned().await;
+    harness.select("copy-a.bin").await;
+    harness.press("!").await;
+    assert_eq!(harness.app.mode, AppMode::ShellPrompt);
+    assert!(harness.screen().contains("! "), "{}", harness.screen());
+    harness.type_text("wc -c %f").await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    let run = harness.app.last_shell.clone().expect("a command to run");
+    let file = harness.path("copy-a.bin");
+    let text = file.to_str().unwrap();
+    // `cmd` on Windows takes a double-quoted path, a POSIX shell a shell-quoted one.
+    let quoted = if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        shlex::try_quote(text).unwrap().into_owned()
+    };
+    assert_eq!(run.line, Some(format!("wc -c {quoted}")));
+    assert_eq!(run.dir, harness.root());
+    assert!(
+        run.env
+            .iter()
+            .any(|(name, value)| *name == "GRAV_FILE" && std::path::Path::new(value) == file)
+    );
+    // The app suspends for it, waits for Enter, and reads the directory again.
+    assert!(harness.app.pending_suspend_command.take().is_some());
+    assert!(harness.app.pending_suspend_wait);
+    assert_eq!(
+        harness.app.refresh_after_suspend.as_deref(),
+        Some(harness.root())
+    );
+}
+
+#[tokio::test]
+async fn an_empty_command_opens_a_shell_and_esc_runs_nothing() {
+    let mut harness = Harness::scanned().await;
+    harness.press("!<esc>").await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+    assert!(harness.app.pending_suspend_command.is_none());
+
+    harness.press("!<enter>").await;
+    let run = harness.app.last_shell.clone().expect("a shell to run");
+    assert_eq!(run.line, None);
+    assert!(harness.app.pending_suspend_command.take().is_some());
+    // An interactive shell has its own prompt; there is nothing to wait for.
+    assert!(!harness.app.pending_suspend_wait);
+}
+
+// --- The mouse ------------------------------------------------------------
+
+#[tokio::test]
+async fn clicking_a_view_tab_shows_that_view() {
+    use super::state::View;
+    use crate::ui::hit::Target;
+    let mut harness = Harness::scanned().await;
+    let tab = harness
+        .app
+        .hits
+        .area_of(&Target::ViewTab(View::Errors))
+        .expect("an errors tab");
+    harness.click(tab.x + 1, tab.y).await;
+    assert_eq!(harness.app.view, View::Errors);
+    let tab = harness
+        .app
+        .hits
+        .area_of(&Target::ViewTab(View::Explorer))
+        .unwrap();
+    harness.click(tab.x + 1, tab.y).await;
+    assert_eq!(harness.app.view, View::Explorer);
+}
+
+#[tokio::test]
+async fn clicking_a_path_segment_goes_up_and_selects_where_you_were() {
+    let mut harness = Harness::scanned().await;
+    harness.select("src").await;
+    harness.press("<enter>").await;
+    harness.select("nested").await;
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, harness.path("src/nested"));
+    let (x, y) = harness.position_of("› src");
+    harness.click(x + 2, y).await;
+    assert_eq!(harness.app.nav.view_root, harness.path("src"));
+    assert_eq!(harness.selected(), Some(harness.path("src/nested")));
+}
+
+#[tokio::test]
+async fn clicking_a_key_hint_presses_its_key() {
+    let mut harness = Harness::scanned().await;
+    let (x, y) = harness.position_of("? help");
+    assert_eq!(y, 29, "hints are on the status bar");
+    harness.click(x, y).await;
+    assert_eq!(harness.app.mode, AppMode::Help);
+    // A click anywhere closes help again.
+    harness.click(50, 10).await;
+    assert_eq!(harness.app.mode, AppMode::Normal);
+}
+
+#[tokio::test]
+async fn the_wheel_moves_through_the_list_under_the_pointer() {
+    let mut harness = Harness::scanned().await;
+    harness.press("g").await;
+    let first = harness.app.nav.tree_state.selected;
+    let row = harness.row_of("copy-a.bin");
+    harness.scroll_down(10, row).await;
+    assert_eq!(harness.app.nav.tree_state.selected, first + 3);
+    harness.scroll_up(10, row).await;
+    assert_eq!(harness.app.nav.tree_state.selected, first);
+    // Over the status bar the wheel does nothing.
+    harness.scroll_down(10, 29).await;
+    assert_eq!(harness.app.nav.tree_state.selected, first);
+}
+
+#[tokio::test]
+async fn clicking_the_scrollbar_jumps_through_a_long_list() {
+    use crate::ui::hit::{Pane, Target};
+    let mut harness = Harness::scanned_sized(100, 10).await;
+    let (track, _) = harness
+        .app
+        .hits
+        .hit_where(|target| {
+            matches!(
+                target,
+                Target::Scrollbar {
+                    pane: Pane::Tree,
+                    ..
+                }
+            )
+        })
+        .expect("a scrollbar beside a list longer than the pane");
+    harness.click(track.x, track.bottom() - 1).await;
+    assert_eq!(
+        harness.app.nav.tree_state.selected,
+        harness.app.cached_tree_len - 1,
+        "the bottom of the track is the end of the list"
+    );
+    harness.click(track.x, track.y).await;
+    assert_eq!(harness.app.nav.tree_state.selected, 0);
+}
+
+// --- Selecting ------------------------------------------------------------
+
+#[tokio::test]
+async fn ctrl_a_marks_everything_here_and_star_inverts() {
+    let mut harness = Harness::scanned().await;
+    let here = harness.app.entries_here();
+    assert!(here.len() > 2);
+    harness.press("<c-a>").await;
+    assert_eq!(harness.app.marked.len(), here.len());
+    harness.select("copy-a.bin").await;
+    harness.press("<space>*").await;
+    assert_eq!(
+        harness.app.marked.iter().collect::<Vec<_>>(),
+        [&harness.path("copy-a.bin")]
+    );
+}
+
+#[tokio::test]
+async fn dot_shows_and_hides_dotfiles_and_remembers_it() {
+    let mut harness = Harness::scanned().await;
+    std::fs::write(harness.path(".hidden-file"), b"secret").unwrap();
+    harness.press("R").await;
+    assert!(!harness.tree_shows(".hidden-file"));
+    harness.press(".").await;
+    assert!(harness.app.user_settings.show_hidden);
+    assert!(harness.tree_shows(".hidden-file"), "{}", harness.screen());
+    harness.press(".").await;
+    assert!(!harness.app.user_settings.show_hidden);
+    assert!(!harness.tree_shows(".hidden-file"), "{}", harness.screen());
+}
+
+// --- Completing what is typed -------------------------------------------
+
+#[tokio::test]
+async fn tab_completes_directories_in_the_go_to_prompt() {
+    let mut harness = Harness::scanned().await;
+    for name in ["alpha-one", "alpha-two"] {
+        std::fs::create_dir(harness.path(name)).unwrap();
+    }
+    harness.press("<c-g><c-u>").await;
+    harness.type_text("sr").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.input_state.as_ref().unwrap().buffer(), "src/");
+    harness.press("<tab>").await;
+    assert_eq!(
+        harness.app.input_state.as_ref().unwrap().buffer(),
+        "src/nested/"
+    );
+
+    // Several: what they share, and the choices beneath.
+    harness.press("<c-u>").await;
+    harness.type_text("al").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.input_state.as_ref().unwrap().buffer(), "alpha-");
+    let screen = harness.screen();
+    assert!(
+        screen.contains("alpha-one/") && screen.contains("alpha-two/"),
+        "{screen}"
+    );
+    // Typing on puts the choices away, and Enter goes there.
+    harness.type_text("t").await;
+    assert!(!harness.screen().contains("alpha-one/"));
+    harness.press("<tab><enter>").await;
+    assert_eq!(harness.app.nav.view_root, harness.path("alpha-two"));
+}
+
+#[tokio::test]
+async fn the_command_palette_suggests_commands_and_completes_them() {
+    let mut harness = Harness::scanned().await;
+    harness.press(":").await;
+    assert!(
+        harness.screen().contains("Commands"),
+        "{}",
+        harness.screen()
+    );
+    harness.type_text("the").await;
+    let screen = harness.screen();
+    assert!(
+        screen.contains("theme") && screen.contains("Choose a theme"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Show duplicate files"), "{screen}");
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.command_input.buffer(), "theme ");
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.mode, AppMode::ThemePicker);
+    harness.press("<esc>").await;
+
+    // After cd, Tab completes a directory.
+    harness.press(":").await;
+    harness.type_text("cd sr").await;
+    harness.press("<tab>").await;
+    assert_eq!(harness.app.command_input.buffer(), "cd src/");
+    harness.press("<enter>").await;
+    assert_eq!(harness.app.nav.view_root, harness.path("src"));
 }

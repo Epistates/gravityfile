@@ -111,6 +111,16 @@ pub(crate) fn nth_child(node: &FileNode, index: usize) -> Option<&FileNode> {
 
 /// How many tiles are drawn, in treemap order, when `node` fills `area`.
 /// Navigation is limited to these so the selection is always on screen.
+/// Where each child's tile is drawn in `area`, in treemap order, so tile `i`
+/// is selection index `i`.
+pub(crate) fn tile_rects(node: &FileNode, area: Rect) -> Vec<Rect> {
+    layout(node, area)
+        .tiles
+        .into_iter()
+        .map(|(_, rect)| rect)
+        .collect()
+}
+
 pub(crate) fn drawn_count(node: &FileNode, area: Rect) -> usize {
     layout(node, area).tiles.len()
 }

@@ -248,6 +248,10 @@ impl Harness {
         self.mouse(MouseEventKind::ScrollDown, column, row).await;
     }
 
+    pub async fn scroll_up(&mut self, column: u16, row: u16) {
+        self.mouse(MouseEventKind::ScrollUp, column, row).await;
+    }
+
     async fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
         self.event(Event::Mouse(MouseEvent {
             kind,
@@ -319,6 +323,18 @@ impl Harness {
             .join("\n")
     }
 
+    /// The screen column and row where `needle` first appears.
+    pub fn position_of(&self, needle: &str) -> (u16, u16) {
+        let screen = self.screen();
+        for (row, line) in screen.lines().enumerate() {
+            if let Some(index) = line.find(needle) {
+                let column = unicode_width::UnicodeWidthStr::width(&line[..index]);
+                return (column as u16, row as u16);
+            }
+        }
+        panic!("{needle:?} is not on screen:\n{screen}");
+    }
+
     /// The selected entry's path.
     pub fn selected(&self) -> Option<PathBuf> {
         self.app.get_selected_path()
@@ -340,13 +356,21 @@ impl Harness {
         panic!("{name:?} cannot be selected:\n{}", self.screen());
     }
 
-    /// The row on screen whose text contains `needle`.
+    /// The row whose text contains `needle`: within the explorer's list
+    /// when one is drawn (titles and previews elsewhere name entries too),
+    /// else anywhere on screen.
     pub fn row_of(&self, needle: &str) -> u16 {
-        self.screen()
-            .lines()
-            .position(|line| line.contains(needle))
+        let buffer = self.terminal.backend().buffer();
+        let list = self.app.list_rows.get();
+        let area = if list.is_empty() { buffer.area } else { list };
+        (area.top()..area.bottom())
+            .find(|&y| {
+                let line: String = (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                line.contains(needle)
+            })
             .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{}", self.screen()))
-            as u16
     }
 }
 

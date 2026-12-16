@@ -1,20 +1,29 @@
 //! UI components and widgets.
 
+pub mod chrome;
 mod help;
+pub mod hit;
+pub mod menu;
 mod miller;
 pub mod modals;
 mod size_bar;
+pub mod suggest;
+mod theme_picker;
 mod tree;
 mod treemap;
 
 pub use help::HelpOverlay;
 pub use miller::{MillerColumns, MillerState};
 pub use size_bar::CompactSizeBar;
+pub use theme_picker::ThemePickerView;
 pub use tree::{TreeState, TreeView, VisibleNodeKind};
 #[cfg(test)]
 pub(crate) use treemap::TreemapRect;
 pub use treemap::{TreemapState, TreemapView};
-pub(crate) use treemap::{drawn_count as treemap_drawn_count, nth_child as treemap_nth_child};
+pub(crate) use treemap::{
+    drawn_count as treemap_drawn_count, nth_child as treemap_nth_child,
+    tile_rects as treemap_tile_rects,
+};
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use unicode_segmentation::UnicodeSegmentation;

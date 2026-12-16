@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod app;
+mod clipboard;
 mod config;
 mod event;
 mod event_source;
@@ -149,34 +150,37 @@ pub fn run_with_config(path: std::path::PathBuf, config: TuiConfig) -> AppResult
     let mut session = terminal_session::TerminalSession::new();
     let terminal = terminal_session::init_terminal()?;
 
-    // Detect the terminal's graphics protocol and font size.
+    // Ask the terminal for its graphics protocol, font size and background
+    // colour (for the `auto` theme).
     //
     // This writes control sequences and reads the reply, so it has to happen
     // after raw mode is enabled and before the event loop takes ownership of
     // stdin. Unix probing reads synchronously with a 250 ms deadline (2 s over
     // SSH) and an 8 KiB reply budget; no reader survives a timeout. Other platforms use
-    // half-block previews without a stdio query. `image_previews` opts out.
+    // half-block previews without a stdio query. `image_previews` opts out of
+    // the graphics part; with a named theme as well, nothing is asked.
     //
-    // Failed detection is not an error: image files simply fall back to the
-    // ordinary binary preview.
+    // Failed detection is not an error: image files fall back to the ordinary
+    // binary preview, and `auto` to the dark theme.
     // Inside the runtime, so the app can start background work as it is built.
     let app = {
         let _runtime = rt.enter();
         App::with_config(path, config)
     };
-    let image_picker = if app.image_previews_enabled() {
-        match graphics_query::query_picker() {
-            Ok(picker) => Some(picker),
-            Err(error) => {
-                tracing::debug!("Terminal graphics detection failed: {error}");
-                None
-            }
-        }
+    let graphics = app.image_previews_enabled();
+    let report = if graphics || app.wants_terminal_background() {
+        graphics_query::query_terminal(graphics).unwrap_or_else(|error| {
+            tracing::debug!("Terminal query failed: {error}");
+            graphics_query::TerminalReport::default()
+        })
     } else {
-        None
+        graphics_query::TerminalReport::default()
     };
+    theme::set_terminal_background(report.background);
+    let app = app
+        .with_image_picker(report.picker)
+        .with_auto_theme_resolved();
 
-    let app = app.with_image_picker(image_picker);
     let result = rt.block_on(async { app.run_and_return_exit_data(terminal).await });
 
     // Discard all pending terminal output sitting in the kernel's PTY buffer.

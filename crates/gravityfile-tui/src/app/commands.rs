@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use super::App;
 use super::state::{AppMode, BookmarkListState, LayoutMode, SortMode, View};
-use crate::theme::Theme;
 
 /// Command input state, sharing Unicode editing with filename input.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +24,11 @@ impl CommandInput {
 
     pub fn buffer(&self) -> &str {
         self.input.buffer()
+    }
+
+    /// Replace the text, with the cursor at its end.
+    pub fn set_buffer(&mut self, value: &str) {
+        self.input.set_buffer(value);
     }
 
     /// UTF-8 byte offset at a grapheme boundary.
@@ -157,12 +161,14 @@ impl CommandAction {
 }
 
 /// Theme command variants.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ThemeCommand {
-    /// The palette with this name.
-    Named(&'static str),
-    /// The next palette.
+    /// The theme with this name, kept in the settings.
+    Named(String),
+    /// The next theme, for this session.
     Next,
+    /// Open the theme picker.
+    Pick,
 }
 
 /// Layout command variants.
@@ -189,6 +195,72 @@ pub enum SortCommand {
 }
 
 /// Parse and execute a command string.
+/// A command the palette suggests: its name, what it takes and what it does.
+#[derive(Debug)]
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+}
+
+const fn command(name: &'static str, args: &'static str, description: &'static str) -> CommandInfo {
+    CommandInfo {
+        name,
+        args,
+        description,
+    }
+}
+
+/// Every command by its main name, in the order the palette lists them.
+/// Each also has shorter aliases that [`parse_command`] accepts.
+pub const COMMANDS: &[CommandInfo] = &[
+    command("cd", "PATH", "Go to a directory; alone, the scan root"),
+    command("back", "", "Go back"),
+    command("root", "", "Go to the scan root"),
+    command("go", "KEY", "Jump to a bookmark"),
+    command(
+        "bookmark",
+        "KEY",
+        "Bookmark this directory; alone, list them",
+    ),
+    command("bookmarks", "", "List bookmarks"),
+    command("delmark", "KEY", "Remove a bookmark"),
+    command("explorer", "", "Show the explorer"),
+    command("duplicates", "", "Show duplicate files"),
+    command("age", "", "Show directories by age"),
+    command("errors", "", "Show what the scan could not read"),
+    command("treemap", "", "Show the treemap"),
+    command("layout", "tree|miller|toggle", "Switch the explorer layout"),
+    command(
+        "sort",
+        "size|name|date|count|reverse",
+        "Sort; add + or - for the order",
+    ),
+    command("details", "", "Show or hide the details panel"),
+    command(
+        "theme",
+        "NAME|next",
+        "Choose a theme; alone, open the picker",
+    ),
+    command("rescan", "", "Scan this directory again"),
+    command("analyze", "", "Look for duplicates and old files"),
+    command("yank", "", "Copy the marked items"),
+    command("cut", "", "Cut the marked items"),
+    command("paste", "", "Paste here"),
+    command("delete", "", "Delete the marked items"),
+    command("rename", "NAME", "Rename the selection"),
+    command("bulk-rename", "", "Rename the marked items in your editor"),
+    command("touch", "NAME", "Create a file"),
+    command("mkdir", "NAME", "Create a directory"),
+    command("take", "NAME", "Create a directory and go into it"),
+    command("extract", "[DEST]", "Extract the selected archive"),
+    command("compress", "NAME", "Archive the marked items"),
+    command("undo", "", "Undo the last change"),
+    command("clear", "", "Clear the marks"),
+    command("help", "", "Show every key"),
+    command("quit", "", "Quit"),
+];
+
 pub fn parse_command(cmd: &str) -> CommandAction {
     let argument = cmd
         .trim()
@@ -259,17 +331,23 @@ pub fn parse_command(cmd: &str) -> CommandAction {
         "details" | "info" | "i" => CommandAction::ToggleDetails,
 
         // Theme commands
-        "theme" | "t" => match parts.get(1) {
-            None | Some(&"next" | &"toggle") => CommandAction::SetTheme(ThemeCommand::Next),
+        "theme" | "t" | "themes" => match parts.get(1) {
+            None => CommandAction::SetTheme(ThemeCommand::Pick),
+            Some(&"next" | &"toggle") => CommandAction::SetTheme(ThemeCommand::Next),
+            Some(&name) if name == crate::theme::AUTO => {
+                CommandAction::SetTheme(ThemeCommand::Named(name.to_string()))
+            }
             Some(name) => match crate::theme::Palette::named(name) {
-                Some(palette) => CommandAction::SetTheme(ThemeCommand::Named(palette.name)),
-                None => CommandAction::Invalid(
-                    "Unknown theme; use gestalt, latte, nord, dracula or ansi (or dark, light)",
-                ),
+                Some(palette) => {
+                    CommandAction::SetTheme(ThemeCommand::Named(palette.name.into_owned()))
+                }
+                None => {
+                    CommandAction::Invalid("Unknown theme; :theme on its own lists every theme")
+                }
             },
         },
-        "dark" => CommandAction::SetTheme(ThemeCommand::Named("gestalt")),
-        "light" => CommandAction::SetTheme(ThemeCommand::Named("latte")),
+        "dark" => CommandAction::SetTheme(ThemeCommand::Named("gestalt".into())),
+        "light" => CommandAction::SetTheme(ThemeCommand::Named("latte".into())),
 
         // Layout commands
         "layout" | "view" => {
@@ -474,12 +552,9 @@ impl App {
                 self.show_details = !self.show_details;
             }
             CommandAction::SetTheme(theme_cmd) => match theme_cmd {
-                ThemeCommand::Named(name) => {
-                    if let Some(theme) = Theme::named(name) {
-                        self.theme = theme;
-                    }
-                }
+                ThemeCommand::Named(name) => self.choose_theme(&name),
                 ThemeCommand::Next => self.theme = self.theme.next(),
+                ThemeCommand::Pick => self.open_theme_picker(),
             },
             CommandAction::SetLayout(layout_cmd) => match layout_cmd {
                 LayoutCommand::Tree => {
@@ -639,8 +714,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn every_suggested_command_is_one_the_palette_runs() {
+        use super::*;
+        for command in COMMANDS {
+            if let CommandAction::Invalid(message) = parse_command(command.name) {
+                assert!(
+                    !message.starts_with("Unknown command"),
+                    ":{} is suggested but unknown",
+                    command.name
+                );
+            }
+        }
+        let mut names: Vec<_> = COMMANDS.iter().map(|command| command.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), COMMANDS.len(), "a command is listed twice");
+    }
+    #[test]
     fn invalid_commands_report_errors_instead_of_fallback_actions() {
         use super::*;
+
         for command in [
             "unknown",
             "theme blue",

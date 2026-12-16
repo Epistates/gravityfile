@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 18 themes: the Catppuccin flavours, Tokyo Night, Gruvbox, Rosé Pine,
+  Kanagawa, Everforest, Solarized, One Dark, Nord and Dracula, with light
+  variants, plus `ansi`. `t` opens a picker that previews each theme as you
+  move through it, and the choice is saved. Every built-in theme passes WCAG
+  contrast checks for its text.
+- The default theme, `auto`, asks the terminal for its background colour and
+  picks a dark or light theme to suit it.
+- Your own themes, as `themes/NAME.toml` in the config directory, starting from
+  any theme and replacing the colours you name.
+- Full mouse support: click to select, double-click to open, Ctrl-click or
+  Alt-click to mark, a context menu on right-click, the wheel scrolls whatever
+  is under the pointer, scrollbars you can drag, and clickable view tabs,
+  directory tabs (middle-click closes one), path segments and key hints.
+- `c` copies the selected path, its directory, its name with or without the
+  extension, or its path relative to the scan, for every marked item at once.
+  It uses the system clipboard, or OSC 52 through the terminal over SSH.
+- `!` runs a shell command in the directory you are looking at, with `%s`,
+  `%f` and `%d` for the selection, the file and the directory (also in
+  `GRAV_SELECTION`, `GRAV_FILE` and `GRAV_DIR`), then rescans it. An empty
+  command opens an interactive shell. Commands are remembered across sessions.
+- `O` opens the selection in its default app, and the context menu can reveal
+  it in Finder or Explorer.
+- `Ctrl-a` marks everything in the directory, `*` inverts the marks, and `.`
+  shows or hides dotfiles (saved like the other settings).
+- The title bar shows where you are as a clickable breadcrumb, with the free
+  space on that disk.
+- The command palette suggests the commands matching what you type, with what
+  each does, and `Tab` completes them. `Tab` completes directory names in the
+  go-to prompt and after `:cd`.
+
+### Changed
+
+- A new layout: a title bar with the path and totals, a row of view tabs, and a
+  status bar with the mode, messages and the keys that apply, in place of the
+  old header and footer. Panels have rounded borders, and the focused one is
+  highlighted.
+- `t` opens the theme picker instead of cycling through the themes, and
+  `:theme` on its own opens it too.
+- New installs start on the `auto` theme instead of `gestalt`. A theme you
+  chose before is kept.
+- Right-click opens a context menu for the row instead of marking it. Ctrl-click
+  or Alt-click marks.
+- Miller columns are titled with the directory each one lists, or the file
+  being previewed, instead of Parent, Current and Preview. The details panel
+  shows beside them only on terminals 180 columns or wider.
+- The mouse wheel scrolls the panel under the pointer, and does nothing over the
+  title, tab and status bars.
+
+### Fixed
+
+- The age view scrolls to keep the selected directory on screen.
+- Directory names in Miller columns line up with file names.
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed

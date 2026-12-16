@@ -4,14 +4,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Widget};
-use strum::IntoEnumIterator;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use gravityfile_core::units::format_age;
 
 use crate::app::App;
-use crate::event::KeyAction;
 use crate::ui::modals::{
     BookmarkListModal, BookmarkPrompt, BulkRenameConfirmModal, CommandPalette, ConflictModal,
     DeleteConfirmModal, DeleteSummary, DeletionProgressModal, InputModal, MarkedKind,
@@ -22,7 +20,7 @@ use crate::ui::{
     format_duration, format_relative_time, format_size,
 };
 
-use super::state::{AppMode, ClipboardMode, LayoutMode, View};
+use super::state::{AppMode, LayoutMode, View};
 
 /// Item in the duplicates list (either a group header or a file within a group).
 enum DuplicateListItem<'a> {
@@ -165,6 +163,7 @@ fn marked_fingerprint(
 
 impl Widget for &App {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.hits.clear();
         // Views that are not drawn this frame keep their current offsets.
         self.rendered_offsets
             .set((self.nav.tree_state.offset, self.nav.miller_state.offset));
@@ -174,39 +173,15 @@ impl Widget for &App {
             .fg(self.theme.foreground);
         buf.set_style(area, base_style);
 
-        // Determine if we need to show directory tabs
-        let show_dir_tabs = self.tab_manager.len() > 1;
-
-        // Layout: header, [dir_tabs], view_tabs, content, footer
-        let (header, dir_tabs_area, tabs_area, content, footer) = if show_dir_tabs {
-            let [header, dir_tabs, tabs_area, content, footer] = area.layout(&Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Fill(1),
-                Constraint::Length(1),
-            ]));
-            (header, Some(dir_tabs), tabs_area, content, footer)
-        } else {
-            let [header, tabs_area, content, footer] = area.layout(&Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Fill(1),
-                Constraint::Length(1),
-            ]));
-            (header, None, tabs_area, content, footer)
-        };
-
-        // Render header
-        self.render_header(header, buf);
-
-        // Render directory tabs (if multiple tabs open)
-        if let Some(dir_tabs) = dir_tabs_area {
-            self.render_dir_tabs(dir_tabs, buf);
-        }
-
-        // Render view tabs (Explorer, Duplicates, Age, Errors)
-        self.render_tabs(tabs_area, buf);
+        // Title bar, tab bar, the view, status bar.
+        let [header, tabs_area, content, footer] = area.layout(&Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ]));
+        self.render_title_bar(header, buf);
+        self.render_tab_bar(tabs_area, buf);
 
         // Render scan/analysis state as a non-modal banner above the active view.
         let content = self.render_activity_banner(content, buf);
@@ -220,178 +195,41 @@ impl Widget for &App {
             View::Treemap => self.render_treemap(content, buf),
         }
 
-        // Render footer
-        self.render_footer(footer, buf);
+        self.render_status_bar(footer, buf);
 
         // Render overlays
         self.render_overlays(area, footer, buf);
+        self.render_hover(buf);
     }
 }
 
 impl App {
-    fn render_header(&self, area: Rect, buf: &mut Buffer) {
-        let title = Span::styled(
-            " gravityfile ",
-            self.theme.title.add_modifier(Modifier::BOLD),
-        );
-
-        // Show background activity without blocking normal exploration.
-        let scanning_indicator = if self.scan_progress.is_some() {
-            if let Some(progress) = &self.scan_progress {
-                Span::styled(
-                    format!(
-                        " ⟳ scanning: {} items, {} ",
-                        progress.total_items(),
-                        format_size(progress.bytes_scanned)
-                    ),
-                    Style::default()
-                        .fg(self.theme.info)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(
-                    " ⟳ scanning... ",
-                    Style::default()
-                        .fg(self.theme.info)
-                        .add_modifier(Modifier::BOLD),
-                )
-            }
-        } else if self.analyzing {
-            Span::styled(
-                " ⟳ analyzing duplicates/age ",
-                Style::default()
-                    .fg(self.theme.info)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::raw("")
+    /// Light up the clickable thing under the pointer: a row gets the hover
+    /// background where nothing else is drawn, a tab, crumb or hint an
+    /// underline.
+    fn render_hover(&self, buf: &mut Buffer) {
+        let Some(area) = self.hover.get() else {
+            return;
         };
-
-        let stats = if let Some(tree) = &self.tree {
-            let suffix = if let Some(source) = &self.snapshot {
-                let name = source.file_name().unwrap_or(source.as_os_str());
-                format!(
-                    " (snapshot {}, read-only)",
-                    gravityfile_core::escape_filename(name)
-                )
-            } else if !self.has_full_scan && self.scan_progress.is_none() {
-                " (quick)".to_string()
-            } else if let Some(baseline) = self.history_baseline.as_ref().filter(|baseline| {
-                baseline.root == tree.root_path && baseline.apparent == tree.config.apparent_size
-            }) {
-                // Growth since the last recorded scan of this place.
-                let change = i128::from(tree.root.size) - i128::from(baseline.size);
-                let amount = format_size(u64::try_from(change.unsigned_abs()).unwrap_or(u64::MAX));
-                let sign = match change.signum() {
-                    1 => "+",
-                    -1 => "-",
-                    _ => "±",
+        let area = area.intersection(buf.area);
+        // Short one-line things (tabs, crumbs, hints) are underlined; rows
+        // and dialog items get a background.
+        let short = area.height == 1 && area.width < buf.area.width / 3;
+        let hover_bg = self.theme.hover_background().filter(|_| !short);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let Some(cell) = buf.cell_mut((x, y)) else {
+                    continue;
                 };
-                let since = jiff::Timestamp::try_from(baseline.at)
-                    .map(|at| {
-                        at.to_zoned_datetime(jiff::tz::TimeZone::system())
-                            .strftime("%Y-%m-%d")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
-                format!(", {sign}{amount} since {since}")
-            } else {
-                String::new()
-            };
-            let measure = if tree.config.apparent_size {
-                " apparent"
-            } else {
-                ""
-            };
-            format!(
-                " {}{measure} in {} files, {} dirs{} ",
-                format_size(tree.stats.total_size),
-                tree.stats.total_files,
-                tree.stats.total_dirs,
-                suffix
-            )
-        } else if self.scan_progress.is_some() {
-            " starting scan ".to_string()
-        } else {
-            String::new()
-        };
-
-        let stats_span = Span::styled(stats, self.theme.header);
-
-        // Show status message or selection info
-        let status = if let Some(pending) = &self.pending_reach {
-            Span::styled(
-                format!(
-                    " ⟳ opening {} (Esc to cancel) ",
-                    gravityfile_core::escape_filename(pending.dir.as_os_str())
-                ),
-                Style::default()
-                    .fg(self.theme.info)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if let Some((success, msg)) = &self.operation_message {
-            let color = if *success {
-                self.theme.success
-            } else {
-                self.theme.warning
-            };
-            Span::styled(format!(" {} ", msg), Style::default().fg(color))
-        } else if let Some((success, msg)) = &self.deletion_message {
-            let color = if *success {
-                self.theme.success
-            } else {
-                self.theme.warning
-            };
-            Span::styled(format!(" {} ", msg), Style::default().fg(color))
-        } else if !self.marked.is_empty() {
-            let total_size = self.marked_total_size();
-            Span::styled(
-                format!(
-                    " {} selected ({}) ",
-                    self.marked.len(),
-                    format_size(total_size)
-                ),
-                Style::default()
-                    .fg(self.theme.ink_on(self.theme.info))
-                    .bg(self.theme.info),
-            )
-        } else {
-            Span::raw("")
-        };
-
-        // Show clipboard status
-        let clipboard_status = if !self.clipboard.is_empty() {
-            let mode_str = match self.clipboard.mode {
-                ClipboardMode::Copy => "copied",
-                ClipboardMode::Cut => "cut",
-                ClipboardMode::Empty => "",
-            };
-            if !mode_str.is_empty() {
-                Span::styled(
-                    format!(" {} {} ", self.clipboard.paths.len(), mode_str),
-                    Style::default()
-                        .fg(self.theme.ink_on(self.theme.success))
-                        .bg(self.theme.success),
-                )
-            } else {
-                Span::raw("")
+                if hover_bg.is_none() {
+                    cell.modifier.insert(Modifier::UNDERLINED);
+                } else if let Some(bg) = hover_bg
+                    && matches!(cell.bg, ratatui::style::Color::Reset)
+                {
+                    cell.bg = bg;
+                }
             }
-        } else {
-            Span::raw("")
-        };
-
-        let line = Line::from(vec![
-            title,
-            scanning_indicator,
-            Span::raw(" "),
-            stats_span,
-            status,
-            clipboard_status,
-        ]);
-
-        Paragraph::new(line)
-            .style(self.theme.header)
-            .render(area, buf);
+        }
     }
 
     fn render_activity_banner(&self, area: Rect, buf: &mut Buffer) -> Rect {
@@ -507,12 +345,38 @@ impl App {
                     .render(area, buf);
             }
             AppMode::Command => {
-                CommandPalette::new(
-                    &self.theme,
-                    self.command_input.buffer(),
-                    self.command_input.cursor(),
-                )
-                .render(footer, buf);
+                let buffer = self.command_input.buffer();
+                CommandPalette::new(&self.theme, buffer, self.command_input.cursor())
+                    .render(footer, buf);
+                let (title, rows) = if buffer.starts_with("cd ") {
+                    let rows = self
+                        .path_choices(buffer)
+                        .iter()
+                        .map(|choice| (choice.clone(), String::new(), String::new()))
+                        .collect();
+                    ("Directories", rows)
+                } else {
+                    let rows = super::complete::matching_commands(buffer)
+                        .into_iter()
+                        .map(|command| {
+                            (
+                                command.name.to_string(),
+                                command.args.to_string(),
+                                command.description.to_string(),
+                            )
+                        })
+                        .collect();
+                    ("Commands · Tab completes", rows)
+                };
+                crate::ui::suggest::SuggestionList {
+                    theme: &self.theme,
+                    rows,
+                    title,
+                    anchor: (footer.x, footer.y),
+                    placement: crate::ui::suggest::Placement::Above,
+                    max_rows: 12,
+                }
+                .render(area, buf);
             }
             AppMode::Renaming => {
                 if let Some(input) = &self.input_state {
@@ -550,8 +414,28 @@ impl App {
             }
             AppMode::GoingTo => {
                 if let Some(input) = &self.input_state {
-                    InputModal::new(&self.theme, input, "Go To Directory", "Enter path:")
-                        .render(area, buf);
+                    let modal = InputModal::new(
+                        &self.theme,
+                        input,
+                        "Go To Directory",
+                        "Enter path (Tab completes):",
+                    );
+                    let popup = modal.popup_area(area);
+                    modal.render(area, buf);
+                    let rows = self
+                        .path_choices(input.buffer())
+                        .iter()
+                        .map(|choice| (choice.clone(), String::new(), String::new()))
+                        .collect();
+                    crate::ui::suggest::SuggestionList {
+                        theme: &self.theme,
+                        rows,
+                        title: "Directories",
+                        anchor: (popup.x, popup.bottom().saturating_sub(1)),
+                        placement: crate::ui::suggest::Placement::Below,
+                        max_rows: 10,
+                    }
+                    .render(area, buf);
                 }
             }
             AppMode::Copying | AppMode::Moving | AppMode::Undoing | AppMode::UpdatingEntry => {
@@ -570,6 +454,7 @@ impl App {
                     let block = Block::default()
                         .title(" Operation in progress ")
                         .borders(Borders::ALL)
+                        .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(Style::default().fg(self.theme.info));
                     let inner = block.inner(popup);
                     block.render(popup, buf);
@@ -613,6 +498,37 @@ impl App {
                 let footer_area = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
                 BookmarkPrompt::new(&self.theme, "Jump to bookmark:").render(footer_area, buf);
             }
+            AppMode::Menu => {
+                if let Some(menu) = &self.menu {
+                    crate::ui::menu::MenuView {
+                        menu,
+                        theme: &self.theme,
+                        hits: &self.hits,
+                    }
+                    .render(area, buf);
+                }
+            }
+            AppMode::ShellPrompt => {
+                if let Some(prompt) = &self.shell_prompt {
+                    CommandPalette::new(&self.theme, prompt.input.buffer(), prompt.input.cursor())
+                        .prompt(
+                            "! ",
+                            "command to run here: %s selection, %f file, %d directory; empty for a shell",
+                        )
+                        .render(footer, buf);
+                }
+            }
+            AppMode::ThemePicker => {
+                if let Some(picker) = &self.theme_picker {
+                    crate::ui::ThemePickerView {
+                        theme: &self.theme,
+                        names: &picker.names,
+                        selected: picker.selected,
+                        hits: &self.hits,
+                    }
+                    .render(area, buf);
+                }
+            }
             AppMode::ConfirmBulkRename => {
                 if let Some(state) = &self.bulk_rename_state {
                     BulkRenameConfirmModal::new(&self.theme, state).render(area, buf);
@@ -622,91 +538,27 @@ impl App {
         }
     }
 
-    fn render_dir_tabs(&self, area: Rect, buf: &mut Buffer) {
-        let labels = self.tab_manager.labels(&self.nav);
-        let active = self.tab_manager.active_index();
-        let max_tab_width = (area.width as usize / labels.len().max(1)).clamp(8, 20);
-
-        let titles: Vec<String> = labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let prefix = if i < 9 {
-                    format!("{}:", i + 1)
-                } else {
-                    String::new()
-                };
-                let label =
-                    crate::ui::fit_to_width(label, max_tab_width.saturating_sub(prefix.len() + 2));
-                format!(" {}{} ", prefix, label)
-            })
-            .collect();
-
-        Tabs::new(titles)
-            .select(active)
-            .style(Style::default().fg(self.theme.muted))
-            .highlight_style(self.theme.selected.add_modifier(Modifier::BOLD))
-            .divider("|")
-            .render(area, buf);
-    }
-
-    fn render_tabs(&self, area: Rect, buf: &mut Buffer) {
-        let is_scanning = self.scan_progress.is_some();
-        let error_count = self
-            .warnings
-            .iter()
-            .fold(0usize, |count, warning| {
-                count.saturating_add(
-                    usize::try_from(warning.represented_count()).unwrap_or(usize::MAX),
-                )
-            })
-            .max(
-                self.scan_progress
-                    .as_ref()
-                    .map(|p| usize::try_from(p.errors_count).unwrap_or(usize::MAX))
-                    .unwrap_or(0),
-            )
-            .saturating_add(self.operation_warnings.len());
-
-        let titles: Vec<String> = View::iter()
-            .map(|v| {
-                if v == View::Errors && error_count > 0 {
-                    format!(" {} ({}) ", v, error_count)
-                } else if self.analyzing && matches!(v, View::Duplicates | View::Age) {
-                    format!(" {} ⟳ ", v)
-                } else if v == View::Explorer && is_scanning {
-                    " Explorer ⟳ ".to_string()
-                } else {
-                    format!(" {} ", v)
-                }
-            })
-            .collect();
-
-        Tabs::new(titles)
-            .select(self.view as usize)
-            .style(self.theme.footer)
-            .highlight_style(self.theme.selected)
-            .render(area, buf);
-    }
-
     fn render_explorer(&self, area: Rect, buf: &mut Buffer) {
-        let layout = AppLayout::new(area, self.show_details);
+        // Miller columns already preview the selection; a details panel
+        // beside them only fits a wide terminal.
+        let layout = AppLayout::new(
+            area,
+            self.show_details && (self.layout_mode == LayoutMode::Tree || area.width >= 180),
+        );
         // Nothing is clickable until a list is drawn.
         self.list_rows.set(Rect::default());
 
         if let Some((view_node, view_path)) = self.get_view_root_node() {
             match self.layout_mode {
                 LayoutMode::Tree => {
+                    let name = view_path
+                        .file_name()
+                        .map(|name| gravityfile_core::escape_filename(name).to_string())
+                        .unwrap_or_else(|| view_path.display().to_string());
                     let title = if self.nav.view_root != self.path {
-                        let relative = self
-                            .nav
-                            .view_root
-                            .strip_prefix(&self.path)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|_| self.nav.view_root.display().to_string());
-                        format!(" {} (\u{2190} Backspace) ", relative)
+                        format!(" {name} (\u{2190} Backspace) ")
                     } else {
-                        format!(" {} ", view_path.display())
+                        format!(" {name} ")
                     };
 
                     let tree_view = TreeView::new(
@@ -719,9 +571,10 @@ impl App {
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
-                            .border_style(self.theme.border)
+                            .border_type(ratatui::widgets::BorderType::Rounded)
+                            .border_style(self.theme.focus_border())
                             .title(title)
-                            .title_style(self.theme.title),
+                            .title_style(self.theme.focus_title()),
                     );
 
                     self.list_rows
@@ -729,6 +582,32 @@ impl App {
                     // Drawn from the live state: copying it would copy every
                     // expanded path each frame.
                     let offset = tree_view.render_with(layout.main, buf, &self.nav.tree_state);
+                    let rows = self.list_rows.get();
+                    self.hits.add(
+                        layout.main,
+                        crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Tree),
+                    );
+                    let shown =
+                        usize::from(rows.height).min(self.cached_tree_len.saturating_sub(offset));
+                    crate::ui::chrome::scrollbar(
+                        buf,
+                        layout.main,
+                        self.cached_tree_len,
+                        offset,
+                        usize::from(rows.height),
+                        &self.theme,
+                        &self.hits,
+                        crate::ui::hit::Pane::Tree,
+                    );
+                    for row in 0..shown {
+                        self.hits.add(
+                            Rect::new(rows.x, rows.y + row as u16, rows.width, 1),
+                            crate::ui::hit::Target::Row {
+                                pane: crate::ui::hit::Pane::Tree,
+                                index: offset + row,
+                            },
+                        );
+                    }
                     let (_, miller) = self.rendered_offsets.get();
                     self.rendered_offsets.set((offset, miller));
                 }
@@ -745,6 +624,10 @@ impl App {
                         inner.height.saturating_sub(1).max(1),
                     ));
 
+                    self.hits.add(
+                        column,
+                        crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Preview),
+                    );
                     let parent_node = self.get_parent_node();
                     let current_name = self.get_current_dir_name().unwrap_or_default();
 
@@ -760,6 +643,7 @@ impl App {
                         )
                         .file_preview(&self.preview_state.content, self.preview_state.scroll)
                         .preview_mode(self.preview_state.mode)
+                        .hits(&self.hits)
                         .loading(self.listings.contains(&(
                             crate::app::state::ListingFor::Children,
                             view_path.clone(),
@@ -778,11 +662,22 @@ impl App {
                     );
                     let (tree, _) = self.rendered_offsets.get();
                     self.rendered_offsets.set((tree, miller_state.offset));
+                    crate::ui::chrome::scrollbar(
+                        buf,
+                        current,
+                        self.cached_miller_len,
+                        miller_state.offset,
+                        usize::from(current.height.saturating_sub(2)),
+                        &self.theme,
+                        &self.hits,
+                        crate::ui::hit::Pane::MillerCurrent,
+                    );
                 }
             }
         } else if let Some(error) = &self.error {
             let error_block = Block::default()
                 .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
                 .border_style(self.theme.border)
                 .title(" Error ")
                 .title_style(Style::default().fg(self.theme.error));
@@ -794,6 +689,7 @@ impl App {
         } else {
             let placeholder_block = Block::default()
                 .borders(Borders::ALL)
+                .border_type(ratatui::widgets::BorderType::Rounded)
                 .border_style(self.theme.border)
                 .title(format!(" {} ", self.path.display()))
                 .title_style(self.theme.title);
@@ -815,6 +711,10 @@ impl App {
     }
 
     fn render_duplicates(&self, area: Rect, buf: &mut Buffer) {
+        self.hits.add(
+            area,
+            crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Duplicates),
+        );
         let title = if self.nav.view_root != self.path {
             let relative = self
                 .nav
@@ -837,9 +737,10 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(self.theme.border)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(self.theme.focus_border())
             .title(title)
-            .title_style(self.theme.title);
+            .title_style(self.theme.focus_title());
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -951,6 +852,13 @@ impl App {
                 let item = &item;
                 let y = list_area.y + render_idx as u16;
                 let line_area = Rect::new(list_area.x, y, list_area.width, 1);
+                self.hits.add(
+                    line_area,
+                    crate::ui::hit::Target::DuplicateRow {
+                        group: group_idx,
+                        item: item_idx,
+                    },
+                );
 
                 match item {
                     DuplicateListItem::GroupHeader {
@@ -1109,6 +1017,10 @@ impl App {
     }
 
     fn render_age(&self, area: Rect, buf: &mut Buffer) {
+        self.hits.add(
+            area,
+            crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Age),
+        );
         let title = if self.nav.view_root != self.path {
             let relative = self
                 .nav
@@ -1131,9 +1043,10 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(self.theme.border)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(self.theme.focus_border())
             .title(title)
-            .title_style(self.theme.title);
+            .title_style(self.theme.focus_title());
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -1206,9 +1119,18 @@ impl App {
                         .selected_stale_dir
                         .min(stale_dirs.len().saturating_sub(1));
 
-                    for (i, dir) in stale_dirs.iter().enumerate().take(list_height) {
-                        let y = list_y + i as u16;
+                    // Scrolled so the selection stays in view.
+                    let offset = selected.saturating_sub(list_height.saturating_sub(1));
+                    for (i, dir) in stale_dirs.iter().enumerate().skip(offset).take(list_height) {
+                        let y = list_y + (i - offset) as u16;
                         let is_selected = i == selected;
+                        self.hits.add(
+                            Rect::new(inner.x, y, inner.width, 1),
+                            crate::ui::hit::Target::Row {
+                                pane: crate::ui::hit::Pane::Age,
+                                index: i,
+                            },
+                        );
 
                         let line = format!(
                             "   {} ({}, {} old)",
@@ -1280,6 +1202,10 @@ impl App {
     }
 
     fn render_errors(&self, area: Rect, buf: &mut Buffer) {
+        self.hits.add(
+            area,
+            crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Errors),
+        );
         let is_scanning = self.scan_progress.is_some();
 
         let title = if is_scanning {
@@ -1305,9 +1231,10 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(self.theme.border)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(self.theme.focus_border())
             .title(title)
-            .title_style(self.theme.title);
+            .title_style(self.theme.focus_title());
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -1367,6 +1294,13 @@ impl App {
         {
             let base_y = inner.y + ((i - scroll_offset) * lines_per_item) as u16;
             let is_selected = i == self.selected_warning;
+            self.hits.add(
+                Rect::new(inner.x, base_y, inner.width, lines_per_item as u16),
+                crate::ui::hit::Target::Row {
+                    pane: crate::ui::hit::Pane::Errors,
+                    index: i,
+                },
+            );
 
             let (icon, kind_label, can_delete) = if i < self.operation_warnings.len() {
                 ("!", "Operation", false)
@@ -1436,12 +1370,17 @@ impl App {
     }
 
     fn render_treemap(&self, area: Rect, buf: &mut Buffer) {
+        self.hits.add(
+            area,
+            crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Treemap),
+        );
         let Some(tree) = &self.tree else {
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(self.theme.border)
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(self.theme.focus_border())
                 .title(" Treemap ")
-                .title_style(self.theme.title)
+                .title_style(self.theme.focus_title())
                 .render(area, buf);
             return;
         };
@@ -1460,6 +1399,7 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border)
             .title(format!(
                 " Treemap: {}{} ",
@@ -1469,6 +1409,18 @@ impl App {
             .title_style(self.theme.title);
 
         self.treemap_area.set(block.inner(area));
+        for (index, rect) in crate::ui::treemap_tile_rects(view_node, block.inner(area))
+            .into_iter()
+            .enumerate()
+        {
+            self.hits.add(
+                rect,
+                crate::ui::hit::Target::Row {
+                    pane: crate::ui::hit::Pane::Treemap,
+                    index,
+                },
+            );
+        }
         TreemapView::new(
             view_node,
             &view_path,
@@ -1484,9 +1436,10 @@ impl App {
     fn render_details(&self, area: Rect, buf: &mut Buffer) {
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border)
             .title(" Details ")
-            .title_style(self.theme.title);
+            .title_style(self.theme.help_desc);
 
         let inner = block.inner(area);
         block.render(area, buf);
@@ -1538,165 +1491,6 @@ impl App {
         }
     }
 
-    fn render_footer(&self, area: Rect, buf: &mut Buffer) {
-        let in_visual_mode = self.mode == AppMode::Visual;
-
-        // Keys come from the keymap, so rebinding one updates its hint, and an
-        // unbound action drops out. Visual mode reads its keys directly.
-        let hint = |actions: &[KeyAction]| self.keymap.hint(actions);
-        let up_down = hint(&[KeyAction::MoveDown, KeyAction::MoveUp]);
-        let mark = hint(&[KeyAction::ToggleMark]);
-        let delete = hint(&[KeyAction::Delete]);
-        let cancel = hint(&[KeyAction::Cancel]);
-        let mut keys: Vec<(String, &str)> = if in_visual_mode {
-            [
-                ("V", "VISUAL"),
-                ("j/k", "Extend"),
-                ("Enter", "Apply"),
-                ("Esc", "Cancel"),
-                ("y", "Yank"),
-                ("d", "Delete"),
-            ]
-            .map(|(key, label)| (key.to_string(), label))
-            .to_vec()
-        } else {
-            match self.view {
-                View::Explorer => {
-                    let mut v = vec![
-                        (up_down, "Nav"),
-                        (hint(&[KeyAction::Yank]), "Copy"),
-                        (hint(&[KeyAction::Cut]), "Cut"),
-                        (delete, "Del"),
-                    ];
-                    if !self.clipboard.is_empty() {
-                        v.push((hint(&[KeyAction::Paste]), "Paste"));
-                        v.push((cancel, "Unclip"));
-                    } else if !self.marked.is_empty() {
-                        v.push((cancel, "Unmark"));
-                    } else {
-                        v.push((mark, "+Sel"));
-                    }
-                    v.push((hint(&[KeyAction::EnterVisual]), "Visual"));
-                    v.push((
-                        hint(&[KeyAction::ToggleLayout]),
-                        match self.layout_mode {
-                            LayoutMode::Tree => "Miller",
-                            LayoutMode::Miller => "Tree",
-                        },
-                    ));
-                    v.push((hint(&[KeyAction::Sort]), self.sort_mode.short_label()));
-                    v
-                }
-                View::Duplicates => {
-                    let is_on_header = !self
-                        .duplicates_state
-                        .is_expanded(self.duplicates_state.selected_group)
-                        || self
-                            .duplicates_state
-                            .selected_item(self.duplicates_state.selected_group)
-                            == 0;
-                    let mut v = vec![
-                        (up_down, "Nav"),
-                        (hint(&[KeyAction::MoveLeft, KeyAction::MoveRight]), "±Grp"),
-                    ];
-                    if is_on_header {
-                        v.push((delete, "Del Dups"));
-                        v.push((mark, "Sel All"));
-                    } else {
-                        v.push((delete, "Del File"));
-                        v.push((mark, "Toggle"));
-                    }
-                    if !self.marked.is_empty() {
-                        v.push((cancel, "Clear"));
-                    }
-                    if self.has_full_scan && self.duplicates.is_none() && !self.analyzing {
-                        v.push((":analyze".to_string(), "Run"));
-                    }
-                    v
-                }
-                View::Age => {
-                    let mut v = vec![
-                        (up_down, "Nav"),
-                        (hint(&[KeyAction::Yank]), "Copy"),
-                        (delete, "Del"),
-                    ];
-                    if !self.clipboard.is_empty() {
-                        v.push((cancel, "Unclip"));
-                    } else if !self.marked.is_empty() {
-                        v.push((cancel, "Unmark"));
-                    } else {
-                        v.push((mark, "+Sel"));
-                    }
-                    if self.has_full_scan && self.age_report.is_none() && !self.analyzing {
-                        v.push((":analyze".to_string(), "Run"));
-                    }
-                    v
-                }
-                View::Errors => {
-                    let mut v = vec![(up_down, "Nav"), (mark, "+Sel"), (delete, "Del")];
-                    if !self.marked.is_empty() {
-                        v.push((cancel, "Clear"));
-                    }
-                    v
-                }
-                View::Treemap => {
-                    let mut v = vec![
-                        (up_down, "Select"),
-                        (hint(&[KeyAction::DrillDown]), "Drill"),
-                        (hint(&[KeyAction::NavigateBack]), "Back"),
-                        (mark, "+Sel"),
-                        (delete, "Del"),
-                    ];
-                    if !self.marked.is_empty() {
-                        v.push((cancel, "Clear"));
-                    }
-                    v
-                }
-            }
-        };
-
-        if (self.scan_progress.is_some() || self.analyzing)
-            && self.clipboard.is_empty()
-            && self.marked.is_empty()
-        {
-            let label = if self.scan_progress.is_some() {
-                "Cancel scan"
-            } else {
-                "Cancel analysis"
-            };
-            keys.insert(0, (hint(&[KeyAction::Cancel]), label));
-        }
-
-        if self.scan_progress.is_none() && !self.analyzing {
-            if !self.has_full_scan {
-                keys.insert(0, (hint(&[KeyAction::Refresh]), "Scan"));
-            } else {
-                keys.push((hint(&[KeyAction::Refresh]), "Rescan"));
-            }
-        }
-
-        keys.extend([
-            (hint(&[KeyAction::NextView]), "Views"),
-            (hint(&[KeyAction::ToggleHelp]), "Help"),
-            (hint(&[KeyAction::Quit]), "Quit"),
-        ]);
-        keys.retain(|(key, _)| !key.is_empty());
-
-        let spans: Vec<Span> = keys
-            .iter()
-            .flat_map(|(key, desc)| {
-                vec![
-                    Span::styled(format!(" {} ", key), self.theme.help_key_style()),
-                    Span::styled(format!("{} ", desc), self.theme.help_desc_style()),
-                ]
-            })
-            .collect();
-
-        Paragraph::new(Line::from(spans))
-            .style(self.theme.footer_style())
-            .render(area, buf);
-    }
-
     fn render_search_overlay(&self, area: Rect, buf: &mut Buffer) {
         use ratatui::widgets::Clear;
 
@@ -1712,6 +1506,7 @@ impl App {
         let block = Block::default()
             .title(title)
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .style(
                 Style::default()
                     .bg(self.theme.background)

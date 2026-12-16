@@ -47,6 +47,12 @@ impl App {
             AppMode::SettingBookmark | AppMode::JumpingToBookmark
         ) {
             self.handle_bookmark_key(key_event);
+        } else if self.mode == AppMode::Menu {
+            self.handle_menu_key(key_event);
+        } else if self.mode == AppMode::ShellPrompt {
+            self.handle_shell_key(key_event);
+        } else if self.mode == AppMode::ThemePicker {
+            self.handle_theme_picker_key(key_event);
         } else if self.mode == AppMode::BookmarkList {
             self.handle_bookmark_list_input(key_event);
         } else if self.mode == AppMode::ConfirmBulkRename {
@@ -78,12 +84,12 @@ impl App {
             Event::Key(key_event) if key_event.kind == crossterm::event::KeyEventKind::Press => {
                 self.dispatch_key_event(key_event);
             }
-            Event::Mouse(mouse_event) if self.mode == AppMode::Normal => {
+            Event::Mouse(mouse_event) => {
                 let action = self.clicks.classify(
                     MouseAction::from_mouse_event(mouse_event),
                     std::time::Instant::now(),
                 );
-                self.handle_mouse_action(action);
+                self.handle_mouse_action(action, mouse_event.modifiers);
             }
             _ => {}
         }
@@ -461,6 +467,25 @@ impl App {
                 self.mode = AppMode::Command;
             }
 
+            KeyAction::CopyPath => self.open_copy_menu(),
+            KeyAction::Shell => self.open_shell_prompt(),
+            KeyAction::OpenDefault => self.open_selected_default(),
+            KeyAction::SelectAll => self.select_all(),
+            KeyAction::InvertSelection => self.invert_selection(),
+            KeyAction::ToggleHidden => {
+                self.user_settings.show_hidden = !self.user_settings.show_hidden;
+                self.queue_settings_save("hidden files");
+                self.operation_message = Some((
+                    true,
+                    if self.user_settings.show_hidden {
+                        "Showing hidden files".into()
+                    } else {
+                        "Hiding hidden files".into()
+                    },
+                ));
+                self.handle_action(KeyAction::Refresh);
+            }
+
             KeyAction::ToggleDetails => {
                 self.show_details = !self.show_details;
             }
@@ -468,9 +493,7 @@ impl App {
                 self.help_scroll = 0;
                 self.mode = AppMode::Help;
             }
-            KeyAction::ToggleTheme => {
-                self.theme = self.theme.next();
-            }
+            KeyAction::ToggleTheme => self.open_theme_picker(),
             KeyAction::ToggleLayout => {
                 self.toggle_layout();
             }
@@ -559,6 +582,12 @@ impl App {
     pub(super) fn handle_input_event(&mut self, key: crossterm::event::KeyEvent) {
         let current_mode = self.mode;
 
+        if current_mode == AppMode::GoingTo && key.code == crossterm::event::KeyCode::Tab {
+            if let Some(input) = &self.input_state {
+                self.request_path_completion(input.buffer().to_string());
+            }
+            return;
+        }
         if let Some(ref mut input) = self.input_state {
             match input.handle_key(key) {
                 InputResult::Continue => {}
@@ -615,6 +644,10 @@ impl App {
 
     /// Handle raw key input for command mode.
     pub(super) fn handle_command_input(&mut self, key: crossterm::event::KeyEvent) {
+        if key.code == crossterm::event::KeyCode::Tab {
+            self.complete_command();
+            return;
+        }
         match self.command_input.handle_key(key) {
             CommandKeyResult::Continue => {}
             CommandKeyResult::Cancel => {

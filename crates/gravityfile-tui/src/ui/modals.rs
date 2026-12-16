@@ -130,6 +130,7 @@ impl Widget for DeleteConfirmModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.error));
 
         let inner = block.inner(popup_area);
@@ -242,6 +243,7 @@ impl Widget for DeletionProgressModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.warning));
 
         let inner = block.inner(popup_area);
@@ -322,6 +324,8 @@ pub struct CommandPalette<'a> {
     theme: &'a Theme,
     input: &'a str,
     cursor: usize,
+    prompt: &'a str,
+    placeholder: &'a str,
 }
 
 impl<'a> CommandPalette<'a> {
@@ -331,7 +335,16 @@ impl<'a> CommandPalette<'a> {
             theme,
             input,
             cursor,
+            prompt: ":",
+            placeholder: "type command (q, cd, help...)",
         }
+    }
+
+    /// The prompt character and the text shown while nothing is typed.
+    pub fn prompt(mut self, prompt: &'a str, placeholder: &'a str) -> Self {
+        self.prompt = prompt;
+        self.placeholder = placeholder;
+        self
     }
 }
 
@@ -341,7 +354,7 @@ impl Widget for CommandPalette<'_> {
         Clear.render(area, buf);
 
         // Build the command line display
-        let prompt = ":";
+        let prompt = self.prompt;
 
         // Build the line with cursor indication
         let mut spans = vec![Span::styled(
@@ -354,7 +367,7 @@ impl Widget for CommandPalette<'_> {
         if self.input.is_empty() {
             // Show placeholder
             spans.push(Span::styled(
-                "type command (q, cd, help...)",
+                self.placeholder,
                 Style::default().fg(self.theme.muted),
             ));
         } else {
@@ -435,6 +448,7 @@ impl Widget for OperationProgressModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.info));
 
         let inner = block.inner(popup_area);
@@ -536,8 +550,9 @@ impl<'a> InputModal<'a> {
     }
 }
 
-impl Widget for InputModal<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl InputModal<'_> {
+    /// Where the modal is drawn within `area`.
+    pub fn popup_area(&self, area: Rect) -> Rect {
         let popup_width = 50.min(area.width.saturating_sub(4));
         let popup_height = if self.input.error().is_some() { 8 } else { 7 };
         let popup_height = popup_height.min(area.height.saturating_sub(4));
@@ -545,7 +560,13 @@ impl Widget for InputModal<'_> {
         let popup_x = (area.width.saturating_sub(popup_width)) / 2 + area.x;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2 + area.y;
 
-        let popup_area = Rect::new(popup_x, popup_y, popup_width, popup_height);
+        Rect::new(popup_x, popup_y, popup_width, popup_height)
+    }
+}
+
+impl Widget for InputModal<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let popup_area = self.popup_area(area);
 
         Clear.render(popup_area, buf);
 
@@ -557,6 +578,7 @@ impl Widget for InputModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border);
 
         let inner = block.inner(popup_area);
@@ -651,6 +673,7 @@ impl Widget for ConflictModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(title_color));
 
         let inner = block.inner(popup_area);
@@ -838,6 +861,7 @@ impl Widget for SettingsModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border);
 
         let inner = block.inner(popup_area);
@@ -944,6 +968,7 @@ impl Widget for BookmarkListModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(self.theme.border);
 
         let inner = block.inner(popup_area);
@@ -1097,6 +1122,7 @@ impl Widget for BulkRenameConfirmModal<'_> {
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(title_color));
 
         let inner = block.inner(popup_area);

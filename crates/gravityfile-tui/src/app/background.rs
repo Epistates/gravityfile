@@ -31,6 +31,7 @@ impl App {
             || !self.saves_queued.is_empty()
             || self.history_rx.is_some()
             || self.hooks_in_flight > 0
+            || self.completions_in_flight > 0
     }
 
     /// The next result from a background task. Never completes when
@@ -57,6 +58,7 @@ impl App {
             }, if self.refresh_rx.is_some() => Background::Refresh(refreshed),
             listed = self.listing_rx.recv(), if !self.listings.is_empty() => Background::Listed(listed),
             resolved = self.resolve_rx.recv(), if self.resolves_in_flight > 0 => Background::Resolved(resolved),
+            completed = self.completion_rx.recv(), if self.completions_in_flight > 0 => Background::Completed(completed),
             (root, result) = next_parked(&mut self.parked_scans), if !self.parked_scans.is_empty() => Background::Parked(root, result),
             saved = self.settings_saved_rx.recv(), if !self.saves_queued.is_empty() => Background::Saved(saved),
             previous = async {
@@ -114,6 +116,12 @@ impl App {
                 self.resolves_in_flight = self.resolves_in_flight.saturating_sub(1);
                 if let Some(resolved) = resolved {
                     self.finish_resolve(resolved);
+                }
+            }
+            Background::Completed(completed) => {
+                self.completions_in_flight = self.completions_in_flight.saturating_sub(1);
+                if let Some(completed) = completed {
+                    self.finish_completion(completed);
                 }
             }
             Background::Listed(listed) => {

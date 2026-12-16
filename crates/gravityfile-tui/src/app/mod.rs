@@ -3,7 +3,10 @@
 mod archive;
 mod background;
 mod bulk_edit;
+mod chrome;
 mod commands;
+pub(crate) use commands::COMMANDS;
+mod complete;
 mod constants;
 mod deletion;
 mod duplicate_filter;
@@ -14,6 +17,7 @@ pub mod input;
 mod journeys;
 mod keys;
 mod listing;
+mod menu;
 mod mouse;
 mod navigate;
 mod operations;
@@ -23,7 +27,9 @@ mod render;
 mod scanning;
 mod searching;
 mod selection;
+mod shell;
 pub mod state;
+mod theme_picker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,6 +75,22 @@ struct PreviewRequest {
     image_context: Option<ImageContext>,
 }
 
+/// After a shell command, say how it ended and wait for Enter, so its output
+/// stays on screen until it has been read.
+fn wait_for_enter(status: Option<&std::process::ExitStatus>) {
+    use std::io::{BufRead, Write};
+    let outcome = match status.and_then(std::process::ExitStatus::code) {
+        Some(0) => String::new(),
+        Some(code) => format!(" (exit {code})"),
+        None => " (stopped)".to_string(),
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\n\x1b[2m[grav]{outcome} Press Enter to return\x1b[0m");
+    let _ = out.flush();
+    drop(out);
+    let _ = std::io::stdin().lock().read_line(&mut String::new());
+}
+
 fn quick_list_with_settings(
     path: &Path,
     settings: &UserSettings,
@@ -92,6 +114,7 @@ enum Background {
     Refresh(Option<Vec<state::Refreshed>>),
     Listed(Option<state::Listed>),
     Resolved(Option<state::Resolved>),
+    Completed(Option<complete::Completed>),
     /// A settings write finished, with the error if it failed.
     Saved(Option<Result<(), String>>),
     /// A scan for a tree that is not shown, by its root.
@@ -258,6 +281,36 @@ pub struct App {
     settings_state: Option<SettingsState>,
     /// Bookmark list modal state.
     bookmark_list_state: Option<BookmarkListState>,
+    /// The last free-space reading for the title bar.
+    disk_space: std::cell::RefCell<Option<chrome::DiskSpaceReading>>,
+    /// When the explorer started, for spinners.
+    started: std::time::Instant,
+    /// The scrollbar being dragged, if one is.
+    dragging: Option<crate::ui::hit::Target>,
+    /// The clickable region under the pointer, highlighted when drawn.
+    hover: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// The open menu: the context menu or the copy-path menu.
+    menu: Option<crate::ui::menu::Menu>,
+    /// Text for the terminal to put on the clipboard (OSC 52), written
+    /// after the next frame.
+    pending_osc52: Option<String>,
+    /// The last text copied to the clipboard.
+    last_copied: Option<String>,
+    /// The shell prompt and its history.
+    shell_prompt: Option<shell::ShellPrompt>,
+    /// The last shell command run, as run.
+    last_shell: Option<shell::ShellCommand>,
+    /// The last entry opened in the default application (tests only).
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_opened: Option<std::path::PathBuf>,
+    /// Wait for Enter after the suspended command, so its output can be read.
+    pending_suspend_wait: bool,
+    /// A directory to read again once the suspended command is done.
+    refresh_after_suspend: Option<std::path::PathBuf>,
+    /// The theme picker, while it is open.
+    theme_picker: Option<theme_picker::ThemePicker>,
+    /// The screen regions that respond to the mouse, as last drawn.
+    hits: crate::ui::hit::HitMap,
     /// Directory listings run off the UI thread report here.
     listing_tx: mpsc::UnboundedSender<state::Listed>,
     listing_rx: mpsc::UnboundedReceiver<state::Listed>,
@@ -266,6 +319,14 @@ pub struct App {
     /// Paths being resolved off the UI thread report here.
     resolve_tx: mpsc::UnboundedSender<state::Resolved>,
     resolve_rx: mpsc::UnboundedReceiver<state::Resolved>,
+    /// Tab completions worked out off the UI thread.
+    completion_tx: mpsc::UnboundedSender<complete::Completed>,
+    completion_rx: mpsc::UnboundedReceiver<complete::Completed>,
+    completions_in_flight: usize,
+    /// The latest completion asked for; older answers are dropped.
+    completion_seq: u64,
+    /// Directory choices under the go-to or `cd` prompt.
+    suggestions: Option<complete::Suggestions>,
     /// Resolutions started and not yet reported, answered or not.
     resolves_in_flight: usize,
     /// Writes the settings file off the UI thread, one snapshot at a time in
@@ -417,6 +478,7 @@ impl App {
         let plugin_manager = Arc::new(RwLock::new(pm_inner));
         let (listing_tx, listing_rx) = mpsc::unbounded_channel();
         let (resolve_tx, resolve_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = mpsc::unbounded_channel();
         let (settings_saved_tx, settings_saved_rx) = mpsc::unbounded_channel();
         let (hook_tx, hook_rx) = mpsc::unbounded_channel();
         let (plugins_tx, plugins_rx) = mpsc::unbounded_channel();
@@ -425,16 +487,28 @@ impl App {
             .then(gravityfile_core::paths::Dirs::discover)
             .flatten()
             .map(|dirs| dirs.history_file());
-        let (theme, theme_error) = match Theme::named(&user_settings.theme) {
+        // Unit tests must never read the user's real themes.
+        let theme_problems = crate::theme::load_user_themes(
+            (!cfg!(test))
+                .then(gravityfile_core::paths::Dirs::discover)
+                .flatten()
+                .map(|dirs| dirs.config.join("themes"))
+                .as_deref(),
+        );
+        let (theme, unknown_theme) = match Theme::named(&user_settings.theme) {
             Some(theme) => (theme, None),
             None => (
-                Theme::named("gestalt").unwrap_or_default(),
+                Theme::named(crate::theme::AUTO).unwrap_or_default(),
                 Some(format!(
-                    "Unknown theme {:?}; use gestalt, latte, nord, dracula or ansi",
+                    "Unknown theme {:?}; press t to choose one",
                     user_settings.theme
                 )),
             ),
         };
+        let theme_error = unknown_theme.or_else(|| {
+            (!theme_problems.is_empty())
+                .then(|| format!("Ignored themes: {}", theme_problems.join("; ")))
+        });
         let (keymap, keymap_problems) = crate::keymap::Keymap::load();
         let keymap_error = (!keymap_problems.is_empty())
             .then(|| format!("Ignored keymap entries: {}", keymap_problems.join("; ")));
@@ -512,6 +586,20 @@ impl App {
             user_settings,
             settings_state: None,
             bookmark_list_state: None,
+            theme_picker: None,
+            dragging: None,
+            hover: std::cell::Cell::new(None),
+            menu: None,
+            pending_osc52: None,
+            last_copied: None,
+            shell_prompt: None,
+            last_shell: None,
+            last_opened: None,
+            pending_suspend_wait: false,
+            refresh_after_suspend: None,
+            disk_space: std::cell::RefCell::new(None),
+            started: std::time::Instant::now(),
+            hits: crate::ui::hit::HitMap::default(),
             history_file,
             history_rx: None,
             history_baseline: None,
@@ -520,6 +608,11 @@ impl App {
             listings: HashSet::new(),
             resolve_tx,
             resolve_rx,
+            completion_tx,
+            completion_rx,
+            completions_in_flight: 0,
+            completion_seq: 0,
+            suggestions: None,
             resolves_in_flight: 0,
             settings_queue: None,
             settings_saved_tx,
@@ -572,6 +665,22 @@ impl App {
         self.user_settings.image_previews
     }
 
+    /// Whether the theme depends on the terminal's background colour.
+    pub(crate) fn wants_terminal_background(&self) -> bool {
+        self.theme.name == crate::theme::AUTO
+    }
+
+    /// Settle `auto` on a dark or light theme, now that the terminal has
+    /// said what its background is.
+    pub fn with_auto_theme_resolved(mut self) -> Self {
+        if self.wants_terminal_background()
+            && let Some(theme) = Theme::named(crate::theme::AUTO)
+        {
+            self.theme = theme;
+        }
+        self
+    }
+
     /// Attach the terminal's detected graphics capabilities.
     ///
     /// Queried by the caller after the terminal is in raw mode, since
@@ -612,6 +721,14 @@ impl App {
                 terminal.draw(|frame| self.draw(frame))?;
                 self.adopt_rendered_offsets();
                 self.needs_redraw = false;
+            }
+            // Clipboard text for the terminal goes out between frames.
+            if let Some(sequence) = self.pending_osc52.take() {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                let _ = out
+                    .write_all(sequence.as_bytes())
+                    .and_then(|()| out.flush());
             }
 
             let old_view_root = self.nav.view_root.clone();
@@ -681,6 +798,9 @@ impl App {
 
                 // Run the command and wait for it to complete
                 let command_result = cmd.status();
+                if std::mem::take(&mut self.pending_suspend_wait) {
+                    wait_for_enter(command_result.as_ref().ok());
+                }
 
                 // Reinitialize terminal
                 terminal = crate::terminal_session::init_terminal()?;
@@ -707,6 +827,9 @@ impl App {
                     }
                 }
 
+                if let Some(dir) = self.refresh_after_suspend.take() {
+                    self.refresh_paths(vec![dir]);
+                }
                 self.needs_redraw = true;
             }
         }
@@ -771,7 +894,7 @@ impl App {
     fn draw(&mut self, frame: &mut Frame) {
         // Subtract rows for header(1) + view_tabs(1) + footer(1) = 3, plus dir_tabs(1)
         // when multiple directory tabs are open.
-        let chrome_rows: u16 = if self.tab_manager.len() > 1 { 5 } else { 4 };
+        let chrome_rows: u16 = 4;
         let h = frame.area().height.saturating_sub(chrome_rows) as usize;
         if h > 0 {
             self.viewport_height = h;
@@ -1429,7 +1552,10 @@ mod tests {
         let offset = app.nav.tree_state.offset;
         assert!(offset > 0, "the selection forced a scroll");
         let top = app.estimated_list_top_row();
-        app.handle_mouse_action(MouseAction::Click { x: 5, y: top });
+        app.handle_mouse_action(
+            MouseAction::Click { x: 5, y: top },
+            crossterm::event::KeyModifiers::NONE,
+        );
         assert_eq!(
             app.nav.tree_state.selected, offset,
             "the first visible row was hit"
@@ -1885,6 +2011,10 @@ mod tests {
         AppMode::ConfirmBulkRename,
         AppMode::BulkRenaming,
         AppMode::Visual,
+        // Without their state these overlays draw nothing over the view.
+        AppMode::Menu,
+        AppMode::ShellPrompt,
+        AppMode::ThemePicker,
     ];
 
     #[test]
@@ -2659,6 +2789,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn menus_the_shell_prompt_and_the_theme_picker_render_at_every_size() {
+        let (_dir, mut app) = populated_app();
+        type Open = fn(&mut App);
+        let opens: [(&str, Open); 5] = [
+            ("context menu", |app| {
+                app.open_context_menu(
+                    5,
+                    5,
+                    Some(crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Tree)),
+                );
+            }),
+            ("context menu at the corner", |app| {
+                app.open_context_menu(
+                    u16::MAX,
+                    u16::MAX,
+                    Some(crate::ui::hit::Target::Pane(crate::ui::hit::Pane::Tree)),
+                );
+            }),
+            ("copy menu", App::open_copy_menu),
+            ("shell prompt", App::open_shell_prompt),
+            ("theme picker", App::open_theme_picker),
+        ];
+        for &layout in &[LayoutMode::Tree, LayoutMode::Miller] {
+            app.layout_mode = layout;
+            for (what, open) in opens {
+                app.mode = AppMode::Normal;
+                open(&mut app);
+                assert_ne!(app.mode, AppMode::Normal, "{what} did not open");
+                for &(width, height) in SIZES {
+                    let _ = render(&app, Rect::new(0, 0, width, height));
+                    let _ = render(&app, Rect::new(3, 2, width, height));
+                }
+                let rendered = text(&render(&app, Rect::new(0, 0, 120, 30)));
+                assert!(!rendered.trim().is_empty(), "{what}");
+                app.menu = None;
+                app.shell_prompt = None;
+                app.close_theme_picker(false);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn renders_at_every_size_before_a_scan_has_produced_a_tree() {
         // Startup and scan failure both leave the app with no tree at all.
         let dir = tempfile::tempdir().unwrap();
@@ -2696,7 +2868,12 @@ mod tests {
 
         app.layout_mode = LayoutMode::Miller;
         let rendered = text(&render(&app, Rect::new(0, 0, 120, 30)));
-        assert!(rendered.contains("Current"), "miller columns missing");
+        // The middle column is titled with the directory it lists.
+        let name = app.nav.view_root.file_name().unwrap().to_string_lossy();
+        assert!(
+            rendered.contains(&format!("╭ {name} ─")),
+            "miller columns missing: {rendered}"
+        );
         assert!(rendered.contains("src"), "miller is blank: {rendered}");
     }
 
